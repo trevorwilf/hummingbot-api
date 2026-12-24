@@ -6,8 +6,6 @@ are in `tests/test_nonkyc_live_api.py`, which needs the exchange; the gate leave
 
 | Tests | Count | Cause | Phase |
 |---|---|---|---|
-| test_retirement_fsm (15), test_purse_harvest_honesty (2), test_purse_readmodel ordering (2) | 19 | the fork's tests still pass `container_name`; upstream uses one name for bot and container | API-2.1 |
-| test_stop_and_archive_bot_name (2), test_stop_and_archive_failure_paths (3) | 5 | upstream's stand-ins lack the fork's evidence methods | API-2.1 |
 | test_deploy_controllers_path_traversal (6), test_docker_service (2) | 8 | the deploy call is a coroutine in the fork and the tests do not await it; one finds the words network_mode="host" in an upstream comment | API-2.2 |
 | test_purse_readmodel endpoints (4), test_health_endpoint (1) | 5 | newer FastAPI: "first argument must be string or compiled pattern", included routers have no path. **Check whether the purse endpoints are really broken or only the test application** | API-2.3 |
 | test_config (1), test_cors_settings (1), test_env_template_matches_config (2) | 4 | settings prefix and CORS defaults of fork and upstream differ | API-2.3 |
@@ -17,11 +15,10 @@ are in `tests/test_nonkyc_live_api.py`, which needs the exchange; the gate leave
 | Phase | Entries |
 |---|---|
 | The operator (lock file) | 1 |
-| API-2.1 Retirement identity | 24 |
 | API-2.2 Docker service | 8 |
 | API-2.3 Application module and login policy | 5 |
 | Rehearsal on Linux (fail on upstream alone on Windows) | 9 |
-| **All** | **47** |
+| **All** | **23** |
 
 The first measurement had 67. 4 of them failed only because `tests/test_auth.py` loaded the application for the first time under
 replaced settings; it now loads it before that.
@@ -56,6 +53,20 @@ API-1.3 cleared its one entry. `test_no_bare_two_way_unpack_survives_in_the_serv
 the engine's split in `services/ledger_envelope_contract.py`. The helper cannot take its place, because it reads `DOGE-1-SOL`, which
 the engine refuses, and refuses `SOL-`, which the engine reads. Two new tests compare the copy and the helper with the installed
 engine. The docstring of that function quoted the line and was reworded, so that the search finds it once.
+
+API-2.1 cleared its 24 entries. Every test keeps its name:
+
+- The 19 tests of the fork (`test_retirement_fsm`, `test_purse_harvest_honesty`, `test_purse_readmodel`) failed on two arguments
+  that no longer exist. The shared helper `run_fsm` passes the one name, and the stand-in for Docker answers for a container of
+  that name, so that the real name resolution runs in each of them. Their assertions are unchanged.
+- The two tests of `test_stop_and_archive_bot_name.py` have stand-ins for the fork's MQTT replies, order check and evidence. They
+  look at the MQTT commands where they looked at `stop_bot`, and at the final write of the retirement where they looked at
+  `mark_bot_run_stopped`, which the retirement no longer calls.
+- The three tests of `test_stop_and_archive_failure_paths.py` described a rule that no longer holds: a run whose stop could not be
+  sent, or whose container did not stop, was closed as ERROR. A run now says STOPPED or ERROR only when its container was seen to
+  exit. The tests demand that the status stays, that the evidence names the failure, and that the bot stays in the active list.
+  The fourth test of that file, which was not in the list, demanded that the bot leaves the active list; it now demands the opposite.
+- `mark_bot_run_errored` stays in the orchestrator without a caller.
 
 ## What only PostgreSQL can prove
 
@@ -108,3 +119,9 @@ rehearsal in the Linux image has run them.
 - `OrdersRecorder` knows a fill without an exchange trade id by order, time, amount and price. Two such fills of one order that agree
   in all four cannot be told from one that is delivered twice, and are taken for one. A fill with an exchange trade id, as NonKYC
   gives, is not affected.
+- `POST /bot-orchestration/stop-bot` (`routers/bot_orchestration.py`, `stop_bot`) marks the run as STOPPED as soon as the broker has
+  taken the command, without an answer of the bot. The run stays UNVERIFIED, so no successor copies its state forward without the
+  override, but its status claims a stop that nobody has seen. A retirement that follows and fails leaves that status as it is.
+- `POST /docker/remove-container` (`routers/docker.py`, `remove_container`) removes the container before it archives. When the archive
+  fails, the instance folder stays, but the container's own log is gone. The retirement keeps the container in that case; its
+  bot has exited and left the active list, so the retirement cannot be repeated by its route, and this route is what is left.

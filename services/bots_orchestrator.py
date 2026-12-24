@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 import docker
+from docker.errors import NotFound
 
 from database import AsyncDatabaseManager, BotRunRepository, ControllerPerformanceRepository, OrderRepository
 from services.docker_service import DockerService
@@ -30,6 +31,13 @@ MQTT_RPC_ERROR = 400
 # (on_stop with executor store, exchange-acked cancel_all, connector removal,
 # markets-recorder stop) has completed (client/command/stop_command.py).
 _NO_STRATEGY_RUNNING = "no strategy is currently running"
+
+# The prefix by which the container name of an older deployment can differ from the name a caller gives.
+LEGACY_CONTAINER_PREFIX = "hummingbot-"
+
+
+class BotNameError(Exception):
+    """A name does not lead to exactly one bot container of this API. The message says why."""
 
 
 @dataclass(frozen=True)
@@ -150,6 +158,67 @@ class BotsOrchestrator:
             if container.status == "running" and self._is_our_container(container)
         ]
 
+    def _is_managed_container(self, name: str) -> bool:
+        """Whether there is a container of exactly this name, running or not, that is a bot of this API.
+
+        It is one when the discovery takes it (image and stack), or when it owns an instance folder,
+        the marker of the Docker routes. The folder has to be enough: an image that is built again
+        under the same tag leaves the bots that run on the old one without a tag.
+        """
+        try:
+            container = self.docker_client.containers.get(name)
+        except NotFound:
+            return False
+        if container.name != name:
+            return False  # the daemon also finds a container by its id
+        if self._is_our_container(container):
+            return True
+        try:
+            return os.path.isdir(DockerService.resolve_instance_dir(name))
+        except ValueError:
+            return False
+
+    async def resolve_bot_name(self, requested_name: str) -> str:
+        """The name of the bot that a caller means: the one name of its container, its folder under
+        bots/instances, its MQTT topic and its run.
+
+        That is the requested name when this API manages a container of that name. Otherwise it is
+        the only managed container whose name differs by LEGACY_CONTAINER_PREFIX.
+
+        Raises:
+            BotNameError: none or several match, the match may be another bot, or Docker cannot be asked.
+        """
+        loop = asyncio.get_running_loop()
+
+        async def is_managed(name: str) -> bool:
+            return await loop.run_in_executor(None, self._is_managed_container, name)
+
+        try:
+            if await is_managed(requested_name):
+                return requested_name
+            alternatives = [LEGACY_CONTAINER_PREFIX + requested_name]
+            without_prefix = requested_name.removeprefix(LEGACY_CONTAINER_PREFIX)
+            if without_prefix and without_prefix != requested_name:
+                alternatives.append(without_prefix)
+            matches = [name for name in alternatives if await is_managed(name)]
+        except Exception as e:
+            logger.error(f"Could not look up the container of bot '{requested_name}': {e}")
+            raise BotNameError(f"Docker could not be asked for the container of bot '{requested_name}'") from e
+
+        if not matches:
+            raise BotNameError(
+                f"This API manages no container named '{requested_name}', "
+                f"also not with the prefix '{LEGACY_CONTAINER_PREFIX}' added or removed"
+            )
+        if len(matches) > 1:
+            raise BotNameError(f"Several containers match '{requested_name}': {', '.join(matches)}")
+        if requested_name in self.active_bots:
+            raise BotNameError(
+                f"'{requested_name}' is an active bot without a container of this API, "
+                f"so the container '{matches[0]}' may be another bot"
+            )
+        return matches[0]
+
     def start(self):
         """Start the loop that monitors active bots."""
         # Start MQTT manager and update loop in async context
@@ -201,9 +270,10 @@ class BotsOrchestrator:
                 # Combine both sources
                 all_active_bots = set([bot for bot in docker_bots + mqtt_bots if not self.is_bot_stopping(bot)])
 
-                # Remove bots that are no longer active
+                # Remove bots that are no longer active. A bot that is being retired stays: its
+                # container may still run, and the retirement removes it when it has exited.
                 for bot_name in list(self.active_bots):
-                    if bot_name not in all_active_bots:
+                    if bot_name not in all_active_bots and not self.is_bot_stopping(bot_name):
                         self.mqtt_manager.clear_bot_data(bot_name)
                         del self.active_bots[bot_name]
 
@@ -224,14 +294,28 @@ class BotsOrchestrator:
             await asyncio.sleep(sleep_time)
 
     # Interact with a specific bot
+    def _command_refusal(self, bot_name: str) -> Optional[Dict[str, Any]]:
+        """The answer for a bot that takes no command now, or None when it takes one.
+
+        A bot that is being retired is still in active_bots, but a start or a new configuration
+        would undo the stop that the retirement waits for.
+        """
+        if bot_name not in self.active_bots:
+            logger.warning(f"Bot {bot_name} not found in active bots")
+            return {"success": False, "message": f"Bot {bot_name} not found"}
+        if self.is_bot_stopping(bot_name):
+            logger.warning(f"Bot {bot_name} is being stopped and archived, command refused")
+            return {"success": False, "message": f"Bot {bot_name} is being stopped and archived"}
+        return None
+
     async def start_bot(self, bot_name, **kwargs):
         """
         Start a bot with optional script.
         Maintains backward compatibility with kwargs.
         """
-        if bot_name not in self.active_bots:
-            logger.warning(f"Bot {bot_name} not found in active bots")
-            return {"success": False, "message": f"Bot {bot_name} not found"}
+        refusal = self._command_refusal(bot_name)
+        if refusal:
+            return refusal
 
         # Create StartCommandMessage.Request format
         data = {
@@ -250,9 +334,9 @@ class BotsOrchestrator:
         Stop a bot.
         Maintains backward compatibility with kwargs.
         """
-        if bot_name not in self.active_bots:
-            logger.warning(f"Bot {bot_name} not found in active bots")
-            return {"success": False, "message": f"Bot {bot_name} not found"}
+        refusal = self._command_refusal(bot_name)
+        if refusal:
+            return refusal
 
         # Create StopCommandMessage.Request format
         data = {
@@ -273,9 +357,9 @@ class BotsOrchestrator:
         Import a strategy configuration for a bot.
         Maintains backward compatibility.
         """
-        if bot_name not in self.active_bots:
-            logger.warning(f"Bot {bot_name} not found in active bots")
-            return {"success": False, "message": f"Bot {bot_name} not found"}
+        refusal = self._command_refusal(bot_name)
+        if refusal:
+            return refusal
 
         # Create ImportCommandMessage.Request format
         data = {"strategy": strategy}
@@ -287,9 +371,9 @@ class BotsOrchestrator:
         Configure bot parameters.
         Maintains backward compatibility.
         """
-        if bot_name not in self.active_bots:
-            logger.warning(f"Bot {bot_name} not found in active bots")
-            return {"success": False, "message": f"Bot {bot_name} not found"}
+        refusal = self._command_refusal(bot_name)
+        if refusal:
+            return refusal
 
         # Create ConfigCommandMessage.Request format
         data = {"params": params}
@@ -949,15 +1033,32 @@ class BotsOrchestrator:
         stays unconfirmed and the run finalizes UNVERIFIED — never fabricated,
         never defaulted to verified. Archival proceeds regardless; only the
         VERIFIED marker is withheld. The bot_runs row is flipped to STOPPED
-        only at finalization, after the container has actually exited — never
-        before the stop is even requested (the old code wrote STOPPED first).
+        or ERROR only after the container has actually exited — never before
+        the stop is even requested (the old code wrote STOPPED first). Until
+        then a failure is stored in the evidence, the run status stays, and the
+        bot stays in active_bots: it may still trade.
+
+        ``bot_name`` is resolved once, here (see resolve_bot_name), and every
+        step below uses the result. A name that cannot be resolved ends the
+        retirement with an error in the log, before anything is touched.
         """
+        try:
+            resolved_name = await self.resolve_bot_name(bot_name)
+        except BotNameError as e:
+            logger.error(f"Stop-and-archive for {bot_name} refused, nothing was touched: {e}")
+            return
+        if self.is_bot_stopping(resolved_name):
+            logger.error(f"Stop-and-archive for {resolved_name} refused: it is already being stopped and archived")
+            return
+
         evidence: Dict[str, Any] = {
             "initiated_at": self._utc_iso(),
+            "requested_name": bot_name,
+            "container_name": resolved_name,
             "skip_order_cancellation": bool(skip_order_cancellation),
         }
+        bot_name = resolved_name
         try:
-            timeouts = retirement_timeouts or RetirementTimeouts.from_env()
             logger.info(f"Starting background stop-and-archive for {bot_name}")
 
             # Step 1: Capture bot final status before stopping (while bot is still running)
@@ -969,11 +1070,16 @@ class BotsOrchestrator:
             except Exception as e:
                 logger.warning(f"Failed to capture final status for {bot_name}: {e}")
 
+            # Mark the bot as stopping. Nothing is awaited between the check above
+            # and this, so a second request for the same bot is always refused.
+            self.set_bot_stopping(bot_name)
+
+            timeouts = retirement_timeouts or RetirementTimeouts.from_env()
             account_name = await self._bot_run_account(bot_name)
             await self._persist_retirement_evidence(bot_name, evidence)
 
-            # Step 2: Mark the bot as stopping and request the stop, waiting for
-            # the bot's OWN response — publish success is not an acknowledgement.
+            # Step 2: Request the stop, waiting for the bot's OWN response —
+            # publish success is not an acknowledgement.
             if bot_name not in self.active_bots:
                 logger.error(
                     f"Bot {bot_name} not found in active bots — cannot request stop"
@@ -982,7 +1088,6 @@ class BotsOrchestrator:
                 await self._persist_retirement_evidence(bot_name, evidence)
                 return
 
-            self.set_bot_stopping(bot_name)
             logger.info(f"Stopping bot trading process for {bot_name}")
 
             async def _on_stop_published():
@@ -1143,9 +1248,18 @@ class BotsOrchestrator:
                 evidence["archived_at"] = self._utc_iso()
                 logger.info(f"Successfully archived bot data for {bot_name}")
             except Exception as e:
-                logger.error(f"Archive failed: {str(e)}")
+                logger.error(f"Archive failed, container {bot_name} is kept: {str(e)}")
                 evidence["archive_error"] = str(e)[:500]
-                # Continue with removal even if archive fails
+                # The container's own log exists nowhere else, so without an archive
+                # the container stays. It has exited: the run is over, but not archived.
+                evidence["container_kept"] = True
+                await self._finalize_retirement(
+                    bot_name,
+                    evidence,
+                    final_status=final_status,
+                    error_message=f"Archive failed, the container was kept: {evidence['archive_error']}",
+                )
+                return
             # Archive evidence must survive a crash during container removal —
             # persist BEFORE the next destructive stage, not at finalization.
             await self._persist_retirement_evidence(bot_name, evidence)
@@ -1183,16 +1297,24 @@ class BotsOrchestrator:
 
         except Exception as e:
             logging.error(f"Error in background stop-and-archive for {bot_name}: {str(e)}")
-            # Terminal error: the run is over but nothing more can be confirmed —
-            # finalize as ERROR / UNVERIFIED with the evidence gathered so far.
-            await self._finalize_retirement(bot_name, evidence, error_message=str(e))
+            if evidence.get("process_exited_at"):
+                # Terminal error: the run is over but nothing more can be confirmed —
+                # finalize as ERROR / UNVERIFIED with the evidence gathered so far.
+                await self._finalize_retirement(bot_name, evidence, error_message=str(e))
+            else:
+                # The bot may still be alive: leave the run status untouched
+                # (fail-closed). The run stays UNVERIFIED, the evidence says why.
+                evidence["failure"] = f"retirement aborted by an error: {str(e)[:500]}"
+                await self._persist_retirement_evidence(bot_name, evidence)
         finally:
             # Always clear the stopping status when the background task completes
             self.clear_bot_stopping(bot_name)
             logger.info(f"Cleared stopping status for bot {bot_name}")
 
-            # Remove bot from active_bots and clear all MQTT data
-            if bot_name in self.active_bots:
+            # Remove bot from active_bots and clear all MQTT data, but only after its
+            # container was seen to have exited. Otherwise the owner would lose sight of
+            # a bot that may still trade; update_active_bots removes it once it is gone.
+            if evidence.get("process_exited_at") and bot_name in self.active_bots:
                 self.mqtt_manager.clear_bot_data(bot_name)
                 del self.active_bots[bot_name]
                 logger.info(f"Removed bot {bot_name} from active_bots and cleared MQTT data")

@@ -35,7 +35,10 @@ class BotArchiver:
             os.remove(archive_path)  # Remove the local archive file
             shutil.rmtree(instance_dir)  # Remove the instance directory
         except NoCredentialsError:
+            # Nothing was uploaded. The caller must not take this for an archive: it
+            # removes the container after one.
             logger.error("Credentials not available for AWS S3.")
+            raise
 
     @staticmethod
     def compress_directory(source_dir, output_path):

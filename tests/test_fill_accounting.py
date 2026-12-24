@@ -1001,6 +1001,69 @@ class TestFillAndCreation:
         assert (order.status, float(order.filled_amount)) == ("PARTIALLY_FILLED", 1.0)
         assert order.exchange_order_id == "EX-1"
 
+    async def _order_without_the_exchange_id(self, db, recorder):
+        """A partial fill comes before the creation event, whose own write then fails."""
+        recorder._connector = SimpleNamespace(in_flight_orders={"ord-1": tracked_order("ord-1", amount=3)})
+        first = fill_event("ord-1", price=100, amount=1, exchange_trade_id="T1")
+        recorder._did_fill_order(0, None, first)
+        await finish_tasks(recorder)
+        with patch.object(OrderRepository, "get_order_by_client_id",
+                          new=AsyncMock(side_effect=RuntimeError("injected crash"))):
+            recorder._did_create_order(0, None, created_event("ord-1", amount=3, exchange_order_id="EX-1"))
+            await finish_tasks(recorder)
+        assert (await fetch_order(db)).exchange_order_id is None
+
+        recorder._connector.in_flight_orders["ord-1"] = tracked_order(
+            "ord-1", amount=3, state=OrderState.OPEN, exchange_order_id="EX-1")
+        return first
+
+    @pytest.mark.asyncio
+    async def test_a_later_fill_adds_the_missing_exchange_order_id(self, db):
+        recorder = make_recorder(db)
+        await self._order_without_the_exchange_id(db, recorder)
+
+        second = fill_event("ord-1", price=200, amount=1, exchange_trade_id="T2")
+        # The id and the fill are one transaction: when the fill fails, the id is not stored.
+        with patch.object(OrderRepository, "update_order_fill",
+                          new=AsyncMock(side_effect=RuntimeError("injected crash"))):
+            recorder._did_fill_order(0, None, second)
+            await finish_tasks(recorder)
+        assert (await fetch_order(db)).exchange_order_id is None
+
+        recorder._did_fill_order(0, None, second)
+        await finish_tasks(recorder)
+        order = await fetch_order(db)
+        assert order.exchange_order_id == "EX-1"
+        assert (order.status, float(order.filled_amount)) == ("PARTIALLY_FILLED", 2.0)
+        assert len(await fetch_trades(db)) == 2
+
+    @pytest.mark.asyncio
+    async def test_a_fill_that_is_delivered_again_adds_only_the_id(self, db):
+        recorder = make_recorder(db)
+        first = await self._order_without_the_exchange_id(db, recorder)
+
+        recorder._did_fill_order(0, None, first)
+        await finish_tasks(recorder)
+
+        order = await fetch_order(db)
+        assert order.exchange_order_id == "EX-1"
+        assert float(order.filled_amount) == 1.0
+        assert len(await fetch_trades(db)) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_fill_never_replaces_an_exchange_order_id(self, db):
+        recorder = make_recorder(db)
+        await recorder._handle_order_created(
+            created_event("ord-1", amount=2, exchange_order_id="EX-1"), TradeType.BUY)
+        recorder._connector = SimpleNamespace(in_flight_orders={
+            "ord-1": tracked_order("ord-1", amount=2, state=OrderState.OPEN, exchange_order_id="EX-2")})
+
+        recorder._did_fill_order(0, None, fill_event("ord-1", price=100, amount=1, exchange_trade_id="T1"))
+        await finish_tasks(recorder)
+
+        order = await fetch_order(db)
+        assert (order.exchange_order_id, float(order.filled_amount)) == ("EX-1", 1.0)
+
 
 class TestSameExchangeOrderId:
 

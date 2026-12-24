@@ -311,6 +311,15 @@ class OrdersRecorder:
                         **order_details,
                     })
 
+                # The creation event normally stores the exchange's id of the order. If its
+                # write failed, a fill is the next to know the id, and the next start needs it
+                # to ask the exchange about the order. An id that is there is never replaced.
+                if not order.exchange_order_id:
+                    exchange_order_id = (getattr(event, 'exchange_order_id', None)
+                                         or (order_details or {}).get("exchange_order_id"))
+                    if exchange_order_id:
+                        order.exchange_order_id = exchange_order_id
+
                 # CDX-006: insert the immutable trade FIRST — the DB unique
                 # constraints are the dedup authority. Aggregates are mutated
                 # ONLY when the insert actually inserted, in the same

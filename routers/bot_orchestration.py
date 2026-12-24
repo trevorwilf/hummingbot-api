@@ -7,7 +7,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 
 from deps import get_bot_archiver, get_bots_orchestrator, get_docker_service
 from models import StartBotAction, StopBotAction, V2ControllerDeployment, V2ScriptDeployment
-from services.bots_orchestrator import BotsOrchestrator
+from services.bots_orchestrator import BotNameError, BotsOrchestrator
 from services.docker_service import DockerService
 from services.resume_service import ResumeError, generate_instance_name, preview_resume
 from utils.bot_archiver import BotArchiver
@@ -423,31 +423,50 @@ async def stop_and_archive_bot(
     Gracefully stop a bot and archive its data in the background.
     This initiates a background task that will:
     1. Stop the bot trading process via MQTT
-    2. Wait 15 seconds for graceful shutdown
+    2. Wait for the bot's own confirmation, for zero open orders and for late fills
     3. Monitor and stop the Docker container
     4. Archive the bot data (locally or to S3)
-    5. Remove the container
+    5. Remove the container, unless the archive failed
+
+    The bot name is the name of its container. If this API manages no container of that name, the
+    only one that matches with the older "hummingbot-" prefix added or removed is used. If none or
+    several match, an error with the reason is returned and nothing is touched.
 
     Returns immediately with a success message while the process continues in the background.
     """
     try:
-        # The bot name is also the container name and the MQTT identity, so it is
-        # used verbatim everywhere below (no "hummingbot-" prefix is added anywhere).
         active_bots = list(bots_manager.active_bots.keys())
 
-        if bot_name not in active_bots:
+        def refused(message: str, reason: str):
             return {
                 "status": "error",
-                "message": (
-                    f"Bot '{bot_name}' not found in active bots. "
-                    f"Active bots: {active_bots}. Cannot perform graceful shutdown."
-                ),
+                "message": message,
                 "details": {
                     "bot_name": bot_name,
                     "active_bots": active_bots,
-                    "reason": "Bot must be actively managed via MQTT for graceful shutdown"
+                    "reason": reason
                 }
             }
+
+        # Resolved here only to answer the caller. The task gets the name as it was given, and
+        # resolves it at its own start for all of its steps.
+        try:
+            container_name = await bots_manager.resolve_bot_name(bot_name)
+        except BotNameError as e:
+            return refused(f"Bot '{bot_name}' cannot be stopped and archived: {e}. Nothing was touched.", str(e))
+
+        if container_name not in active_bots:
+            return refused(
+                f"Bot '{container_name}' not found in active bots. "
+                f"Active bots: {active_bots}. Cannot perform graceful shutdown.",
+                "Bot must be actively managed via MQTT for graceful shutdown"
+            )
+
+        if bots_manager.is_bot_stopping(container_name):
+            return refused(
+                f"Bot '{container_name}' is already being stopped and archived.",
+                "A stop and archive process is already running for this bot"
+            )
 
         # Add the background task
         background_tasks.add_task(
@@ -462,9 +481,10 @@ async def stop_and_archive_bot(
 
         return {
             "status": "success",
-            "message": f"Stop and archive process started for bot {bot_name}",
+            "message": f"Stop and archive process started for bot {container_name}",
             "details": {
                 "bot_name": bot_name,
+                "container_name": container_name,
                 "process": (
                     "The bot will be gracefully stopped, archived, and removed in the background. "
                     "This process typically takes 20-30 seconds."
