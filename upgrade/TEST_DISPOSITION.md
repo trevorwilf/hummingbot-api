@@ -81,6 +81,12 @@ rehearsal in the Linux image has run them.
 
 ## Known weaknesses, written down and not fixed
 
+- API-1.3, digits beyond a float (last review of the phase, findings 001, 005, 006 and V001). Amounts and prices that differ only from about the
+  17th significant digit on can be treated as equal: a recorded 0.299999999999999989 counts as a complete order of 0.3, a fill
+  of 0.000000000000000006 can vanish from an order's total, and two fills **without an exchange trade id** whose prices differ
+  only there count as one, or, for a row of an older build, as two. NonKYC gives every trade an id, so the fallback that the
+  last case needs is not used there. The trades themselves are stored in full.
+
 - The API calls the connector's order status update but never its trade recovery, so a fill that the user stream missed is not
   recovered for an order that the API placed itself. The bots are not affected; they run the whole polling loop.
 - `AccountsService.order_status_polling_loop` runs every minute but only writes the states the connector already holds. The
