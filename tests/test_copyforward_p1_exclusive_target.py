@@ -17,7 +17,7 @@ name generation and guard code.
 Test authenticity (batch prompt §"Test authenticity"): every test here drives the
 REAL ``create_hummingbot_instance`` / ``preview_resume`` / ``seed_resume_state``
 against a REAL filesystem under a chdir'd ``tmp_path``. The only mock is the
-Docker client — the one unavoidable external (its ``containers.run`` is a spy
+Docker client — the one unavoidable external (its ``containers.create`` is a spy
 that must never touch a daemon). Expected values come from the phase spec, not
 from running the implementation. Each test names, in a comment, the single-line
 implementation mutation it is built to catch.
@@ -39,6 +39,7 @@ import yaml
 from docker.errors import NotFound
 
 from database.repositories.bot_run_repository import REQUIRED_RETIREMENT_EVIDENCE
+from docker_stand_in import with_vpn
 from models import V2ControllerDeployment
 from services import docker_service
 from ledger_fixtures import valid_ledger_payload
@@ -157,7 +158,7 @@ def patched_security(monkeypatch, tmp_path):
 
 
 def make_docker_client(*, src_status="exited", src_not_found=True):
-    """The Docker daemon — the one unavoidable external. ``containers.run`` is a
+    """The Docker daemon — the one unavoidable external. ``containers.create`` is a
     spy that must never be called on an aborted deploy."""
     client = MagicMock()
     if src_not_found:
@@ -166,7 +167,7 @@ def make_docker_client(*, src_status="exited", src_not_found=True):
         container = MagicMock()
         container.status = src_status
         client.containers.get.return_value = container
-    return client
+    return with_vpn(client)
 
 
 def make_service(client, db_manager=None):
@@ -286,7 +287,7 @@ class TestExclusiveTargetCreation:
 
         assert exc.value.reason is ResumeAbortReason.DEST_EXISTS
         # No container may start for a refused deploy.
-        client.containers.run.assert_not_called()
+        client.containers.create.assert_not_called()
         # The operator's bytes are all still there, unchanged.
         assert _snapshot(target) == before
         assert (target / "data" / "sentinel.json").read_bytes() == SENTINEL_DATA
@@ -317,7 +318,7 @@ class TestExclusiveTargetCreation:
             )
 
         assert exc.value.reason is ResumeAbortReason.DEST_EXISTS
-        client.containers.run.assert_not_called()
+        client.containers.create.assert_not_called()
         assert _snapshot(target) == before
 
     @pytest.mark.asyncio
@@ -374,7 +375,7 @@ class TestExclusiveTargetCreation:
         response = await service.create_hummingbot_instance(make_deployment())
 
         assert response["success"] is True
-        client.containers.run.assert_called_once()
+        client.containers.create.assert_called_once()
         target = bots_tree / "instances" / NEW_NAME
         assert (target / "data" / LEDGER_NAME).read_bytes() == LEDGER_BYTES
         assert list((bots_tree / "instances").glob("*.staging-*")) == []
@@ -422,7 +423,7 @@ class TestFailureCleanupScope:
                 await service.create_hummingbot_instance(make_deployment())
 
         assert exc.value.reason is ResumeAbortReason.COPY_IO_ERROR
-        client.containers.run.assert_not_called()
+        client.containers.create.assert_not_called()
         # The staging dir this attempt created is gone...
         assert list((bots_tree / "instances").glob("*.staging-*")) == []
         # ...the target was never created...

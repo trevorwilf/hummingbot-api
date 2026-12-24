@@ -39,7 +39,12 @@ from hummingbot.client.config.config_crypt import ETHKeyFileSecretManger  # noqa
 from hummingbot.core.gateway.gateway_http_client import GatewayHttpClient  # noqa: E402
 from starlette.routing import Match, Route  # noqa: E402
 
-from config import refuse_unsafe_deployment, settings, warn_if_insecure_security_defaults  # noqa: E402
+from config import (  # noqa: E402
+    refuse_unsafe_deployment,
+    runs_on_the_nas,
+    settings,
+    warn_if_insecure_security_defaults,
+)
 from database import AsyncDatabaseManager  # noqa: E402
 from routers import (  # noqa: E402
     accounts,
@@ -169,7 +174,9 @@ async def lifespan(app: FastAPI):
     from utils.gateway_certs import ensure_gateway_certs
     parsed_gateway_url = urlparse(settings.gateway.url)
     gateway_use_ssl = parsed_gateway_url.scheme == "https"
-    if gateway_use_ssl:
+    # On the NAS this API creates no Gateway certificates and restarts no Gateway, here and further down.
+    manages_gateway = not runs_on_the_nas(settings.security)
+    if gateway_use_ssl and manages_gateway:
         # SEC-048: generate the shared mTLS cert set up front (idempotent; an existing CA is
         # reused untouched) and mirror the client certs into root_path()/certs, the only place
         # hummingbot's in-process GatewayHttpClient looks. Doing this at startup rather than
@@ -316,7 +323,7 @@ async def lifespan(app: FastAPI):
     # API container was recreated without the persisted bots/ mount), regenerate the cert set and
     # restart the Gateway so it loads a matching server cert. Non-fatal: the API must still boot
     # even when Docker is unavailable or the Gateway is simply not running.
-    if gateway_use_ssl:
+    if gateway_use_ssl and manages_gateway:
         try:
             reconcile = gateway_service.reconcile_certs()
             if reconcile.get("action") != "none":

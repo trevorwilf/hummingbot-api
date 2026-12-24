@@ -1,5 +1,5 @@
 import logging
-from typing import List
+from typing import List, Set
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -124,7 +124,8 @@ class SecuritySettings(BaseSettings):
       only, never use in production)
     - HBOT_API_DEBUG_MODE: disables auth for local debugging (default False; never enable in production)
     - HBOT_API_DEPLOYMENT: "nas" on the NAS, where the API refuses to start with debug mode on or with a default
-      password (see refuse_unsafe_deployment); empty everywhere else
+      password (see refuse_unsafe_deployment), and does not start Gateway, create its certificates or upgrade
+      itself (see runs_on_the_nas); empty everywhere else
     """
 
     username: str = Field(default="admin", description="API basic auth username (override via HBOT_API_USERNAME in production)")
@@ -134,7 +135,10 @@ class SecuritySettings(BaseSettings):
         default="a",
         description="Bot configuration encryption password (override via HBOT_API_CONFIG_PASSWORD in production)"
     )
-    deployment: str = Field(default="", description="Where this API runs: 'nas' refuses an unsafe start, empty does not")
+    deployment: str = Field(
+        default="",
+        description="Where this API runs: 'nas' refuses an unsafe start, Gateway and the self-upgrade; empty does not"
+    )
 
     model_config = SettingsConfigDict(
         env_prefix="HBOT_API_",
@@ -171,16 +175,24 @@ def warn_if_insecure_security_defaults(security: SecuritySettings) -> List[str]:
     return insecure
 
 
+def _deployments(security: SecuritySettings) -> Set[str]:
+    """HBOT_API_DEPLOYMENT counts as it stands in the environment, also when a nested HBOT_SECURITY gave another value."""
+    return {value.strip().lower() for value in (security.deployment, SecuritySettings().deployment)}
+
+
+def runs_on_the_nas(security: SecuritySettings) -> bool:
+    """Whether HBOT_API_DEPLOYMENT says that this API runs on the NAS."""
+    return "nas" in _deployments(security)
+
+
 def refuse_unsafe_deployment(security: SecuritySettings) -> None:
     """Raise if HBOT_API_DEPLOYMENT=nas and the login is switched off or a password is the default one or empty.
 
     A default user name does not stop the start; warn_if_insecure_security_defaults reports it. The message names
     the settings and never their values.
     """
-    # HBOT_API_DEPLOYMENT counts as it stands in the environment, also when a nested HBOT_SECURITY gave another value.
-    deployments = {value.strip().lower() for value in (security.deployment, SecuritySettings().deployment)}
-    if "nas" not in deployments:
-        if any(deployments):
+    if not runs_on_the_nas(security):
+        if any(_deployments(security)):
             logging.warning("HBOT_API_DEPLOYMENT has an unknown value, so the checks for the NAS are off. Known: nas")
         return
 

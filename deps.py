@@ -2,6 +2,7 @@ import math
 
 from fastapi import Depends, HTTPException, Request
 
+from config import runs_on_the_nas, settings
 from database import AsyncDatabaseManager
 from services.accounts_service import AccountsService
 from services.backtesting_service import BacktestingService
@@ -54,6 +55,20 @@ async def require_gateway_online(accounts_service: AccountsService = Depends(get
             status_code=503,
             detail=GATEWAY_UNAVAILABLE_DETAIL,
             headers={"Retry-After": GATEWAY_UNAVAILABLE_RETRY_AFTER},
+        )
+
+
+async def refuse_on_the_nas() -> None:
+    """Guard for the routes that can start a container outside the VPN or replace one of the stack.
+
+    Attach per route with ``dependencies=[Depends(refuse_on_the_nas)]``. It answers before the route runs, so
+    nothing reaches Docker. The routes that only read a status stay without it.
+    """
+    if runs_on_the_nas(settings.security):
+        raise HTTPException(
+            status_code=403,
+            detail="Switched off on the NAS (HBOT_API_DEPLOYMENT=nas): this can start a container outside the VPN "
+                   "or replace one of the stack. Nothing was changed.",
         )
 
 

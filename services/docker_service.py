@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -15,7 +16,7 @@ from docker.errors import DockerException, NotFound
 from docker.types import LogConfig
 from requests.exceptions import ConnectionError as RequestsConnectionError
 
-from config import settings
+from config import runs_on_the_nas, settings
 from models import V2ControllerDeployment
 from services.resume_service import (
     ResumeAbortReason,
@@ -26,6 +27,7 @@ from services.resume_service import (
     stage_controller_config,
 )
 from models.bot_orchestration import validate_safe_config_name
+from utils.compose import _repository
 from utils.file_system import fs_util
 from utils.gateway_certs import ensure_gateway_certs, gateway_certs_dir
 
@@ -54,6 +56,9 @@ _deploy_lock_users: Dict[str, int] = {}
 # How many times to re-roll a staging suffix on the (vanishingly unlikely)
 # chance the random name already exists.
 _STAGING_NAME_ATTEMPTS = 5
+
+# The only form of DOCKER_BOT_NETWORK_MODE: the network of one container, by its name or id.
+_VPN_NETWORK_MODE = re.compile(r"container:[A-Za-z0-9][A-Za-z0-9_.-]*")
 
 # ---------------------------------------------------------------------------
 # No-replace promote (CDX-R01)
@@ -288,13 +293,94 @@ class DockerService:
 
     @staticmethod
     def _get_bot_network_mode() -> str:
-        """Return the network_mode for spawned bot containers.
+        """The setting DOCKER_BOT_NETWORK_MODE: 'container:' and the name or id of the VPN container.
 
-        Reads DOCKER_BOT_NETWORK_MODE from env (default: 'host').
-        In the VPN stack this should be set to 'container:<gluetun_container_name>'
-        so all bot traffic is routed through the VPN tunnel.
+        There is no default and no other form. All traffic of a bot goes through the VPN tunnel, so
+        without a VPN container there is no network a bot could start in.
+
+        Raises:
+            ResumeError: ``VPN_NOT_READY``, mapped to 409.
         """
-        return os.environ.get("DOCKER_BOT_NETWORK_MODE", "host")
+        network_mode = os.environ.get("DOCKER_BOT_NETWORK_MODE", "")
+        if not _VPN_NETWORK_MODE.fullmatch(network_mode):
+            raise ResumeError(
+                ResumeAbortReason.VPN_NOT_READY,
+                f"The setting DOCKER_BOT_NETWORK_MODE {'has another form' if network_mode else 'is not set'}. It must "
+                f"be 'container:' followed by the name or id of the VPN container. No bot starts without the VPN.",
+            )
+        return network_mode
+
+    def _ready_vpn_container(self):
+        """The container that DOCKER_BOT_NETWORK_MODE names. It runs and, if it has a health check, is healthy.
+
+        Every other answer of Docker is a refusal, and so is no answer or one that cannot be read.
+
+        Raises:
+            ResumeError: ``VPN_NOT_READY``, mapped to 409.
+        """
+        name = self._get_bot_network_mode().split(":", 1)[1]
+
+        def refusal(reason: str) -> ResumeError:
+            return ResumeError(
+                ResumeAbortReason.VPN_NOT_READY,
+                f"The VPN container '{name}' (setting DOCKER_BOT_NETWORK_MODE) {reason}. No bot starts without the VPN.",
+            )
+
+        try:
+            vpn = self.client.containers.get(name)
+            state = vpn.attrs["State"]
+            status = state["Status"]
+            health = state["Health"]["Status"] if state.get("Health") else "none"
+            if not vpn.id:
+                raise ValueError("the container has no id")
+        except NotFound as e:
+            raise refusal("does not exist") from e
+        except Exception as e:
+            # The daemon's own string goes to the log only (see _failure).
+            logger.error(f"Could not check the VPN container '{name}': {e!r}")
+            raise refusal("could not be checked with Docker") from e
+        if status != "running":
+            raise refusal(f"does not run (status: {status})")
+        if health not in ("healthy", "none"):
+            raise refusal(f"is not healthy (health: {health})")
+        return vpn
+
+    def _find_bot_image(self, requested: Optional[str]) -> str:
+        """The image for a new bot: the requested one, or else the one of the setting DOCKER_BOT_IMAGE.
+
+        Only an image of the setting's repository has the owner's connector, so another one is refused.
+        It must be on the machine already: a bot's image is never pulled.
+
+        Raises:
+            ResumeError: ``BOT_IMAGE_REFUSED``, mapped to 409.
+        """
+        def refusal(message: str) -> ResumeError:
+            return ResumeError(ResumeAbortReason.BOT_IMAGE_REFUSED, f"{message} Nothing was deployed.")
+
+        setting = os.environ.get("DOCKER_BOT_IMAGE", "").strip()
+        repository = _repository(setting)
+        if not repository:
+            raise refusal("The setting DOCKER_BOT_IMAGE names no image, and there is no other default.")
+        image = requested or setting
+        # The whole repository name counts. As a mere beginning it would also allow 'name-of-somebody-else:1'.
+        if _repository(image) != repository:
+            raise refusal(f"Image '{image}' is not from '{repository}', the repository of the setting DOCKER_BOT_IMAGE.")
+        try:
+            self.client.images.get(image)
+        except NotFound as e:
+            raise refusal(f"Image '{image}' is not on this machine, and it is never pulled.") from e
+        except Exception as e:
+            logger.error(f"Could not look for the bot image '{image}': {e!r}")
+            raise refusal(f"Docker could not be asked for image '{image}'.") from e
+        return image
+
+    def check_bot_start(self, requested_image: Optional[str]) -> Tuple[str, str]:
+        """``(id of the VPN container, image)`` for a new bot. Only asks Docker; nothing is written or started.
+
+        Raises:
+            ResumeError: ``VPN_NOT_READY`` or ``BOT_IMAGE_REFUSED``, mapped to 409.
+        """
+        return self._ready_vpn_container().id, self._find_bot_image(requested_image)
 
     @staticmethod
     def _get_compose_labels(instance_name: str) -> dict:
@@ -457,10 +543,23 @@ class DockerService:
             return self._failure(f"Could not stop container '{container_name}'")
 
     def start_container(self, container_name):
+        """Start a stopped bot again, only behind the VPN like a new one.
+
+        A container keeps the network it was created with. A bot from before that rule, or one whose VPN
+        container was replaced since, is refused and has to be deployed again.
+        """
         try:
             container = self.client.containers.get(container_name)
+            vpn = self._ready_vpn_container()
+            network_mode = (container.attrs.get("HostConfig") or {}).get("NetworkMode")
+            if network_mode not in (f"container:{vpn.id}", f"container:{vpn.name}"):
+                return self._failure(
+                    f"Bot '{container_name}' was not created in the network of the VPN container, so it was not "
+                    f"started. Deploy it again.", error="outside_vpn")
             container.start()
             return {"success": True, "message": f"Container {container_name} started."}
+        except ResumeError as e:
+            return self._failure(e.message, error="outside_vpn")
         except NotFound:
             return self._failure(f"No such container: {container_name}", error="not_found")
         except DockerException as e:
@@ -702,6 +801,10 @@ class DockerService:
         source_credentials_dir = os.path.join("bots", 'credentials', config.credentials_profile)
         self._ensure_contained(source_credentials_dir, os.path.join("bots", "credentials"), "credentials_profile")
 
+        # API-3.1 — also before any filesystem mutation: without the VPN and its image there is no bot to
+        # stage. The image is written back, so the run is recorded with the one that was really used.
+        vpn_id, config.image = self.check_bot_start(config.image)
+
         # CDX-001 — exclusive creation, staged build, atomic promote. Held across
         # the whole window so a concurrent deploy of this name cannot slip
         # between the existence check and the promote.
@@ -725,7 +828,7 @@ class DockerService:
                 raise
 
         response = self._run_instance_container(
-            config, bots_path, instance_name, instance_dir, gateway_certs_host_dir
+            config, bots_path, instance_name, instance_dir, gateway_certs_host_dir, vpn_id
         )
 
         # Surface the resume hook's structured warnings (CONTRACT C1's opt-out skip
@@ -941,8 +1044,8 @@ class DockerService:
         # docker-compose.yml) needs every instance to present the login that the API itself uses —
         # the credential templates under bots/credentials/ ship with empty mqtt_username/password.
         # Without a configured login both fields stay as the template has them.
-        # mqtt_host is deliberately left untouched in either case: the bot runs in the network that
-        # DOCKER_BOT_NETWORK_MODE names (_get_bot_network_mode), which need not be the network of the
+        # mqtt_host is deliberately left untouched in either case: the bot runs in the network of the VPN
+        # container (_get_bot_network_mode), which need not be the network of the
         # API. The address the API uses may not lead to the broker from there; the template's does.
         if settings.broker.login_is_configured():
             mqtt_bridge = client_config.get('mqtt_bridge') or {}
@@ -954,8 +1057,10 @@ class DockerService:
         # cert set. Cert keys are decrypted inside the container with CONFIG_PASSWORD, so this
         # is only enabled when a config password is set. Generation is idempotent: the instance
         # reuses (or seeds) the same CA the Gateway uses.
+        # On the NAS no Gateway certificates are created, so there the bot keeps the Gateway section of
+        # its template and gets no certificates.
         gateway_certs_host_dir = None
-        if settings.security.config_password:
+        if settings.security.config_password and not runs_on_the_nas(settings.security):
             # Generate/locate the shared cert set (written to the local-base dir) and resolve the
             # matching HOST path for the bind-mount source.
             ensure_gateway_certs(settings.security.config_password)
@@ -969,7 +1074,7 @@ class DockerService:
         # Copy-forward resume hook (COPY_FORWARD_HOOK_DESIGN.md §3/§4): seed the new
         # instance's data/ from the prior run's state files — after config staging
         # (the staged controller YAMLs drive the copy set) and strictly before
-        # containers.run. With resume_mode "off" the hook is not invoked and the
+        # containers.create. With resume_mode "off" the hook is not invoked and the
         # deploy path is identical to pre-hook behavior. On any ResumeError the hook
         # logs bot_resume_failed, removes the staging dir it was told this attempt
         # created, and re-raises — the container never starts on a failed or
@@ -1004,8 +1109,17 @@ class DockerService:
         instance_name: str,
         instance_dir: str,
         gateway_certs_host_dir,
+        vpn_id: str,
     ):
-        """Launch the container for an instance that is fully built and promoted."""
+        """Launch the container for an instance that is fully built and promoted, in the network of the
+        VPN container ``vpn_id``.
+
+        The new container is read back after its start. One that is not known to be in that network is
+        stopped and removed at once; no setting skips this.
+
+        Raises:
+            ResumeError: ``BOT_OUTSIDE_VPN``, mapped to 409.
+        """
         # Set up Docker volumes
         instance_conf = os.path.abspath(os.path.join(bots_path, instance_dir, 'conf'))
         instance_connectors = os.path.abspath(os.path.join(bots_path, instance_dir, 'conf', 'connectors'))
@@ -1053,28 +1167,69 @@ class DockerService:
                 'max-size': '10m',
                 'max-file': "5",
             })
-        network_mode = self._get_bot_network_mode()
+        network_mode = f"container:{vpn_id}"
         labels = self._get_compose_labels(instance_name)
         logger.info(
             f"Launching bot '{instance_name}' with "
             f"network_mode={network_mode}, labels={labels}"
         )
         try:
-            self.client.containers.run(
+            # Created and started in two steps: containers.run() pulls an image that is not on the machine.
+            container = self.client.containers.create(
                 image=config.image,
                 name=instance_name,
                 volumes=volumes,
                 environment=environment,
                 network_mode=network_mode,
                 labels=labels,
+                security_opt=["no-new-privileges"],
                 detach=True,
                 tty=True,
                 stdin_open=True,
                 log_config=log_config,
             )
-            return {"success": True, "message": f"Instance {instance_name} created successfully."}
-        except docker.errors.DockerException as e:
+        except DockerException as e:
             return {"success": False, "message": str(e)}
+
+        try:
+            container.start()
+        except Exception as e:
+            # Also a start without an answer in time: the bot may run by now, and nobody has seen where.
+            outcome = self._discard_container(container, instance_name)
+            if not isinstance(e, DockerException):
+                raise
+            return {"success": False, "message": f"{e} {outcome}"}
+
+        try:
+            container.reload()
+            actual_network_mode = container.attrs["HostConfig"]["NetworkMode"]
+        except Exception as e:
+            logger.error(f"Could not read back the network of the new bot '{instance_name}': {e}")
+            actual_network_mode = None
+        if actual_network_mode != network_mode:
+            outcome = self._discard_container(container, instance_name)
+            raise ResumeError(
+                ResumeAbortReason.BOT_OUTSIDE_VPN,
+                f"Bot '{instance_name}' was started, but it is not known to be in the network of the VPN container. "
+                f"{outcome}",
+            )
+        return {"success": True, "message": f"Instance {instance_name} created successfully."}
+
+    @staticmethod
+    def _discard_container(container, instance_name: str) -> str:
+        """Stop a new bot at once and remove it. Returns what came of it, for the answer to the caller."""
+        try:
+            container.stop(timeout=0)
+        except Exception as e:
+            logger.error(f"Could not stop the new bot '{instance_name}', removing it by force: {e}")
+        try:
+            container.remove(force=True)
+        except NotFound:
+            pass  # it is gone already
+        except Exception as e:
+            logger.critical(f"The new bot '{instance_name}' could NOT be removed and may still run: {e}")
+            return "Its container could NOT be removed and may still run. Stop and remove it by hand at once."
+        return "Its container was stopped and removed."
 
     def _start_cleanup_thread(self):
         """Start the background cleanup thread"""

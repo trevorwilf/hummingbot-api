@@ -77,6 +77,7 @@ from database.repositories.bot_run_repository import (
     missing_retirement_evidence,
 )
 from deps import get_bot_archiver, get_bots_orchestrator, get_docker_service
+from docker_stand_in import VPN_ID, with_vpn
 from routers.bot_orchestration import get_active_bots_status
 from routers.bot_orchestration import stop_and_archive_bot as stop_and_archive_endpoint
 from routers.docker import router as docker_router
@@ -1135,12 +1136,12 @@ class TestOneName:
     async def test_a_container_that_the_deployment_starts_is_managed(self, db, bot1_folder):
         """The mounts are those that the real deployment asks Docker for, so the two cannot drift."""
         service = DockerService.__new__(DockerService)
-        service.client = MagicMock()
+        service.client = with_vpn(MagicMock())
         answer = service._run_instance_container(
             SimpleNamespace(image="own/image:1", script_config=None, headless=False), HOST_BOTS_PATH, "bot1",
-            os.path.join("bots", "instances", "bot1"), None)
+            os.path.join("bots", "instances", "bot1"), None, VPN_ID)
         assert answer["success"] is True
-        started = service.client.containers.run.call_args.kwargs
+        started = service.client.containers.create.call_args.kwargs
         container = docker_container(started["name"], image=None)
         container.attrs = {"Mounts": [
             {"Type": "bind", "Source": source, "Destination": target["bind"]}

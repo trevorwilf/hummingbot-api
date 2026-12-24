@@ -3,7 +3,7 @@ from typing import Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from deps import get_accounts_service, get_gateway_service, require_gateway_online
+from deps import get_accounts_service, get_gateway_service, refuse_on_the_nas, require_gateway_online
 from models import AddPoolRequest, AddTokenRequest, GatewayConfig, GatewayStatus, UpdateApiKeysRequest
 from services.accounts_service import AccountsService
 from services.gateway_client import GatewayError, check_gateway_error
@@ -92,12 +92,12 @@ async def get_gateway_status(gateway_service: GatewayService = Depends(get_gatew
     return gateway_service.get_status()
 
 
-@router.post("/start")
+@router.post("/start", dependencies=[Depends(refuse_on_the_nas)])
 async def start_gateway(
     config: GatewayConfig,
     gateway_service: GatewayService = Depends(get_gateway_service)
 ):
-    """Start Gateway container."""
+    """Start Gateway container, with its certificates. Refused with 403 on the NAS."""
     result = gateway_service.start(config)
     if not result["success"]:
         if "already running" in result["message"]:
@@ -117,7 +117,7 @@ async def stop_gateway(gateway_service: GatewayService = Depends(get_gateway_ser
     return result
 
 
-@router.post("/restart")
+@router.post("/restart", dependencies=[Depends(refuse_on_the_nas)])
 async def restart_gateway(
     config: Optional[GatewayConfig] = None,
     gateway_service: GatewayService = Depends(get_gateway_service)
@@ -127,6 +127,7 @@ async def restart_gateway(
 
     If config is provided, the container will be removed and recreated with new configuration.
     If no config is provided, the container will be stopped and started with existing configuration.
+    Refused with 403 on the NAS.
     """
     result = gateway_service.restart(config)
     if not result["success"]:

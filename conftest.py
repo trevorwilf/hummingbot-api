@@ -13,14 +13,18 @@ OWN_LOGIN = ("own-user", "own-login-word")
 
 # The settings that carry a login, a key or an address, by their own names and as a whole section (HBOT_SECURITY and so on).
 # LOGFIRE_TOKEN is not one of config.py's: main.py starts logfire, which sends to its service as soon as it finds a token.
+# DOCKER_BOT_ is not either: docker_service.py reads the network and the image of a new bot itself, and refuses without them.
 for _name in list(os.environ):
     if _name.upper().startswith(("HBOT_API_", "HBOT_SECURITY", "BROKER_", "HBOT_BROKER", "DATABASE_", "HBOT_DATABASE",
-                                 "AWS_", "HBOT_AWS", "GATEWAY_", "HBOT_GATEWAY", "CORS_", "HBOT_CORS", "LOGFIRE_TOKEN")):
+                                 "AWS_", "HBOT_AWS", "GATEWAY_", "HBOT_GATEWAY", "CORS_", "HBOT_CORS", "LOGFIRE_TOKEN",
+                                 "DOCKER_BOT_")):
         del os.environ[_name]
 os.environ.update({
     "HBOT_API_USERNAME": OWN_LOGIN[0],
     "HBOT_API_PASSWORD": OWN_LOGIN[1],
     "HBOT_API_CONFIG_PASSWORD": "own-config-word",
+    "DOCKER_BOT_NETWORK_MODE": "container:stack-vpn",
+    "DOCKER_BOT_IMAGE": "hummingbot/hummingbot:v2.9",
 })
 
 # A .env file is not read either. main.py loads it each time it is run, config.py takes the one in the current folder.

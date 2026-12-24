@@ -130,12 +130,13 @@ class BotsOrchestrator:
 
     @staticmethod
     def hummingbot_containers_filter(container):
-        """Filter for Hummingbot containers based on image name pattern."""
+        """Filter for Hummingbot containers based on image name pattern. An image can have several names, in any
+        order; one that matches is enough."""
         try:
-            image_name = container.image.tags[0] if container.image.tags else str(container.image)
-            # Match: hummingbot/hummingbot:*, hummingbot-nonkyc:*, or any */hummingbot:*
+            image_names = container.image.tags or [str(container.image)]
+            # Match: hummingbot/hummingbot:*, hummingbot-nonkyc:* (its tag is a commit), or any */hummingbot:*
             pattern = r'(.*\/)?hummingbot(-nonkyc)?:'
-            return bool(re.match(pattern, image_name))
+            return any(re.match(pattern, image_name) for image_name in image_names)
         except Exception:
             return False
 

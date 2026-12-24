@@ -57,6 +57,7 @@ import pytest
 from docker.errors import NotFound as DockerNotFound
 
 from database.repositories.bot_run_repository import REQUIRED_RETIREMENT_EVIDENCE
+from docker_stand_in import with_vpn
 from ledger_fixtures import valid_ledger_payload
 from models.bot_orchestration import V2ControllerDeployment
 from services.docker_service import DockerService
@@ -1092,7 +1093,7 @@ class TestResolverIndeterminateProbes:
 #     on the response, and writes NO manifest.
 #   * resume_accept_ungraceful stays REQUEST-ONLY (never a yml key).
 #   * preview reports the SAME source and plan the deploy uses (shared helper).
-# Filesystem via tmp_path; Docker is a MagicMock (containers.run is a spy, never
+# Filesystem via tmp_path; Docker is a MagicMock (containers.create is a spy, never
 # a real daemon); DB is fake repos.
 
 # Dashboard reality (spec §4): the controller id is stable; instance names embed
@@ -1216,9 +1217,7 @@ def _p3_client(*, src_not_found=True, src_status="exited", on_run=None):
         container = MagicMock()
         container.status = src_status
         client.containers.get.return_value = container
-    if on_run is not None:
-        client.containers.run.side_effect = on_run
-    return client
+    return with_vpn(client, on_create=on_run)
 
 
 def _p3_service(client, db_manager=None):
@@ -1407,7 +1406,7 @@ class TestFlagDrivenDeploy:
         response = await service.create_hummingbot_instance(_p3_deployment())
 
         assert response["success"] is True
-        client.containers.run.assert_called_once()
+        client.containers.create.assert_called_once()
         manifest = _p3_read_manifest(p3_bots)
         # Resolved by the controller flag, off the identity-keyed source.
         assert manifest["resolution"] == "controller_flag"
@@ -1543,7 +1542,7 @@ class TestFlagDrivenDeploy:
         response = await service.create_hummingbot_instance(_p3_deployment())
 
         assert response["success"] is True
-        client.containers.run.assert_called_once()
+        client.containers.create.assert_called_once()
         # No manifest: nothing was resumed.
         assert not (_p3_new_data(p3_bots) / "resume.manifest.json").exists()
         assert not (_p3_new_data(p3_bots) / P3_LEDGER).exists()
@@ -1571,7 +1570,7 @@ class TestFlagDrivenDeploy:
                 _p3_deployment(resume_accept_ungraceful=False)
             )
         assert ei.value.reason == ResumeAbortReason.UNGRACEFUL_SOURCE
-        client.containers.run.assert_not_called()
+        client.containers.create.assert_not_called()
         # No half-seeded instance left behind.
         assert not (p3_bots / "instances" / P3_NEW).exists()
 

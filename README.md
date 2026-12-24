@@ -75,9 +75,14 @@ After hummingbot-api is running, these services are available:
 | **EMQX** | 127.0.0.1:1883 | — | MQTT broker (auth required, loopback-only) |
 | **EMQX Dashboard** | http://127.0.0.1:18083 | — | Broker admin (`admin` / `BROKER_DASHBOARD_PASSWORD`) |
 
+> **Bots run behind a VPN container.** A bot starts only in the network of the container that
+> `DOCKER_BOT_NETWORK_MODE` names, and only from the image that `DOCKER_BOT_IMAGE` names (see
+> [Configuration](#configuration)). The compose files here have no VPN container, so with them alone every
+> deployment is refused. The bot reaches the broker at the address in its credentials profile
+> (`conf_client.yml`), which must lead there from the network of the VPN container.
+
 > **Broker access.** The broker requires a username and password and is published on the loopback
-> interface only — bot containers run with `network_mode: host` and reach it at `127.0.0.1:1883`,
-> while the API reaches it in-network as `emqx:1883`. Credentials come from `BROKER_USERNAME` /
+> interface only, while the API reaches it in-network as `emqx:1883`. Credentials come from `BROKER_USERNAME` /
 > `BROKER_PASSWORD` in `.env`; `make deploy` seeds them into the broker via `make emqx-auth`.
 > To change them afterwards, edit `.env` and run `make emqx-auth-reset` — EMQX only imports the
 > bootstrap file for accounts it does not already have.
@@ -102,9 +107,8 @@ After hummingbot-api is running, these services are available:
 > without publishing the API to the internet.
 
 PostgreSQL and EMQX are bound to `127.0.0.1` only — they're never reachable
-from another machine, on the tailnet or otherwise. Bot containers still reach
-them fine (they run with `network_mode: host`, so `127.0.0.1` is their host's
-loopback too).
+from another machine, on the tailnet or otherwise. A bot is in the network of the
+VPN container, so for it `127.0.0.1` is that container and not this machine.
 
 ## Connect AI Assistant (MCP)
 
@@ -171,9 +175,15 @@ HBOT_API_USERNAME=...       # API username
 HBOT_API_PASSWORD=...       # API password
 HBOT_API_CONFIG_PASSWORD=...  # Encrypts bot credentials
 HBOT_API_DEBUG_MODE=false   # true switches the login off and the documentation pages on
-HBOT_API_DEPLOYMENT=nas     # Only on the NAS: no start in debug mode or with a default password
+HBOT_API_DEPLOYMENT=nas     # Only on the NAS: no start in debug mode or with a default password,
+                            # and no Gateway start, Gateway certificates or self-upgrade
 DATABASE_URL=...            # PostgreSQL connection
 GATEWAY_URL=...             # Gateway URL (for DEX)
+
+# Bots. Without these two every deployment is refused; there is no default
+DOCKER_BOT_NETWORK_MODE=container:<vpn>     # Name or id of the VPN container; it must run and be healthy
+DOCKER_BOT_IMAGE=hummingbot-nonkyc:<commit> # Must be on this machine, it is never pulled. A request may
+                                            # name another image of the same repository
 
 # Performance snapshots and backtests
 PERFORMANCE_EXECUTOR_SNAPSHOT_INTERVAL=60   # Seconds between live executor snapshots

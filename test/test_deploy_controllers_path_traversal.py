@@ -12,6 +12,8 @@ import io
 import os
 import shutil
 from contextlib import contextmanager
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import yaml
@@ -77,12 +79,13 @@ def _recorded_files(monkeypatch):
 async def _create_instance(root, monkeypatch):
     monkeypatch.chdir(root)
     # No config password => the deployment bails out right after the config copy, so the test
-    # never needs a live Docker daemon.
+    # never needs a live Docker daemon. Before the copy it only asks for the VPN container.
     monkeypatch.setattr(settings.security, "config_password", "")
 
     service = DockerService.__new__(DockerService)
     service.SOURCE_PATH = str(root)
-    service.client = None
+    service.client = MagicMock()
+    service.client.containers.get.return_value = SimpleNamespace(id="5e" * 32, attrs={"State": {"Status": "running"}})
     deployment = V2ControllerDeployment(
         instance_name="testbot",
         credentials_profile="master_account",

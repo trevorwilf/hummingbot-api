@@ -15,6 +15,7 @@ router = APIRouter(tags=["Docker"], prefix="/docker")
 # built to carry on past one; translating it is the HTTP layer's job.
 _STATUS_BY_ERROR = {
     "not_found": 404,
+    "outside_vpn": 409,
     "docker_error": 502,
 }
 
@@ -266,6 +267,7 @@ async def start_container(container_name: str, docker_service: DockerService = D
         HTTPException: 400 if the container is not a bot managed by this API
         HTTPException: 404 if no container by that name exists
         HTTPException: 409 while its bot is being stopped and archived
+        HTTPException: 409 if the VPN container is not ready, or the bot was not created in its network
         HTTPException: 502 if the Docker daemon refused or could not be reached
     """
     _require_api_managed_container(container_name)

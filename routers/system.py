@@ -7,7 +7,7 @@ import psutil
 from fastapi import APIRouter, Depends, HTTPException
 
 from config import settings
-from deps import get_docker_service, get_self_upgrade_service
+from deps import get_docker_service, get_self_upgrade_service, refuse_on_the_nas
 from models import SelfUpgradeRequest
 from services.docker_service import DockerService
 from services.self_upgrade import SelfUpgradeRefused, SelfUpgradeService
@@ -175,7 +175,7 @@ async def get_upgrade_preflight(upgrade_service: SelfUpgradeService = Depends(ge
     return await upgrade_service.preflight()
 
 
-@router.post("/upgrade", status_code=202)
+@router.post("/upgrade", status_code=202, dependencies=[Depends(refuse_on_the_nas)])
 async def start_upgrade(
     request: Optional[SelfUpgradeRequest] = None,
     upgrade_service: SelfUpgradeService = Depends(get_self_upgrade_service),
@@ -196,6 +196,7 @@ async def start_upgrade(
         so the result is read back from /system/upgrade/status after it restarts.
 
     Raises:
+        HTTPException: 403 on the NAS, before anything is asked of Docker.
         HTTPException: 409 when the upgrade is refused. Nothing was pulled, and nothing
             on the server was changed.
     """

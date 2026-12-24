@@ -48,6 +48,25 @@ class TestContainerFilter:
         container = make_container("hummingbot/hummingbot:v1.28.0")
         assert BotsOrchestrator.hummingbot_containers_filter(container) is True
 
+    COMMIT = "0123456789abcdef0123456789abcdef01234567"
+
+    @pytest.mark.parametrize("tags", [
+        [f"hummingbot-nonkyc:{COMMIT}"],
+        ["backup:1", f"hummingbot-nonkyc:{COMMIT}"],
+        ["hummingbot/hummingbot:latest", "own-name:1"],
+    ], ids=["a_commit", "not_the_first_name", "an_old_name_and_another"])
+    def test_matches_the_old_and_the_new_names(self, make_container, tags):
+        """API-3.1: a bot's image is named after its commit. An image that has several names has them in any order."""
+        container = make_container(None)
+        container.image.tags = tags
+        assert BotsOrchestrator.hummingbot_containers_filter(container) is True
+
+    @pytest.mark.parametrize("tag", [
+        f"hummingbot-api-nonkyc:{COMMIT}", "hummingbot/hummingbot-api:latest", f"not-hummingbot-nonkyc:{COMMIT}"])
+    def test_rejects_the_api_and_look_alikes(self, make_container, tag):
+        """The API runs on the same machine, and a bot can be stopped and removed."""
+        assert BotsOrchestrator.hummingbot_containers_filter(make_container(tag)) is False
+
     def test_rejects_unrelated_image(self, make_container):
         """Should NOT match unrelated images."""
         container = make_container("postgres:16")

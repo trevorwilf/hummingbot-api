@@ -34,6 +34,7 @@ import time
 import uuid
 from typing import Any, Dict, Optional
 
+from config import runs_on_the_nas, settings
 from utils.compose import config_files, describe_container, own_container, pinning
 
 logger = logging.getLogger(__name__)
@@ -259,6 +260,14 @@ class SelfUpgradeService:
         # operator came to find out.
         info["running_executors"] = await self._running_executors()
         info["running_bots"] = await self._running_bots()
+
+        # Before the registry is asked: the daemon would ask it from outside the VPN.
+        if runs_on_the_nas(settings.security):
+            info["blocked_reason"] = (
+                "The self-upgrade is switched off on the NAS (HBOT_API_DEPLOYMENT=nas). "
+                "Upgrade this server with its own stack files."
+            )
+            return info
 
         if info["compose"] is None:
             info["blocked_reason"] = (

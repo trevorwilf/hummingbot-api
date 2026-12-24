@@ -3,19 +3,21 @@ import os
 import pytest
 from unittest.mock import MagicMock, patch
 from config import settings
+from docker_stand_in import VPN_ID, VPN_NAME, with_vpn
 from models import V2ScriptDeployment
 from services.docker_service import DockerService
+from services.resume_service import ResumeAbortReason, ResumeError
 
 
 class TestDockerServiceVPNNetworkMode:
     """Verify spawned bot containers use VPN network mode."""
 
     def test_get_bot_network_mode_default(self):
-        """Without env var, should default to 'host'."""
+        """There is none: it was 'host', and the bot then traded past the VPN."""
         with patch.dict(os.environ, {}, clear=True):
-            os.environ.pop("DOCKER_BOT_NETWORK_MODE", None)
-            result = DockerService._get_bot_network_mode()
-            assert result == "host"
+            with pytest.raises(ResumeError, match="DOCKER_BOT_NETWORK_MODE") as refused:
+                DockerService._get_bot_network_mode()
+            assert refused.value.reason is ResumeAbortReason.VPN_NOT_READY
 
     def test_get_bot_network_mode_from_env(self):
         """With env var set, should return the configured value."""
@@ -55,8 +57,8 @@ class TestDockerServiceVPNNetworkMode:
     @pytest.mark.asyncio
     @patch("services.docker_service.docker")
     async def test_create_instance_uses_dynamic_network_mode(self, mock_docker_module, tmp_path, monkeypatch):
-        """containers.run() should use _get_bot_network_mode(), not hardcoded 'host'."""
-        mock_client = MagicMock()
+        """A bot is created in the network of the container that DOCKER_BOT_NETWORK_MODE names, given by its id."""
+        mock_client = with_vpn(MagicMock())
         mock_docker_module.from_env.return_value = mock_client
 
         monkeypatch.chdir(tmp_path)
@@ -65,7 +67,7 @@ class TestDockerServiceVPNNetworkMode:
         credentials.mkdir(parents=True)
         (credentials / "conf_client.yml").write_text("instance_id: placeholder\n", encoding="utf-8")
 
-        with patch.dict(os.environ, {"DOCKER_BOT_NETWORK_MODE": "container:gluetun"}):
+        with patch.dict(os.environ, {"DOCKER_BOT_NETWORK_MODE": f"container:{VPN_NAME}"}):
             service = DockerService()
             service.client = mock_client
 
@@ -74,11 +76,11 @@ class TestDockerServiceVPNNetworkMode:
             )
             assert response["success"] is True
 
-            # Verify containers.run was called with dynamic network_mode
-            call_kwargs = mock_client.containers.run.call_args
-            assert call_kwargs is not None, "containers.run() was not called"
+            # Verify containers.create was called with dynamic network_mode
+            call_kwargs = mock_client.containers.create.call_args
+            assert call_kwargs is not None, "containers.create() was not called"
             kwargs = call_kwargs.kwargs if call_kwargs.kwargs else call_kwargs[1]
-            assert kwargs.get("network_mode") == "container:gluetun", (
-                f"Expected network_mode='container:gluetun', got '{kwargs.get('network_mode')}'"
+            assert kwargs.get("network_mode") == f"container:{VPN_ID}", (
+                f"Expected the network of the VPN container, got '{kwargs.get('network_mode')}'"
             )
-            assert "labels" in kwargs, "labels not passed to containers.run()"
+            assert "labels" in kwargs, "labels not passed to containers.create()"

@@ -100,6 +100,20 @@ API-2.3 cleared its 5 entries:
 - The four purse endpoints of `test_purse_readmodel` were never broken. They failed with the application that `tests/test_auth.py` had
   loaded under replaced settings (above).
 
+API-3.1 changes no entry. A bot starts only in the network of the VPN container and only from the image of the setting. Tests that
+changed with the rule:
+
+- `test_get_bot_network_mode_default` demanded `host` when the setting is missing. It demands the refusal.
+- `test_create_instance_uses_dynamic_network_mode` demands the id of the VPN container, where it demanded the text of the setting.
+- The bot is created and then started, because `containers.run` of the Docker library pulls an image that is not there. The tests that
+  deploy (`test_copyforward_*`, `test_docker_service_deploy`, one of `test_retirement_fsm`) therefore look at `containers.create`
+  where they looked at `containers.run`. `tests/docker_stand_in.py` gives them a VPN container that runs; its `containers.run` fails.
+- The golden arguments of `test_copyforward_e2e` changed in two places: the network, which was `host`, and `no-new-privileges`.
+- `test_deploy_controllers_path_traversal` had no Docker client at all. It has one that knows the VPN container.
+- `test_a_start_that_works_reports_it` starts a bot that was created in the network of the VPN container.
+- `conftest.py` in the root sets throwaway values for `DOCKER_BOT_NETWORK_MODE` and `DOCKER_BOT_IMAGE`, and keeps those of the machine out.
+- New: `tests/test_bot_behind_the_vpn.py`.
+
 ## What only PostgreSQL can prove
 
 - The comparison with the baseline (`database/baseline_adoption.py`) runs here on SQLite. On PostgreSQL it goes through asyncpg
@@ -124,6 +138,12 @@ API-2.3 cleared its 5 entries:
 
 The nine tests of the last group depend on process control, timing or a Gateway service. They stay in the list until the
 rehearsal in the Linux image has run them.
+
+## What only a real Docker daemon can prove
+
+- API-3.1 compares the network of a new bot with the text `container:` and the id of the VPN container, as the bot was created with
+  it. The daemon has to report it back in the same form. If it does not, every new bot is stopped and removed at once, and none
+  trades past the VPN. To be run once with a real bot, together with `no-new-privileges`.
 
 ## Known weaknesses, written down and not fixed
 
@@ -188,7 +208,16 @@ rehearsal in the Linux image has run them.
   while the retirement runs, and a start after the exit is noticed. The rest belongs to the confirmation of the stop (API-3).
 - A deployment whose container cannot be started, or that has no configuration password, answers `success: false` after the instance has
   got its name (`DockerService._run_instance_container`). The folder is complete, but no container runs on it, and it stays under
-  `bots/instances` with the script config of the route. The next deployment gets another name, so it is not in the way.
+  `bots/instances` with the script config of the route. The next deployment gets another name, so it is not in the way. The same
+  folder stays when a bot is stopped and removed because it is not in the network of the VPN container; that answers 409.
+- `POST /docker/pull-image/` (`services/docker_service.py`, `pull_image_async`) still lets the daemon fetch any image, also on the NAS. The
+  daemon does that from the network of the machine, not through the VPN. No bot can start from such an image unless it is of the
+  repository of `DOCKER_BOT_IMAGE`. `setup.sh` still fetches the public image `hummingbot/hummingbot:latest`, which is no longer used.
+- `POST /gateway/stop` (`routers/gateway.py`) is not refused on the NAS. It starts and replaces nothing.
+- The network of a bot is read back once, right after its start (`DockerService._run_instance_container`). It cannot change for a
+  container that exists. What the VPN container itself lets out is its own matter: the API sees only that it runs and is healthy.
+- `POST /bot-orchestration/deploy-v2-controllers/resume-preview` (`services/resume_service.py`, `preview_resume`) does not ask for the VPN
+  container or the image. It can promise a deployment that is then refused.
 - `POST /docker/remove-container` (`routers/docker.py`, `remove_container`) removes the container before it archives. When the archive
   fails, the instance folder stays, but the container's own log is gone. The retirement keeps the container in that case; its
   bot has exited and left the active list, so the retirement cannot be repeated by its route, and this route is what is left.

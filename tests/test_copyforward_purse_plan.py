@@ -19,7 +19,7 @@ Covers the purse journal half of ``services.resume_service``:
   * F14 — an orphan ``*.json`` / ``*.purse.json`` in the source produces a log
     line + a manifest note, no behavior change otherwise.
   * a non-ladder controller with no purse resumes exactly as today (regression).
-  * end-to-end deploy: the purse lands byte-identical before ``containers.run``
+  * end-to-end deploy: the purse lands byte-identical before ``containers.create``
     and the written manifest carries the purse entry; a marker-less source
     surfaces ``PURSE_BOOTSTRAP_PENDING`` on the deploy response.
 
@@ -42,6 +42,7 @@ import yaml
 from docker.errors import NotFound
 
 from database.repositories.bot_run_repository import REQUIRED_RETIREMENT_EVIDENCE
+from docker_stand_in import with_vpn
 from ledger_fixtures import (
     checkpoint_record,
     opening_epoch_record,
@@ -792,9 +793,7 @@ def make_run_docker_client(on_run=None):
     container = MagicMock()
     container.status = "exited"
     client.containers.get.return_value = container
-    if on_run is not None:
-        client.containers.run.side_effect = on_run
-    return client
+    return with_vpn(client, on_create=on_run)
 
 
 def read_manifest(bots, name=NEW_NAME):
@@ -865,4 +864,4 @@ class TestE2EPurseDeploy:
             await service.create_hummingbot_instance(make_deployment())
         assert exc.value.reason is ResumeAbortReason.PURSE_MISSING
         # Fail-closed: no container ever started.
-        client.containers.run.assert_not_called()
+        client.containers.create.assert_not_called()

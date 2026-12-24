@@ -134,6 +134,12 @@ class ResumeAbortReason(str, Enum):
     CONTROLLER_CONFIG_UNSAFE = "CONTROLLER_CONFIG_UNSAFE"
     CONTROLLER_CONFIG_MISSING = "CONTROLLER_CONFIG_MISSING"
     SCRIPT_CONFIG_UNREADABLE = "SCRIPT_CONFIG_UNREADABLE"
+    # API-3.1: refusals of every deployment as well. A bot starts only in the network of the VPN container and
+    # only from an image that is meant for it. The first two are found before anything is written. The third is
+    # found on the new container itself, which is then stopped and removed.
+    VPN_NOT_READY = "VPN_NOT_READY"
+    BOT_IMAGE_REFUSED = "BOT_IMAGE_REFUSED"
+    BOT_OUTSIDE_VPN = "BOT_OUTSIDE_VPN"
 
 
 class ResumeError(Exception):

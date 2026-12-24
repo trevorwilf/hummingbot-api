@@ -27,8 +27,9 @@ Covers the five §18 regression items:
    operator-timestamp-embedded name) resolve to the newest; a duplicated newest
    lineage aborts ``LATEST_AMBIGUOUS``.
 
-Absolute prohibitions honored: Docker is a ``MagicMock`` (``containers.run`` is
-never allowed to touch a daemon — it is a spy), the DB is mock repos / a fake
+Absolute prohibitions honored: Docker is a ``MagicMock`` (``containers.create`` is
+never allowed to touch a daemon — it is a spy, and where this file says ``containers.run``
+it is what launches the bot since API-3.1), the DB is mock repos / a fake
 async session-context, and every filesystem artifact lives under a chdir'd
 ``tmp_path``. No real container is ever started.
 """
@@ -50,6 +51,7 @@ import yaml
 from docker.errors import NotFound
 
 from database.repositories.bot_run_repository import REQUIRED_RETIREMENT_EVIDENCE
+from docker_stand_in import VPN_ID, with_vpn
 from models import V2ControllerDeployment
 from ledger_fixtures import valid_ledger_payload
 from services.docker_service import DockerService
@@ -172,7 +174,7 @@ def patched_security(monkeypatch, tmp_path):
 # ---------------------------------------------------------------------------
 
 def make_docker_client(*, src_status="exited", src_not_found=False, on_run=None):
-    """A fully mocked Docker client — its ``containers.run`` never touches a
+    """A fully mocked Docker client — its ``containers.create`` never touches a
     daemon; it is a spy (optionally with an ``on_run`` side effect that inspects
     the seeded ``data/`` at the exact moment of launch)."""
     client = MagicMock()
@@ -182,9 +184,7 @@ def make_docker_client(*, src_status="exited", src_not_found=False, on_run=None)
         container = MagicMock()
         container.status = src_status
         client.containers.get.return_value = container
-    if on_run is not None:
-        client.containers.run.side_effect = on_run
-    return client
+    return with_vpn(client, on_create=on_run)
 
 
 def make_service(client, db_manager=None):
@@ -293,7 +293,7 @@ class TestE2EHappyPath:
         response = await service.create_hummingbot_instance(make_deployment())
 
         assert response["success"] is True
-        client.containers.run.assert_called_once()
+        client.containers.create.assert_called_once()
 
         # Byte-identical (sha256) ledger seeded before launch.
         assert captured["ledger"] == LEDGER_BYTES
@@ -509,7 +509,7 @@ class TestE2EFailClosedMatrix:
                     await service.create_hummingbot_instance(deployment)
             assert exc.value.reason is expected_reason
             # The core invariant: a failed resume never launches a container...
-            client.containers.run.assert_not_called()
+            client.containers.create.assert_not_called()
             if extra.get("target_must_survive"):
                 # CDX-001: the target this deploy refused to touch is still there.
                 assert new_instance_dir(bots_tree).exists(), (
@@ -529,7 +529,7 @@ class TestE2EFailClosedMatrix:
             with patch_ctx:
                 response = await service.create_hummingbot_instance(deployment)
             assert response["success"] is True
-            client.containers.run.assert_called_once()
+            client.containers.create.assert_called_once()
             manifest = read_manifest(bots_tree)
             assert manifest["decisions"] == {CONTROLLER_ID: extra["decision"]}
             # The fresh-seeded / skipped controller copied no ledger.
@@ -590,12 +590,15 @@ class TestE2EDrift:
 # byte-for-byte the pre-hook behavior. This golden encodes exactly what the
 # unchanged code path passed to containers.run for this deployment; any drift in
 # the off-mode path (an accidental seed, an added env var, a changed flag) breaks
-# the equality assertions below.
+# the equality assertions below. API-3.1 changed two of them on purpose: the network
+# is the one of the VPN container, where it was the host's, and no-new-privileges is new.
+# The container is created with them and then started (containers.run can pull an image).
 
 _GOLDEN_SCALARS = {
     "image": IMAGE,
     "name": NEW_NAME,
-    "network_mode": "host",          # DOCKER_BOT_NETWORK_MODE default
+    "network_mode": f"container:{VPN_ID}",  # DOCKER_BOT_NETWORK_MODE names this container
+    "security_opt": ["no-new-privileges"],
     "labels": {"autoheal": "true"},  # no COMPOSE_PROJECT_NAME in the test env
     "detach": True,
     "tty": True,
@@ -632,8 +635,8 @@ class TestE2EOffModeEquivalence:
         spy.assert_not_called()
         assert response["success"] is True
 
-        client.containers.run.assert_called_once()
-        kwargs = client.containers.run.call_args.kwargs
+        client.containers.create.assert_called_once()
+        kwargs = client.containers.create.call_args.kwargs
 
         # Scalar run args match the golden exactly.
         for key, expected in _GOLDEN_SCALARS.items():
@@ -704,7 +707,7 @@ class TestE2ELatestLineage:
             response = await service.create_hummingbot_instance(self._deployment())
 
         assert response["success"] is True
-        client.containers.run.assert_called_once()
+        client.containers.create.assert_called_once()
         manifest = read_manifest(bots_tree, name=self.NEW)
         assert manifest["source_instance"] == self.WINNER
         assert manifest["mode"] == "latest"
@@ -729,5 +732,5 @@ class TestE2ELatestLineage:
                 await service.create_hummingbot_instance(self._deployment())
 
         assert exc.value.reason is ResumeAbortReason.LATEST_AMBIGUOUS
-        client.containers.run.assert_not_called()
+        client.containers.create.assert_not_called()
         assert not (bots_tree / "instances" / self.NEW).exists()

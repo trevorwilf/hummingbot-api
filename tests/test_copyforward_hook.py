@@ -17,7 +17,8 @@ Covers ``services.docker_service.DockerService.create_hummingbot_instance`` +
   * the ``db_manager`` session path builds a ``BotRunRepository`` and queries lineage
 
 Docker is mocked (``MagicMock`` client, ``docker.errors.NotFound`` for absent
-containers); the DB via mock repos / a fake session-context manager; all
+containers; since API-3.1 the bot is launched with ``containers.create`` and a start,
+where this file says ``containers.run``); the DB via mock repos / a fake session-context manager; all
 filesystem via ``tmp_path`` (chdir'd). No real Docker, no DB, no network, no
 containers ever started.
 """
@@ -38,6 +39,7 @@ import yaml
 from docker.errors import NotFound
 
 from database.repositories.bot_run_repository import REQUIRED_RETIREMENT_EVIDENCE
+from docker_stand_in import with_vpn
 from models import V2ControllerDeployment
 from ledger_fixtures import valid_ledger_payload
 from services.docker_service import DockerService
@@ -143,9 +145,7 @@ def make_docker_client(*, src_status="exited", src_not_found=False, on_run=None)
         container = MagicMock()
         container.status = src_status
         client.containers.get.return_value = container
-    if on_run is not None:
-        client.containers.run.side_effect = on_run
-    return client
+    return with_vpn(client, on_create=on_run)
 
 
 def make_service(client, db_manager=None):
@@ -232,7 +232,7 @@ class TestHookHappyPath:
         response = await service.create_hummingbot_instance(make_deployment())
 
         assert response["success"] is True
-        client.containers.run.assert_called_once()
+        client.containers.create.assert_called_once()
         assert seen_at_run["ledger"] == LEDGER_BYTES, "ledger not seeded before containers.run"
         assert seen_at_run["owner"] is True
         assert seen_at_run["manifest"] is True
@@ -269,7 +269,7 @@ class TestHookAborts:
         with pytest.raises(ResumeError) as exc:
             await service.create_hummingbot_instance(deployment)
         assert exc.value.reason is reason
-        client.containers.run.assert_not_called()
+        client.containers.create.assert_not_called()
         assert not new_instance_dir(bots_tree).exists(), (
             "half-created instance dir was not cleaned up"
         )
@@ -424,8 +424,8 @@ class TestOffMode:
 
         spy.assert_not_called()
         assert response["success"] is True
-        client.containers.run.assert_called_once()
-        kwargs = client.containers.run.call_args.kwargs
+        client.containers.create.assert_called_once()
+        kwargs = client.containers.create.call_args.kwargs
         assert kwargs["name"] == NEW_NAME
         assert kwargs["image"] == "hummingbot/hummingbot:v2.9"
         assert kwargs["detach"] is True
@@ -462,7 +462,7 @@ class TestDbManagerPath:
         assert response["success"] is True
         repo_cls.assert_called_once_with(session)
         repo.get_bot_runs.assert_awaited()
-        client.containers.run.assert_called_once()
+        client.containers.create.assert_called_once()
 
 
 # ===========================================================================

@@ -28,6 +28,7 @@ from docker.errors import DockerException, NotFound
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from config import settings
 from services.self_upgrade import (
     HELPER_IMAGE,
     HELPER_LABEL,
@@ -316,6 +317,24 @@ async def test_refuses_when_it_cannot_check_for_an_existing_helper():
 
     assert info["can_upgrade"] is False
     assert "Refusing rather than risking two recreates" in info["blocked_reason"]
+
+
+@pytest.mark.asyncio
+async def test_on_the_nas_it_refuses_without_asking_the_registry(monkeypatch):
+    """Everything else here would allow the upgrade. The daemon asks the registry from outside the VPN."""
+    monkeypatch.setattr(settings.security, "deployment", "nas")
+    service = _service(active=3)
+    asked = []
+    monkeypatch.setattr(service.docker_service.client.images, "get_registry_data", asked.append)
+
+    info = await service.preflight()
+
+    assert info["can_upgrade"] is False
+    assert "HBOT_API_DEPLOYMENT=nas" in info["blocked_reason"]
+    assert (info["image_ref"], info["running_executors"], info["running_bots"]) == (IMAGE_REF, 3, 2)
+    with pytest.raises(SelfUpgradeRefused, match="HBOT_API_DEPLOYMENT=nas"):
+        await service.start(acknowledge_executor_loss=True)
+    assert (asked, service.docker_service.pulled, service.docker_service.client.containers.runs) == ([], [], [])
 
 
 @pytest.mark.asyncio

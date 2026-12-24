@@ -370,7 +370,7 @@ class TestCouplingInDeployPath:
             await service.create_hummingbot_instance(make_deployment())
 
         assert exc.value.reason == ResumeAbortReason.BOTS_PATH_MISCONFIGURED
-        client.containers.run.assert_not_called()
+        client.containers.create.assert_not_called()
         # No staging or target directory was created.
         instances = bots_tree / "instances"
         assert sorted(p.name for p in instances.iterdir()) == [SRC_NAME]

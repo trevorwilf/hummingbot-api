@@ -186,7 +186,10 @@ class TestSuccessStillAnswersNormally:
     @pytest.mark.asyncio
     async def test_a_start_that_works_reports_it(self, instances_root):
         (instances_root / "bot-1").mkdir()
-        container = _Container()
+        container = _Container(name="bot-1")
+        # The stand-in answers to every name, so it is also the VPN container that a bot starts behind.
+        container.id = "5e" * 32
+        container.attrs = {"State": {"Status": "running"}, "HostConfig": {"NetworkMode": f"container:{container.id}"}}
         service = _service(container=container)
 
         response = await start_container("bot-1", service)

@@ -515,9 +515,13 @@ async def deploy_v2_controllers(
         Dictionary with deployment response and generated configuration details
 
     Raises:
+        HTTPException: 409 if the deployment is refused, e.g. without the VPN container or the bot's image
         HTTPException: 500 if deployment fails
     """
     try:
+        # Asked here as well, before the script config below is written: a refusal leaves no file at all.
+        docker_manager.check_bot_start(deployment.image)
+
         # Unique instance name: timestamp + sub-second + entropy (CDX-001 — a
         # second-granular stamp alone let two deploys of one base name in the
         # same second generate the same name and collide on the directory).
@@ -622,6 +626,7 @@ async def deploy_v2_script(
         Dictionary with deployment response including instance details
 
     Raises:
+        HTTPException: 409 if the deployment is refused, e.g. without the VPN container or the bot's image
         HTTPException: 500 if deployment fails
     """
     try:

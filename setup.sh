@@ -711,7 +711,14 @@ HBOT_API_CONFIG_PASSWORD=$CONFIG_PASSWORD
 HBOT_API_DEBUG_MODE=false
 # Set to nas on the NAS: the API then refuses to start with debug mode on, or
 # while the login password or the config password is empty or the default one.
+# It also refuses to start Gateway, to create its certificates and to upgrade itself.
 #HBOT_API_DEPLOYMENT=
+
+# Bots. Both are needed: without them the API refuses every deployment.
+# The first names the VPN container, whose network every bot uses. It must run and be healthy.
+# The second names the image of the bots. It must be on this machine; it is never pulled.
+# DOCKER_BOT_NETWORK_MODE=container:name-of-the-vpn-container
+# DOCKER_BOT_IMAGE=hummingbot-nonkyc:commit
 
 # MQTT Broker
 BROKER_HOST=localhost

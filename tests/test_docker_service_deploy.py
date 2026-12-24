@@ -16,6 +16,7 @@ from docker.errors import NotFound
 from fastapi import HTTPException
 
 from config import BrokerSettings, settings
+from docker_stand_in import with_vpn
 from models import V2ControllerDeployment, V2ScriptDeployment
 from routers.bot_orchestration import deploy_v2_controllers, deploy_v2_script
 from services import docker_service
@@ -52,7 +53,7 @@ def bots(tmp_path, monkeypatch):
 def client():
     client = MagicMock()
     client.containers.get.side_effect = NotFound("no such container")
-    return client
+    return with_vpn(client)
 
 
 def write_script(bots, controllers):
@@ -81,7 +82,7 @@ def client_config(bots):
 
 def assert_nothing_deployed(bots, client):
     assert os.listdir(bots / "instances") == []  # also no staging folder
-    client.containers.run.assert_not_called()
+    client.containers.create.assert_not_called()
 
 
 @contextmanager
@@ -157,8 +158,8 @@ async def test_a_deployment_with_two_controllers(bots, client, monkeypatch):
     assert (conf / "controllers/ltc.yml").read_bytes() == LTC_STAGED  # the engine refuses resume_mode
     assert (conf / "scripts" / SCRIPT).read_bytes() == (bots / "conf/scripts" / SCRIPT).read_bytes()
     assert client_config(bots)["instance_id"] == NAME
-    client.containers.run.assert_called_once()
-    assert client.containers.run.call_args.kwargs["environment"]["SCRIPT_CONFIG"] == SCRIPT
+    client.containers.create.assert_called_once()
+    assert client.containers.create.call_args.kwargs["environment"]["SCRIPT_CONFIG"] == SCRIPT
 
 
 @pytest.mark.parametrize("name", [NAME, SCRIPT], ids=["without_the_extension", "with_the_extension"])
@@ -174,7 +175,7 @@ async def test_the_script_route_takes_the_name_with_or_without_its_extension(bot
     conf = bots / "instances" / response["unique_instance_name"] / "conf"
     assert os.listdir(conf / "scripts") == [SCRIPT]
     assert sorted(os.listdir(conf / "controllers")) == ["ltc.yml", "xmr.yml"]
-    assert client.containers.run.call_args.kwargs["environment"]["SCRIPT_CONFIG"] == SCRIPT
+    assert client.containers.create.call_args.kwargs["environment"]["SCRIPT_CONFIG"] == SCRIPT
 
 
 @pytest.mark.parametrize("content", [b"script_file_name: own.py\n", b"controllers_config:\n", b"controllers_config: []\n"],
@@ -339,7 +340,7 @@ async def test_a_failure_of_the_route_leaves_a_script_config_only_with_its_insta
     elif fails_at == "second_controller":
         break_the_second_copy(monkeypatch)
     else:
-        client.containers.run.side_effect = RuntimeError("no answer from the daemon")
+        client.containers.create.side_effect = RuntimeError("no answer from the daemon")
     bots_manager = MagicMock(create_bot_run=AsyncMock())
 
     with pytest.raises(HTTPException) as failed:
@@ -352,7 +353,7 @@ async def test_a_failure_of_the_route_leaves_a_script_config_only_with_its_insta
     scripts = [name for name in os.listdir(bots / "conf/scripts") if name != SCRIPT]
     assert (bots / "conf/scripts" / SCRIPT).is_file()
     if fails_at == "container":
-        # The instance has its name, and Docker may have started the bot after all.
+        # The instance has its name, and Docker may have created its container after all.
         assert len(instances) == 1 and scripts == [f"{instances[0]}.yml"]
     else:
         assert (instances, scripts) == ([], [])
