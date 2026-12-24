@@ -63,17 +63,21 @@ engine_record_field() {  # file, field
 }
 
 # Refuses a lock file that names any other engine than this one: another version, another source, another or a second file.
+# The list of wheels is compared as a whole, line by line as uv writes it, so a line that is only a comment does not count.
 check_locked_engine() {  # lock file, version, file name, SHA-256
   local expected locked
   expected="version = \"$2\"
 source = { path = \"vendor/$3\" }
-sha256:$4"
+wheels = [
+    { filename = \"$3\", hash = \"sha256:$4\" },
+]"
   locked="$(awk '
     { sub(/\r$/, "") }
-    /^\[/ { engine = 0 }
+    /^\[/ { engine = 0; wheels = 0 }
     /^name = / { engine = ($0 == "name = \"hummingbot\"") }
-    engine && /^(version|source) = / { print }
-    engine { while (match($0, /sha256:[0-9a-f]+/)) { print substr($0, RSTART, RLENGTH); $0 = substr($0, RSTART + RLENGTH) } }
+    engine && /^wheels = / { wheels = 1 }
+    engine && (wheels || /^(version|source|sdist) = /) { print }
+    /^\]/ { wheels = 0 }
   ' "$1")"
   [ "$locked" = "$expected" ] || fail "uv.lock does not name the engine $3 with the SHA-256 $4. It names:
 $locked"

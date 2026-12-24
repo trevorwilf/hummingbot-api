@@ -8,6 +8,10 @@ never built from it.
 | `hummingbot-<version>+nonkyc.<start of the commit>-cp312-cp312-<platform>.whl` | no | the engine, for Linux on x86_64 |
 | `ENGINE.json` | yes | file name, SHA-256 and full commit of that wheel |
 
+The wheel has to be built for CPython 3.12 and for glibc 2.36 or older, which is what the images of the `Dockerfile` (Debian
+Bookworm) have: `manylinux_2_36_x86_64` or a lower number. The scripts do not check this. With a wheel for a newer glibc, such as
+`manylinux_2_39_x86_64`, uv refuses the installation, so the build ends without an image.
+
 Nothing here is written by hand. `scripts/set_engine.sh` copies the wheel, writes `ENGINE.json` and the entries in
 `pyproject.toml`, and lets uv make `uv.lock` in a container:
 

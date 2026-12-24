@@ -32,7 +32,7 @@ done
 if [ -n "$save" ]; then
   [ -d "$(dirname -- "$save")" ] || fail "The folder of --save does not exist."
   for path in "$save" "$save.sha256"; do
-    [ ! -e "$path" ] || fail "'$path' exists and is not overwritten."
+    [ ! -e "$path" ] && [ ! -L "$path" ] || fail "'$path' exists and is not overwritten."
   done
 fi
 image="hummingbot-api-nonkyc:${commit:0:12}"
@@ -42,8 +42,8 @@ trap 'rm -rf "$work"' EXIT
 source="$work/source"
 mkdir "$source"
 
-# The archive: the bytes that were asked for, and made by Git from that commit. `git archive` writes the id into the first
-# header of the tar file.
+# The archive: the bytes that were asked for, and made by Git from that commit. `git archive` begins the tar file with a global
+# header, which has the type g at byte 156, and the id of the commit is its record.
 cp -- "$archive" "$work/archive" || fail "The archive cannot be read."
 check_sha256 "$work/archive" "$archive_sha256" "The archive"
 if gzip -t < "$work/archive" 2> /dev/null; then
@@ -51,8 +51,12 @@ if gzip -t < "$work/archive" 2> /dev/null; then
 else
   mv "$work/archive" "$work/source.tar"
 fi
-recorded="$(head -c 564 "$work/source.tar" | tail -c 52 | tr -d '\0')"
-[ "$recorded" = "52 comment=$commit" ] || fail "The archive was not made by 'git archive' from the commit $commit."
+bytes_of_tar() { head -c "$(($1 + $2))" "$work/source.tar" | tail -c "$2" | tr -d '\0'; }  # offset, length
+[ "$(bytes_of_tar 156 1) $(bytes_of_tar 512 52)" = "g 52 comment=$commit" ] \
+  || fail "The archive was not made by 'git archive' from the commit $commit."
+# Files and folders only: through a link the wheel below could be written to a place outside the temporary folder.
+others="$(tar -tvf - < "$work/source.tar" | awk '!/^[-d]/')" || fail "The archive cannot be read as a tar file."
+[ -z "$others" ] || fail "The archive has a link or a special file and is not unpacked: $others"
 tar -xf - -C "$source" < "$work/source.tar" || fail "The archive cannot be unpacked."
 
 # The engine: the wheel, vendor/ENGINE.json and uv.lock of the commit have to agree.
@@ -63,14 +67,39 @@ engine_file="$(engine_record_field "$source/vendor/ENGINE.json" file)"
 engine_sha256="$(engine_record_field "$source/vendor/ENGINE.json" sha256)"
 engine_commit="$(engine_record_field "$source/vendor/ENGINE.json" commit)"
 is_sha256 "$engine_sha256" && is_commit "$engine_commit" \
+  && [ "$(tr -d '\r' < "$source/vendor/ENGINE.json")" = "$(engine_record "$engine_file" "$engine_sha256" "$engine_commit")" ] \
   || fail "vendor/ENGINE.json is not as scripts/set_engine.sh writes it."
 engine_version="$(version_of_engine "$engine_file" "$engine_commit")"
 check_locked_engine "$source/uv.lock" "$engine_version" "$engine_file" "$engine_sha256"
 cp -- "$engine_wheel" "$source/vendor/$engine_file" || fail "The wheel of the engine cannot be read."
 check_sha256 "$source/vendor/$engine_file" "$engine_sha256" "The wheel of the engine"
 
-unpinned="$(awk 'toupper($1) == "FROM" && !/_DIGEST:\+@/' "$source/Dockerfile")"
-[ -z "$unpinned" ] || fail "The Dockerfile of the commit takes an image without a digest: $unpinned"
+# Every image that the Dockerfile takes has to be one that a digest of this call pins. So it has three FROM lines, each with the
+# digest of its own, declared by ARG before the first of them; `from=` names a stage above; and there is no syntax line, which
+# would fetch the program that reads the Dockerfile.
+unpinned="$(awk '
+  BEGIN { split("UV BUILDER RUNTIME", digests) }
+  { sub(/\r$/, ""); lower = tolower($0) }
+  lower ~ /^[ \t]*#[ \t]*syntax[ \t]*=/ { print; next }
+  /^[ \t]*#/ { next }
+  toupper($1) == "ARG" && !images { name = $2; sub(/[=].*/, "", name); declared[name] = 1 }
+  toupper($1) == "FROM" {
+    name = digests[++images] "_DIGEST"
+    pin = "${" name ":+@$" name "}"
+    if (!(name in declared) || substr($2, length($2) - length(pin) + 1) != pin) print
+    if (toupper($3) == "AS") stages[tolower($4)] = 1
+    next
+  }
+  {
+    while (match(lower, /from=[^ \t,]*/)) {
+      if (!(substr(lower, RSTART + 5, RLENGTH - 5) in stages)) { print; break }
+      lower = substr(lower, RSTART + RLENGTH)
+    }
+  }
+  END { if (images < 3) print "it has " (images + 0) " FROM lines, not three" }
+' "$source/Dockerfile")"
+[ -z "$unpinned" ] \
+  || fail "The Dockerfile of the commit does not use the three digests, or takes an image without a digest: $unpinned"
 
 refuse_a_name_in_use() {
   local existing
@@ -108,18 +137,21 @@ labels="$(docker image inspect \
   "$image_id")" || refuse_image "Docker does not show the labels of the image."
 [ "$labels" = "$(engine_record_field "$work/ENGINE.json" commit) $(engine_record_field "$work/ENGINE.json" sha256)" ] \
   || refuse_image "vendor/ENGINE.json in the image does not agree with the labels of the image."
+[ "$(sha256_of "$work/ENGINE.json")" = "$(sha256_of "$source/vendor/ENGINE.json")" ] \
+  || refuse_image "vendor/ENGINE.json in the image is not the file of the commit."
 
 refuse_a_name_in_use  # the build took a while
 docker tag "$image_id" "$image" || refuse_image "Docker did not give the name."
 log "$image is ready: $image_id"
 
 if [ -n "$save" ]; then
-  if ! docker save "$image" > "$save.partial"; then
-    rm -f "$save.partial"
-    fail "$image is ready, but it was not written to '$save'."
-  fi
-  saved_sha256="$(sha256_of "$save.partial")"
+  # First into a file that only this run has, so that no other file in the folder is written over or removed.
+  partial="$(mktemp -- "$save.XXXXXX")" || fail "$image is ready, but no file can be made beside '$save'."
+  trap 'rm -rf -- "$work" "$partial"' EXIT
+  chmod 644 "$partial"  # mktemp lets nobody but its owner read it
+  docker save "$image" > "$partial" || fail "$image is ready, but it was not written to '$save'."
+  saved_sha256="$(sha256_of "$partial")"
   printf '%s  %s\n' "$saved_sha256" "$(basename -- "$save")" > "$save.sha256"
-  mv "$save.partial" "$save"
+  mv -- "$partial" "$save"
   log "written to '$save', SHA-256 $saved_sha256"
 fi

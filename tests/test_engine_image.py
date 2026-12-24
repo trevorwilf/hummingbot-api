@@ -27,7 +27,7 @@ API_COMMIT = "0123456789abcdef0123456789abcdef01234567"
 ENGINE_COMMIT = "fedcba9876543210fedcba9876543210fedcba98"
 OTHER_COMMIT = "9" * 40
 VERSION = f"20261118+nonkyc.{ENGINE_COMMIT[:12]}"
-WHEEL = f"hummingbot-{VERSION}-cp312-cp312-manylinux_2_39_x86_64.whl"
+WHEEL = f"hummingbot-{VERSION}-cp312-cp312-manylinux_2_36_x86_64.whl"  # Debian Bookworm, in the Dockerfile, has glibc 2.36
 WHEEL_BYTES = b"the owner's engine\r\n\x00"
 WHEEL_SHA256 = hashlib.sha256(WHEEL_BYTES).hexdigest()
 IMAGE = "hummingbot-api-nonkyc:0123456789ab"
@@ -50,7 +50,7 @@ case "$1" in
         field="{{ index .Config.Labels \"${label##*/}\" }}"
         answer=${answer//"$field"/$(cat "$label")}
       done
-      echo "$answer"
+      echo "${LABELS_OF_IMAGE:-$answer}"
     fi ;;
   build)
     [ "$DOCKER_BUILDKIT" = 1 ] || exit 1
@@ -408,12 +408,12 @@ class TestSetEngine:
 
     @pytest.mark.parametrize("name", [
         "hummingbot-20261118-cp312-cp312-manylinux_2_39_x86_64.whl",  # the one on PyPI
-        f"hummingbot-{VERSION}.dirty-cp312-cp312-manylinux_2_39_x86_64.whl",
-        f"hummingbot-20261118+nonkyc.{ENGINE_COMMIT[:6]}-cp312-cp312-manylinux_2_39_x86_64.whl",
-        f"hummingbot-20261118+other.{ENGINE_COMMIT[:12]}-cp312-cp312-manylinux_2_39_x86_64.whl",
+        f"hummingbot-{VERSION}.dirty-cp312-cp312-manylinux_2_36_x86_64.whl",
+        f"hummingbot-20261118+nonkyc.{ENGINE_COMMIT[:6]}-cp312-cp312-manylinux_2_36_x86_64.whl",
+        f"hummingbot-20261118+other.{ENGINE_COMMIT[:12]}-cp312-cp312-manylinux_2_36_x86_64.whl",
         f"hummingbot-{VERSION}-cp312-cp312-win_amd64.whl",
-        f"hummingbot-{VERSION}-cp312-cp312-manylinux_2_39_aarch64.whl",
-        f"other-{VERSION}-cp312-cp312-manylinux_2_39_x86_64.whl",
+        f"hummingbot-{VERSION}-cp312-cp312-manylinux_2_36_aarch64.whl",
+        f"other-{VERSION}-cp312-cp312-manylinux_2_36_x86_64.whl",
     ])
     def test_it_refuses_a_file_that_is_not_the_engine_for_the_image(self, bench, checkout, set_engine, name):
         before = snapshot(checkout)
@@ -442,7 +442,9 @@ class TestSetEngine:
         ({"LOCKED_SHA256": "0" * 64}, None, "does not name the engine"),
         ({}, FROM_PYPI, "does not name the engine"),
         ({}, ("@VERSION@", "20261118"), "does not name the engine"),
-    ], ids=["uv_fails", "another_file", "from_pypi", "another_version"])
+        ({}, ("    { filename", "    # { filename"), "does not name the engine"),
+        ({}, ('filename = "@WHEEL@"', 'filename = "other.whl"'), "does not name the engine"),
+    ], ids=["uv_fails", "another_file", "from_pypi", "another_version", "only_a_comment", "another_file_name"])
     def test_a_lock_file_that_does_not_name_the_wheel_changes_nothing(
             self, bench, checkout, set_engine, settings, replaced, message):
         if replaced:
@@ -484,23 +486,27 @@ CHECKS = [
 TAG = ["docker", "tag", IMAGE_ID, IMAGE]
 
 
-def git_archive(path, files, commit, mode="w"):
+def git_archive(path, files, commit, mode="w", links=None):
     """A tar file as `git archive` writes it: the id of the commit is a comment in the global header."""
     with tarfile.open(path, mode, format=tarfile.PAX_FORMAT, pax_headers={"comment": commit} if commit else {}) as archive:
         for name, text in files.items():
             member = tarfile.TarInfo(name)
             member.size = len(text.encode("utf-8"))
             archive.addfile(member, io.BytesIO(text.encode("utf-8")))
+        for name, (kind, target) in (links or {}).items():
+            member = tarfile.TarInfo(name)
+            member.type, member.linkname = kind, target
+            archive.addfile(member)
     return path
 
 
 @pytest.fixture
 def build(bench):
-    def _build(files=None, extra=(), settings=None, archived=API_COMMIT, mode="w", **changed):
+    def _build(files=None, extra=(), settings=None, archived=API_COMMIT, mode="w", links=None, **changed):
         content = {"Dockerfile": read("Dockerfile"), "main.py": "of the commit\n", "uv.lock": LOCK,
                    "vendor/ENGINE.json": record(), **(files or {})}
         archive = git_archive(bench.folder / "api.tar", {name: text for name, text in content.items() if text is not None},
-                              archived, mode)
+                              archived, mode, links)
         values = {
             "commit": API_COMMIT, "archive": archive.as_posix(),
             "archive-sha256": hashlib.sha256(archive.read_bytes()).hexdigest(), "engine-wheel": bench.wheel.as_posix(),
@@ -547,6 +553,9 @@ class TestBuildImage:
         ({"commit": API_COMMIT.upper()}, "--commit must be the full id"),
         ({"commit": OTHER_COMMIT}, f"was not made by 'git archive' from the commit {OTHER_COMMIT}"),
         ({"archived": None}, "was not made by 'git archive'"),
+        # The same text at the same place, but in the first file of an archive that has no global header.
+        ({"archived": None, "files": {"Dockerfile": f"52 comment={API_COMMIT}\n" + read("Dockerfile")}},
+         "was not made by 'git archive'"),
         ({"archive": "nowhere.tar"}, "The archive cannot be read"),
         ({"archive_sha256": "0" * 63}, "--archive-sha256 must be"),
         ({"archive_sha256": "0" * 64}, "The archive has the SHA-256"),
@@ -568,6 +577,7 @@ class TestBuildImage:
         ({"uv.lock": None}, "The commit has no uv.lock"),
         ({"vendor/ENGINE.json": None}, "The commit has no vendor/ENGINE.json"),
         ({"vendor/ENGINE.json": "{}\n"}, "is not as scripts/set_engine.sh writes it"),
+        ({"vendor/ENGINE.json": record().removesuffix("}\n")}, "is not as scripts/set_engine.sh writes it"),
         ({"vendor/ENGINE.json": record(commit=OTHER_COMMIT)}, "was not built from the commit"),
         ({"vendor/ENGINE.json": record(file="../../" + WHEEL)}, "is not the owner's engine"),
         ({"vendor/ENGINE.json": record(sha256="0" * 64)}, "uv.lock does not name the engine"),
@@ -575,13 +585,53 @@ class TestBuildImage:
         ({"uv.lock": OLD_LOCK}, "uv.lock does not name the engine"),
         ({"uv.lock": LOCK.replace('" },\n]\n\n[package.metadata]', f'" }},\n    {{ hash = "sha256:{"0" * 64}" }},\n]\n\n[x]')},
          "uv.lock does not name the engine"),
+        ({"uv.lock": LOCK.replace("    { filename", "    # { filename")}, "uv.lock does not name the engine"),
+        ({"uv.lock": LOCK.replace(f'filename = "{WHEEL}"', 'filename = "other.whl"')}, "uv.lock does not name the engine"),
         ({"Dockerfile": read("Dockerfile") + "\nFROM python:3.12\n"}, "without a digest: FROM python:3.12"),
-    ], ids=["no_dockerfile", "no_lock", "no_record", "empty_record", "record_of_another_commit", "record_with_a_path",
-            "record_of_another_file", "lock_of_another_file", "lock_from_pypi", "lock_with_a_second_file", "unpinned_image"])
+    ], ids=["no_dockerfile", "no_lock", "no_record", "empty_record", "truncated_record", "record_of_another_commit",
+            "record_with_a_path", "record_of_another_file", "lock_of_another_file", "lock_from_pypi", "lock_with_a_second_file",
+            "lock_with_the_wheel_in_a_comment", "lock_with_another_file_name", "unpinned_image"])
     def test_it_refuses_a_commit_whose_engine_does_not_fit(self, bench, build, files, message):
         proc = build(files)
         assert proc.returncode != 0
         assert message in proc.stderr
+        assert bench.calls() == []
+
+    @pytest.mark.parametrize("old, new, refused", [
+        ("COPY --from=uv ", "COPY --from=ghcr.io/astral-sh/uv:0.9.28 ", "COPY --from=ghcr.io/astral-sh/uv:0.9.28 /uv"),
+        ("RUN uv sync", "RUN --mount=type=bind,from=python:3.12,target=/x uv sync", "RUN --mount=type=bind,from=python:3.12"),
+        ('ARG RUNTIME_DIGEST=""\n', "", "FROM python:3.12-slim-bookworm${RUNTIME_DIGEST"),
+        ("${RUNTIME_DIGEST:+@$RUNTIME_DIGEST}", "${OTHER_DIGEST:+@$OTHER_DIGEST}",
+         "FROM python:3.12-slim-bookworm${OTHER_DIGEST"),
+        ("${RUNTIME_DIGEST:+@$RUNTIME_DIGEST}", "${BUILDER_DIGEST:+@$BUILDER_DIGEST}",
+         "FROM python:3.12-slim-bookworm${BUILDER_DIGEST"),
+        ("FROM python:3.12-slim-bookworm${RUNTIME_DIGEST:+@$RUNTIME_DIGEST}\n", "", "it has 2 FROM lines"),
+        ('ARG UV_DIGEST=""\n', '# syntax=docker/dockerfile:1\nARG UV_DIGEST=""\n', "# syntax=docker/dockerfile:1"),
+    ], ids=["uv_from_a_tag", "mount_from_a_tag", "undeclared", "unknown_digest", "digest_of_another_image", "unused_digest",
+            "syntax_line"])
+    def test_it_refuses_a_dockerfile_that_goes_past_the_digests(self, bench, build, old, new, refused):
+        dockerfile = read("Dockerfile")
+        assert dockerfile.count(old) == 1
+        proc = build({"Dockerfile": dockerfile.replace(old, new)})
+        assert proc.returncode != 0
+        assert f"without a digest: {refused}" in proc.stderr
+        assert bench.calls() == []
+
+    @pytest.mark.parametrize("name, kind", [
+        (f"vendor/{WHEEL}", tarfile.SYMTYPE), (f"vendor/{WHEEL}", tarfile.LNKTYPE), ("vendor", tarfile.SYMTYPE),
+        ("pipe", tarfile.FIFOTYPE),
+    ], ids=["wheel", "wheel_as_hard_link", "folder", "pipe"])
+    def test_it_does_not_unpack_an_archive_with_a_link(self, bench, build, name, kind):
+        """The wheel is copied into the unpacked archive. Through a link it would be written over a file outside."""
+        outside = bench.folder / "outside"
+        write(outside / WHEEL, "not of this build")
+        write(outside / "ENGINE.json", record())
+        before = snapshot(outside)
+        files = {"vendor/ENGINE.json": None} if name == "vendor" else {}
+        proc = build(files, links={name: (kind, (outside if name == "vendor" else outside / WHEEL).as_posix())})
+        assert snapshot(outside) == before
+        assert proc.returncode != 0
+        assert "The archive has a link or a special file" in proc.stderr
         assert bench.calls() == []
 
     def test_it_stops_when_the_name_exists(self, bench, build):
@@ -631,6 +681,24 @@ class TestBuildImage:
         assert "does not agree with the labels" in proc.stderr
         assert bench.calls() == [LOOK_UP, BUILD, *CHECKS]
 
+    @pytest.mark.parametrize("labels", [
+        f"{OTHER_COMMIT} {WHEEL_SHA256}", f"{ENGINE_COMMIT} {'0' * 64}", f" {WHEEL_SHA256}", f"{ENGINE_COMMIT} ", " ",
+    ], ids=["another_commit", "another_sha256", "no_commit", "no_sha256", "no_labels"])
+    def test_an_image_with_other_labels_than_its_record_gets_no_name(self, bench, build, labels):
+        """The record in the image is the right one, and Docker answers, but with labels that this build did not give."""
+        proc = build(settings={"LABELS_OF_IMAGE": labels})
+        assert proc.returncode != 0
+        assert "does not agree with the labels" in proc.stderr
+        assert f"The image {IMAGE_ID} gets no name" in proc.stderr
+        assert bench.calls() == [LOOK_UP, BUILD, *CHECKS]
+
+    def test_an_image_with_a_truncated_record_gets_no_name(self, bench, build):
+        path = write(bench.folder / "truncated.json", record().removesuffix("}\n"))
+        proc = build(settings={"RECORD_IN_IMAGE": path.as_posix()})
+        assert proc.returncode != 0
+        assert "is not the file of the commit" in proc.stderr
+        assert bench.calls() == [LOOK_UP, BUILD, *CHECKS]
+
     def test_save_writes_the_image_and_its_checksum(self, bench, build):
         (bench.folder / "out").mkdir()
         proc = build(save="out/image.tar")
@@ -656,12 +724,23 @@ class TestBuildImage:
         assert f"{IMAGE} is ready, but it was not written" in proc.stderr
         assert snapshot(bench.folder / "out") == {}
 
+    @pytest.mark.parametrize("settings, written", [({}, {"image.tar", "image.tar.sha256"}), ({"BREAK": "save"}, set())],
+                             ids=["saved", "failed"])
+    def test_save_leaves_the_other_files_of_the_folder_alone(self, bench, build, settings, written):
+        write(bench.folder / "out" / "image.tar.partial", "of something else")
+        proc = build(save="out/image.tar", settings=settings)
+        assert (proc.returncode == 0) == bool(written)
+        after = snapshot(bench.folder / "out")
+        assert after.pop("image.tar.partial") == b"of something else"
+        assert set(after) == written
+
 
 # --- scripts/check_engine.py, with the owner's engine that these tests run on ---------------------------------------------
 
 
 @pytest.fixture
 def check_engine(monkeypatch):
+    monkeypatch.setattr(sys, "path", list(sys.path))  # the script puts a folder on it
     spec = importlib.util.spec_from_file_location("check_engine", REPO_ROOT / "scripts" / "check_engine.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -684,6 +763,21 @@ class TestCheckEngine:
         monkeypatch.setattr(check_engine, "CONNECTOR", "hummingbot.connector.exchange.not_there")
         with pytest.raises(ModuleNotFoundError):
             check_engine.main(VERSION)
+
+    def test_a_connector_without_the_class_that_the_api_asks_for_is_refused(self, check_engine, monkeypatch):
+        """Every module is there and the compiled ones load, but main.py would refuse this engine at its start."""
+        assert check_engine.load_connector()
+        monkeypatch.delattr(sys.modules[f"{check_engine.CONNECTOR}.nonkyc_exchange"], "NonkycExchange")
+        with pytest.raises(RuntimeError, match="NonkycExchange could not be imported"):
+            check_engine.main(VERSION)
+
+    def test_as_a_script_it_finds_the_modules_of_the_api(self, tmp_path):
+        """Python puts scripts/ on the path then, and not the folder above it. Without its argument the script ends after its
+        imports."""
+        env = {name: value for name, value in os.environ.items() if name != "PYTHONPATH"}
+        proc = subprocess.run([sys.executable, str(REPO_ROOT / "scripts" / "check_engine.py")],
+                              cwd=tmp_path, env=env, capture_output=True, encoding="utf-8", timeout=120)
+        assert "main() missing 1 required positional argument: 'expected'" in proc.stderr
 
     def test_an_engine_without_compiled_modules_is_refused(self, check_engine, monkeypatch):
         monkeypatch.setattr(check_engine, "EXTENSION_SUFFIXES", [".not-compiled"])

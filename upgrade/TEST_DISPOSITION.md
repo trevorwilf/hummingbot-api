@@ -155,8 +155,9 @@ rehearsal in the Linux image has run them.
   network. When Docker kept the name, the bot is refused (409) and has to be deployed again: Docker would look the name up during the
   start, and it can belong to another container by then. What Docker kept is to be read once from such a bot.
 - API-3.4: that the image builds at all, with the updates of the distribution and the digests in the `FROM` lines, and that uv writes
-  the engine into `uv.lock` as `scripts/engine_common.sh` reads it (`check_locked_engine`: version, `source = { path = ... }`, one
-  SHA-256). If uv writes it in another form, both scripts refuse and change nothing.
+  the engine into `uv.lock` as `scripts/engine_common.sh` reads it (`check_locked_engine`: version, `source = { path = ... }`, and
+  `wheels` with one line, `{ filename = ..., hash = "sha256:..." }`). If uv writes it in another form, both scripts refuse and
+  change nothing. Also that the wheel of the engine fits the glibc 2.36 of Debian Bookworm: only uv finds that out, in the build.
 
 ## Known weaknesses, written down and not fixed
 
