@@ -20,7 +20,7 @@ from types import SimpleNamespace
 
 import pytest
 from alembic import command
-from sqlalchemy import create_engine, event, text
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import OperationalError
 
@@ -30,6 +30,8 @@ from database.migration_state import MigrationStateError, alembic_config, get_cu
 BEFORE = "0004_purse_harvest_honesty"
 ADDS_THE_COLUMN = "0005_upstream_tables"
 ALTER = "ALTER TABLE gateway_clmm_positions ADD COLUMN position_rent_refunded NUMERIC(30, 18)"
+UNIQUE_INDEX = "ix_request_idempotency_idempotency_key"
+CREATE_UNIQUE_INDEX = f"CREATE UNIQUE INDEX {UNIQUE_INDEX} ON request_idempotency (idempotency_key)"
 
 
 class DuplicateColumnError(Exception):
@@ -64,16 +66,22 @@ def read_only(url):
 
 
 @contextmanager
-def _every_schema_change_fails_with(failure):
-    def refuse(conn, cursor, statement, parameters, context, executemany):
-        if statement.split()[0].upper() in ("ALTER", "CREATE", "DROP"):
-            raise failure
+def _one_schema_change_fails(failing, failure):
+    """Only this statement fails, so an upgrade that ignores the failure is not stopped by the
+    next statement. Gives the list of the schema statements that were issued."""
+    issued = []
 
-    event.listen(Engine, "before_cursor_execute", refuse)
+    def watch(conn, cursor, statement, parameters, context, executemany):
+        if statement.split()[0].upper() in ("ALTER", "CREATE", "DROP"):
+            issued.append(" ".join(statement.split()))
+            if issued[-1] == failing:
+                raise failure
+
+    event.listen(Engine, "before_cursor_execute", watch)
     try:
-        yield
+        yield issued
     finally:
-        event.remove(Engine, "before_cursor_execute", refuse)
+        event.remove(Engine, "before_cursor_execute", watch)
 
 
 def _upgrade(url):
@@ -124,12 +132,15 @@ class TestADuplicateColumnIsStillSwallowed:
     def test_a_wrapped_asyncpg_duplicate_column_error_does_not_raise(self, url):
         failure = _WrappedDriverError(DuplicateColumnError('column "position_rent_refunded" already exists'))
 
-        with _every_schema_change_fails_with(failure), pytest.raises(_WrappedDriverError):
+        with _one_schema_change_fails(ALTER, failure) as issued, pytest.raises(_WrappedDriverError):
             _upgrade(url)  # the first upgrade does alter the table, so it meets the error
+        assert issued == [ALTER]  # and stops there
+        assert _revision(url) == BEFORE
 
         _upgrade(url)
-        with _every_schema_change_fails_with(failure):
+        with _one_schema_change_fails(ALTER, failure) as issued:
             _upgrade(url)  # must not raise
+        assert issued == []
 
     def test_a_plain_already_exists_message_does_not_raise(self, url):
         _upgrade(url)
@@ -162,3 +173,22 @@ class TestCreateTablesPropagatesTheFailure:
 
         assert f"at alembic revision '{BEFORE}'" in str(excinfo.value)
         assert ADDS_THE_COLUMN in str(excinfo.value)
+
+    async def test_startup_aborts_when_only_the_unique_index_is_missing(self, url):
+        """The index comes near the end of the revision, and it is what lets one of two requests
+        with the same key place its order. SQLite keeps the statements before the failure, so the
+        column and the tables are there; the start must not take that for the whole revision."""
+        failure = OperationalError(CREATE_UNIQUE_INDEX, {}, Exception("database or disk is full"))
+
+        with _one_schema_change_fails(CREATE_UNIQUE_INDEX, failure) as issued, \
+                pytest.raises(OperationalError, match="disk is full"):
+            _upgrade(url)
+
+        assert issued[0] == ALTER
+        assert issued[-1] == CREATE_UNIQUE_INDEX  # nothing was tried after it
+        inspector = inspect(create_engine(url))
+        assert inspector.has_table("request_idempotency")
+        assert UNIQUE_INDEX not in {index["name"] for index in inspector.get_indexes("request_idempotency")}
+        assert _revision(url) == BEFORE
+        with pytest.raises(MigrationStateError, match=ADDS_THE_COLUMN):
+            await _manager(url).verify_schema_at_head()

@@ -14,8 +14,9 @@ default, so a position that was closed before this revision has an unknown refun
 not a refund of zero.
 
 The downgrade removes what this revision added and nothing else. It refuses while one
-of the new tables has a row, or while a refund is recorded in the new column. Stop the
-API before a downgrade: a row written between the check and the removal is lost.
+of the new tables has a row, or while a refund is recorded in the new column. On
+PostgreSQL it locks the tables before it looks, so no row can be written between the
+check and the removal.
 """
 from typing import Sequence, Union
 
@@ -158,6 +159,11 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     connection = op.get_bind()
+    if connection.dialect.name == "postgresql":
+        # Held until the transaction of the downgrade ends. A write that is under way finishes
+        # first and is seen below. A later one waits; it fails when the table is gone, and goes
+        # on when the downgrade refuses. SQLite has no such statement.
+        op.execute(f"LOCK TABLE {', '.join(_TABLES)}, gateway_clmm_positions IN ACCESS EXCLUSIVE MODE")
     recorded = [table for table in _TABLES if connection.execute(sa.text(f"SELECT 1 FROM {table} LIMIT 1")).first()]
     if connection.execute(
         sa.text("SELECT 1 FROM gateway_clmm_positions WHERE position_rent_refunded IS NOT NULL LIMIT 1")

@@ -33,6 +33,15 @@ ALEMBIC_INI_PATH = _REPO_ROOT / "alembic.ini"
 # the exact command instead of making an operator go and look it up.
 BASELINE_REVISION = "0001_baseline"
 
+# The command as the messages below print it. Without a file by name alembic takes the one
+# an inherited ALEMBIC_CONFIG points to, and could change another database than the one
+# that was refused. scripts/run-migrations.sh names the same file.
+_ALEMBIC = "alembic -c alembic.ini"
+_WHERE_TO_RUN = (
+    f"    (run from the application root, {_REPO_ROOT}, with the API's own environment: "
+    "DATABASE_URL names this database, and HBOT_DATABASE overrides it where it is set)"
+)
+
 
 class MigrationStateError(RuntimeError):
     """The database's schema version is absent, behind, or unverifiable.
@@ -122,12 +131,11 @@ def _runbook(head: str) -> str:
         "  * Database created BEFORE this release (it has tables but no "
         "alembic_version table) — record the schema it already has, then apply "
         "everything newer:\n"
-        f"      alembic stamp {BASELINE_REVISION}\n"
-        "      alembic upgrade head\n"
+        f"      {_ALEMBIC} stamp {BASELINE_REVISION}\n"
+        f"      {_ALEMBIC} upgrade head\n"
         "  * Empty/new database — build the whole schema:\n"
-        "      alembic upgrade head\n"
-        f"    (run from the application root, {_REPO_ROOT}, with DATABASE_URL set "
-        "to this database)\n"
+        f"      {_ALEMBIC} upgrade head\n"
+        f"{_WHERE_TO_RUN}\n"
         f"  Expected head revision: {head}\n"
         f"  Do NOT stamp {head} on a database created before this release: the "
         f"phase 7/8 columns (bot_runs.retirement_status/retirement_evidence, "
@@ -162,9 +170,8 @@ def check_schema_at_head(connection) -> str:
                 f"Database schema is at alembic revision '{current}' but this code "
                 f"requires head '{head}'. Missing: {', '.join(missing)}. Run this "
                 "against this database, then restart:\n"
-                "      alembic upgrade head\n"
-                f"    (run from the application root, {_REPO_ROOT}, with DATABASE_URL set "
-                "to this database)"
+                f"      {_ALEMBIC} upgrade head\n"
+                f"{_WHERE_TO_RUN}"
             )
         raise MigrationStateError(
             f"Database schema is at alembic revision '{current}' but this code "

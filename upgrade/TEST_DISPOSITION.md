@@ -64,6 +64,9 @@ API-1.2 cleared its 9 entries with revision `0005_upstream_tables`:
   the result with the models as PostgreSQL reports it. Here only the text of the statements for PostgreSQL is compared.
 - The lock. The new column needs an exclusive lock on `gateway_clmm_positions` for a moment. Another project that is reading that
   table in a long transaction makes the upgrade wait.
+- The lock of the downgrade. Before it looks for rows it takes `LOCK TABLE ... IN ACCESS EXCLUSIVE MODE` on the four tables and on
+  `gateway_clmm_positions`. Here only the statement and its place before the checks are tested. To be run once with a second session
+  that has an uncommitted row in `request_idempotency`: the downgrade waits, and refuses after the commit.
 
 The nine tests of the last group depend on process control, timing or a Gateway service. They stay in the list until the
 rehearsal in the Linux image has run them.

@@ -38,9 +38,10 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from alembic import command
+from alembic import command, op
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
@@ -530,6 +531,32 @@ class TestUpstreamTables:
         assert (contents(url), describe(url)) == before
         assert revision_of(url) == UPSTREAM_REVISION
 
+    def test_the_downgrade_for_postgresql_locks_the_tables_before_it_looks(self, monkeypatch):
+        """A row committed after its table was checked would go with the table. There is no server
+        here, so this proves the statements and their order; that the lock makes a writer wait is
+        PostgreSQL's part (upgrade/TEST_DISPOSITION.md)."""
+        output = io.StringIO()
+
+        class EmptyDatabase:
+            """Answers each check with "no row" and writes it down among the other statements."""
+            dialect = postgresql.dialect()
+
+            def execute(self, statement):
+                output.write(f"{statement};")
+                return SimpleNamespace(first=lambda: None)
+
+        context = MigrationContext.configure(
+            dialect_name="postgresql", opts={"as_sql": True, "output_buffer": output})
+        with Operations.context(context), monkeypatch.context() as patch:
+            patch.setattr(op, "get_bind", EmptyDatabase)
+            ScriptDirectory.from_config(alembic_config()).get_revision(UPSTREAM_REVISION).module.downgrade()
+        issued = [" ".join(statement.split()) for statement in output.getvalue().split(";") if statement.strip()]
+
+        assert [statement.split()[0] for statement in issued] == ["LOCK"] + ["SELECT"] * 5 + ["DROP"] * 4 + ["ALTER"]
+        locked = re.fullmatch(r"LOCK TABLE (.+) IN ACCESS EXCLUSIVE MODE", issued[0])
+        assert locked, issued[0]
+        assert set(locked.group(1).split(", ")) == UPSTREAM_TABLES | {"gateway_clmm_positions"}
+
 
 # ===========================================================================
 # Fatal migration state at startup
@@ -553,8 +580,26 @@ class TestStartupSchemaCheck:
         message = str(exc.value)
         assert f"at alembic revision '{revision}'" in message
         assert f"Missing: {missing}" in message
-        assert "alembic upgrade head" in message
-        assert "alembic stamp" not in message
+        assert "alembic -c alembic.ini upgrade head" in message
+        assert " stamp " not in message
+
+    @pytest.mark.asyncio
+    async def test_the_command_in_the_message_upgrades_the_database_that_was_refused(self, tmp_path):
+        """Run as it is printed, from the application root, by somebody whose shell has an
+        ALEMBIC_CONFIG for another database."""
+        url = upgrade_to(tmp_path, DEPLOYED_REVISION)
+        with pytest.raises(MigrationStateError) as exc:
+            await startup_manager(url).verify_schema_at_head()
+        arguments, = re.findall(r"^ +alembic (.+)$", str(exc.value), re.MULTILINE)
+
+        env = {**os.environ, "DATABASE_URL": url, "ALEMBIC_CONFIG": str(configuration_for_another_database(tmp_path))}
+        env.pop("HBOT_DATABASE", None)  # would override DATABASE_URL
+        proc = subprocess.run([sys.executable, "-m", "alembic", *arguments.split()],
+                              cwd=REPO_ROOT, env=env, capture_output=True, text=True)
+
+        assert proc.returncode == 0, proc.stderr
+        assert await startup_manager(url).verify_schema_at_head() == get_head_revision()
+        assert not (tmp_path / "other" / "api.db").exists()
 
     @pytest.mark.asyncio
     async def test_absent_version_table_is_fatal(self, tmp_path):
@@ -573,8 +618,8 @@ class TestStartupSchemaCheck:
 
         message = str(exc.value)
         # The error must be actionable: both runbook commands, by name.
-        assert f"alembic stamp {BASELINE_REVISION}" in message
-        assert "alembic upgrade head" in message
+        assert f"alembic -c alembic.ini stamp {BASELINE_REVISION}" in message
+        assert "alembic -c alembic.ini upgrade head" in message
 
     @pytest.mark.asyncio
     async def test_database_at_head_passes(self, tmp_path):
@@ -902,6 +947,18 @@ def legacy_database(tmp_path: Path) -> str:
     return url
 
 
+def configuration_for_another_database(tmp_path: Path) -> Path:
+    """A complete Alembic configuration that names the database other/api.db."""
+    (tmp_path / "other").mkdir()
+    path = tmp_path / "other" / "alembic.ini"
+    path.write_text(
+        (REPO_ROOT / "alembic.ini").read_text(encoding="utf-8")
+        .replace("%(here)s", REPO_ROOT.as_posix())
+        .replace("sqlalchemy.url =", f"sqlalchemy.url = {db_url(tmp_path / 'other')}"),
+        encoding="utf-8")
+    return path
+
+
 class TestBaselineComparison:
     """An untracked database is adopted only when its table and column names are
     those of revision 0001_baseline. Before, one table (account_states) decided."""
@@ -1172,15 +1229,9 @@ class TestMigrateScriptBehavior:
         follows it when it is given no file. The legacy database that was checked is the
         one that has to be stamped and upgraded; the other one is never opened."""
         url = legacy_database(tmp_path)
-        (tmp_path / "other").mkdir()
-        inherited = tmp_path / "other" / "alembic.ini"
-        inherited.write_text(
-            (REPO_ROOT / "alembic.ini").read_text(encoding="utf-8")
-            .replace("%(here)s", REPO_ROOT.as_posix())
-            .replace("sqlalchemy.url =", f"sqlalchemy.url = {db_url(tmp_path / 'other')}"),
-            encoding="utf-8")
+        inherited = configuration_for_another_database(tmp_path)
 
-        proc = self._run_real(tmp_path, url, ALEMBIC_CONFIG=str(inherited))
+        proc =self._run_real(tmp_path, url, ALEMBIC_CONFIG=str(inherited))
 
         assert proc.returncode == 0, proc.stderr
         assert "stamping" in proc.stdout
