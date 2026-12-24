@@ -14,7 +14,6 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.testclient import WebSocketDenialResponse
 
-from config import settings
 from routers.websocket import AUTH_SUBPROTOCOL, router
 
 WS_PATHS = ["/ws/market-data", "/ws/executors"]
@@ -46,11 +45,9 @@ def client():
 
 
 @pytest.fixture
-def credentials(monkeypatch):
-    """A throwaway login, whatever login this machine has configured."""
-    monkeypatch.setattr(settings.security, "username", "own-user")
-    monkeypatch.setattr(settings.security, "password", "own-login-word")
-    return "own-user", "own-login-word"
+def credentials(own_login):
+    """The throwaway login of conftest.py, which the settings were read from."""
+    return own_login
 
 
 def _basic_header(user: str, password: str) -> dict:

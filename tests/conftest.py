@@ -62,18 +62,6 @@ def mock_connector():
 
 
 @pytest.fixture
-def own_login(monkeypatch):
-    """A throwaway login for the running application, whatever login this machine has configured: (user name, password)."""
-    import main
-    username, password = "own-user", "own-login-word"
-    monkeypatch.setattr(main, "username", username)
-    monkeypatch.setattr(main, "password", password)
-    monkeypatch.setattr(main.settings.security, "username", username)  # read by the websockets
-    monkeypatch.setattr(main.settings.security, "password", password)
-    return username, password
-
-
-@pytest.fixture
 def nonkyc_api_keys():
     """Load NonKYC API keys from environment.
 

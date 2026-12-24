@@ -91,9 +91,11 @@ API-2.3 cleared its 5 entries:
   `test_health_returns_components` logs in.
 - `test_cors_not_wildcard` looked at the import of the CORS middleware and could not fail. It looks at its registration, and
   `tests/test_cors_of_the_application.py` asks the application itself.
-- The tests of the login set a throwaway one (`own_login` in `tests/conftest.py`), and those of `test_websocket_auth_channels.py` do
-  the same. They used the login that the machine has configured.
-- `tests/test_doctor.py` runs `doctor.sh` and needs a working bash, like the tests of the migration script.
+- `conftest.py` in the root gives the tests of both folders a throwaway login before the application is imported, and keeps the
+  settings of the machine and a `.env` file out of it. The tests of the login, `test_websocket_auth_channels.py` among them, log in
+  with it. They used the login that the machine has configured.
+- `tests/test_doctor.py` runs `doctor.sh` and needs a working bash, like the tests of the migration script. Docker, curl and the two
+  commands that list open ports are stand-ins.
 - The four purse endpoints of `test_purse_readmodel` were never broken. They failed with the application that `tests/test_auth.py` had
   loaded under replaced settings (above).
 
