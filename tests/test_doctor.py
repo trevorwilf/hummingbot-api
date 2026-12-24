@@ -20,12 +20,22 @@ DEFAULT_USER, DEFAULT_PASSWORD, DEFAULT_CONFIG_PASSWORD = (
     SecuritySettings.model_fields[name].default for name in ("username", "password", "config_password")
 )
 GOOD, WARNING, FAILED = "✓", "!", "✗"
+# Shell functions, not files on the PATH: bash takes a function before any program of that name, also where the temporary folder
+# may not hold programs (mounted noexec) and a file would be passed over for the program of this machine.
 STAND_INS = {
-    "docker": "exit 1",
-    "curl": "printf '%s\\n' \"$*\" >> curl.log\nprintf 200",  # writes down what it was asked
+    **dict.fromkeys(("docker", "docker-compose", "lsof", "pgrep", "tailscale"), "return 1"),
+    "curl": "printf '%s\\n' \"$*\" >> curl.log; printf 200",  # writes down what it was asked
     "ss": "echo 'LISTEN 0 1 stand-in:8000 *:*'",
-    "lsof": "exit 1",  # asked where there is no ss
 }
+# The shell that has checked every stand-in is the one that runs the script.
+RUN = "\n".join([
+    *(f"{name}() {{ {body}; }}" for name, body in STAND_INS.items()),
+    f"for name in {' '.join(STAND_INS)}; do",
+    '    [ "$(type -t "$name")" = function ] || { echo "$name is not a stand-in" >&2; exit 1; }',
+    "done",
+    ". ./doctor.sh",
+    "",
+])
 
 
 @pytest.mark.skipif(_BASH is None, reason="a working bash is required to exercise doctor.sh")
@@ -37,16 +47,11 @@ class TestTheLogin:
         def _doctor(login):
             shutil.copy(DOCTOR, tmp_path / "doctor.sh")
             (tmp_path / ".env").write_text("".join(f"{k}={v}\n" for k, v in login.items()), encoding="utf-8", newline="\n")
-            (tmp_path / "bin").mkdir()
-            for name, body in STAND_INS.items():
-                stand_in = tmp_path / "bin" / name
-                stand_in.write_text(f"#!/usr/bin/env bash\n{body}\n", encoding="utf-8", newline="\n")
-                stand_in.chmod(0o755)
+            (tmp_path / "run.sh").write_text(RUN, encoding="utf-8", newline="\n")
 
-            proc = subprocess.run([_BASH, "-c", 'PATH="$PWD/bin:$PATH" exec "$BASH" ./doctor.sh'],
-                                  cwd=tmp_path, capture_output=True, encoding="utf-8", timeout=120)
+            proc = subprocess.run([_BASH, "run.sh"], cwd=tmp_path, capture_output=True, encoding="utf-8", timeout=120)
 
-            assert "bound to stand-in only" in proc.stdout  # the open ports came from the stand-in, not from this machine
+            assert "bound to stand-in only" in proc.stdout, proc.stderr  # the open ports came from the stand-in
             badges = {name: badge for badge, name in re.findall(r"^    (\S) (HBOT_API_\w+) ", proc.stdout, re.MULTILINE)}
             first_request = (tmp_path / "curl.log").read_text(encoding="utf-8").splitlines()[0]
             return badges, re.search(r" -u (\S+) ", first_request).group(1)

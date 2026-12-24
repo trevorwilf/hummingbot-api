@@ -94,8 +94,9 @@ API-2.3 cleared its 5 entries:
 - `conftest.py` in the root gives the tests of both folders a throwaway login before the application is imported, and keeps the
   settings of the machine and a `.env` file out of it. The tests of the login, `test_websocket_auth_channels.py` among them, log in
   with it. They used the login that the machine has configured.
-- `tests/test_doctor.py` runs `doctor.sh` and needs a working bash, like the tests of the migration script. Docker, curl and the two
-  commands that list open ports are stand-ins.
+- `tests/test_doctor.py` runs `doctor.sh` and needs a working bash, like the tests of the migration script. Docker, curl and the
+  commands that look at the ports, processes and network of the machine are stand-ins: shell functions, which bash takes before any
+  program, checked by the same shell before it runs the script.
 - The four purse endpoints of `test_purse_readmodel` were never broken. They failed with the application that `tests/test_auth.py` had
   loaded under replaced settings (above).
 
