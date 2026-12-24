@@ -2,10 +2,11 @@ import os
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from deps import get_bot_archiver, get_bots_orchestrator, get_docker_service
+from deps import get_bot_archiver, get_bots_orchestrator, get_docker_service, refuse_on_the_nas
 from models import DockerImage
 from services.bots_orchestrator import BotsOrchestrator
 from services.docker_service import DockerService
+from services.gateway_service import GatewayService
 from utils.bot_archiver import BotArchiver
 
 router = APIRouter(tags=["Docker"], prefix="/docker")
@@ -16,6 +17,7 @@ router = APIRouter(tags=["Docker"], prefix="/docker")
 _STATUS_BY_ERROR = {
     "not_found": 404,
     "outside_vpn": 409,
+    "bot_image": 409,
     "docker_error": 502,
 }
 
@@ -61,6 +63,15 @@ async def refuse_during_retirement(
             status_code=409,
             detail=f"Being stopped and archived: {', '.join(retiring)}. Try again when that has ended.",
         )
+
+
+async def refuse_gateway_on_the_nas(container_name: str) -> None:
+    """The guard of the Gateway routes, for the routes here that start or remove a container by its name.
+
+    They take a container for a bot when a folder has its name, and an old folder can have Gateway's.
+    """
+    if container_name == GatewayService.GATEWAY_CONTAINER_NAME:
+        await refuse_on_the_nas()
 
 
 def _or_http_error(result):
@@ -173,7 +184,8 @@ async def clean_exited_containers(docker_service: DockerService = Depends(get_do
     return _or_http_error(docker_service.clean_exited_containers())
 
 
-@router.post("/remove-container/{container_name}", dependencies=[Depends(refuse_during_retirement)])
+@router.post("/remove-container/{container_name}",
+             dependencies=[Depends(refuse_gateway_on_the_nas), Depends(refuse_during_retirement)])
 async def remove_container(
     container_name: str,
     archive_locally: bool = True,
@@ -200,6 +212,7 @@ async def remove_container(
 
     Raises:
         HTTPException: 400 if the container is not a bot managed by this API
+        HTTPException: 403 for Gateway on the NAS
         HTTPException: 409 while its bot is being stopped and archived
         HTTPException: 500 if archiving fails
     """
@@ -248,7 +261,8 @@ async def stop_container(container_name: str, docker_service: DockerService = De
     return _or_http_error(docker_service.stop_container(container_name))
 
 
-@router.post("/start-container/{container_name}", dependencies=[Depends(refuse_during_retirement)])
+@router.post("/start-container/{container_name}",
+             dependencies=[Depends(refuse_gateway_on_the_nas), Depends(refuse_during_retirement)])
 async def start_container(container_name: str, docker_service: DockerService = Depends(get_docker_service)):
     """
     Start a stopped Docker container created by this API.
@@ -265,6 +279,7 @@ async def start_container(container_name: str, docker_service: DockerService = D
 
     Raises:
         HTTPException: 400 if the container is not a bot managed by this API
+        HTTPException: 403 for Gateway on the NAS
         HTTPException: 404 if no container by that name exists
         HTTPException: 409 while its bot is being stopped and archived
         HTTPException: 409 if the VPN container is not ready, or the bot was not created in its network
@@ -286,9 +301,11 @@ async def pull_image(image: DockerImage, docker_service: DockerService = Depends
 
     Returns:
         Status of the pull operation initiation
+
+    Raises:
+        HTTPException: 409 for an image of the repository of DOCKER_BOT_IMAGE: a bot's image is never pulled
     """
-    result = docker_service.pull_image_async(image.image_name)
-    return result
+    return _or_http_error(docker_service.pull_image_async(image.image_name))
 
 
 @router.get("/pull-status/")

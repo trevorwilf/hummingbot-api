@@ -18,9 +18,9 @@ from requests.exceptions import ReadTimeout
 import main
 from config import settings
 from docker_stand_in import VPN_ID, VPN_NAME
-from models import V2ScriptDeployment
+from models import DockerImage, V2ScriptDeployment
 from routers.bot_orchestration import deploy_v2_controllers, deploy_v2_script, fs_util
-from routers.docker import start_container
+from routers.docker import pull_image, start_container
 from services import docker_service, gateway_service
 from services.docker_service import DockerService
 from services.gateway_service import GatewayService
@@ -46,18 +46,26 @@ WAYS = ["service", "controllers_route", "script_route"]
 
 
 class FakeContainer:
+    """``attrs`` is what was read last. ``status`` and ``network_mode`` are what the daemon knows."""
+
     def __init__(self, daemon, name, container_id, network_mode, status):
         self.daemon, self.name, self.id = daemon, name, container_id
+        self.status, self.network_mode = status, network_mode
         self.attrs = {"Id": container_id, "State": {"Status": status}, "HostConfig": {"NetworkMode": network_mode}}
 
     def start(self):
+        """Until it is started, a container shows the network that was asked for."""
         self.daemon.change("start", self.name)
+        self.status = "running"
+        if self.daemon.comes_up_in is not AS_ASKED:
+            self.network_mode = self.daemon.comes_up_in
+        self.daemon.fail("answer_of_start")
 
     def reload(self):
         """Only this shows how the container really came up."""
         self.daemon.fail("reload")
-        if self.daemon.comes_up_in is not AS_ASKED:
-            self.attrs["HostConfig"]["NetworkMode"] = self.daemon.comes_up_in
+        self.attrs["State"]["Status"] = self.status
+        self.attrs["HostConfig"]["NetworkMode"] = self.network_mode
 
     def stop(self, timeout=10):
         self.daemon.change("stop", self.name, timeout)
@@ -103,6 +111,8 @@ class FakeDocker:
 
     def _create(self, **kwargs):
         self.change("create", kwargs["name"])
+        if kwargs["image"] not in self.images_here:
+            raise ImageNotFound(f"no such image: {kwargs['image']}")
         self.created_with = kwargs
         return self.add(kwargs["name"], kwargs["network_mode"], "b0" * 32, "created")
 
@@ -259,9 +269,10 @@ async def test_no_other_network_is_accepted(bots, daemon, written, monkeypatch, 
     ({"Status": "running", "Health": {"Status": "unhealthy"}}, "is not healthy (health: unhealthy)"),
     ({"Status": "running", "Health": {"Status": ""}}, "is not healthy (health: )"),
     ({"Status": "running", "Health": {"FailingStreak": 0}}, "could not be checked"),
+    ({"Status": "running", "Health": {}}, "could not be checked"),
     ({}, "could not be checked"),
 ], ids=["gone", "exited", "created", "paused", "restarting", "exited_healthy", "starting", "unhealthy", "empty_health",
-        "unreadable_health", "unreadable"])
+        "unreadable_health", "health_without_a_word", "unreadable"])
 async def test_a_vpn_container_that_is_not_ready(bots, daemon, written, way, state, why):  # noqa: F811
     if state is None:
         del daemon.by_name[VPN_NAME]
@@ -285,6 +296,70 @@ async def test_a_daemon_that_does_not_answer_for_the_vpn(bots, daemon, written, 
     assert reason == "VPN_NOT_READY"
     assert "could not be checked" in message and "http+docker" not in message
     assert_nothing_happened(bots, daemon, written)
+
+
+A_CHECK = ["CMD", "ask-the-tunnel"]
+
+
+@pytest.mark.parametrize("check, state, ready", [
+    (A_CHECK, {"Health": {"Status": "healthy"}}, True),
+    (["NONE"], {}, True),
+    ([], {}, True),
+    (A_CHECK, {}, False),
+    (A_CHECK, {"Health": None}, False),
+    (A_CHECK, {"Health": {"Status": "none"}}, False),
+], ids=["healthy", "switched_off", "no_check", "no_report", "null_report", "report_of_no_check"])
+async def test_a_health_check_that_reports_nothing_is_not_healthy(bots, daemon, written, check, state, ready):  # noqa: F811
+    daemon.vpn.attrs["Config"] = {"Healthcheck": {"Test": check}}
+    daemon.vpn.attrs["State"].update(state)
+
+    if ready:
+        assert (await deploy("service", daemon))["success"] is True
+        return
+    reason, message = await refusal_of("service", daemon)
+    assert reason == "VPN_NOT_READY"
+    assert "is not healthy (health: none)" in message
+    assert_nothing_happened(bots, daemon, written)
+
+
+def after_staging(monkeypatch, happens):
+    """``happens`` runs when the bot is staged completely and has not got its name yet."""
+    real = DockerService._stage_instance
+
+    async def staged(self, *args):
+        result = await real(self, *args)
+        happens()
+        return result
+
+    monkeypatch.setattr(DockerService, "_stage_instance", staged)
+
+
+@pytest.mark.parametrize("way", WAYS)
+@pytest.mark.parametrize("happens, why", [
+    (lambda daemon: daemon.by_name.pop(VPN_NAME), "does not exist"),
+    (lambda daemon: daemon.vpn.attrs["State"].update(Status="exited"), "does not run"),
+    (lambda daemon: daemon.vpn.attrs["State"].update(Health={"Status": "unhealthy"}), "is not healthy"),
+    (lambda daemon: daemon.errors.update(get_the_vpn=DAEMON_ERROR), "could not be checked"),
+], ids=["gone", "stopped", "unhealthy", "no_answer"])
+async def test_a_vpn_container_that_fails_while_the_bot_is_staged(bots, daemon, monkeypatch, way, happens, why):  # noqa: F811
+    """A resume can take long. The answer from before it is an old one by then."""
+    after_staging(monkeypatch, lambda: happens(daemon))
+
+    reason, message = await refusal_of(way, daemon)
+
+    assert reason == "VPN_NOT_READY"
+    assert why in message
+    assert daemon.changes == []
+    assert os.listdir(bots / "instances") == []  # neither the bot nor its staging folder
+    assert os.listdir(bots / "conf/scripts") == [SCRIPT]
+
+
+async def test_a_vpn_container_that_is_replaced_while_the_bot_is_staged(bots, daemon, monkeypatch):  # noqa: F811
+    """The bot joins the one that runs now."""
+    after_staging(monkeypatch, lambda: daemon.add(VPN_NAME, "bridge", "4d" * 32, "running"))
+
+    assert (await deploy("service", daemon))["success"] is True
+    assert daemon.created_with["network_mode"] == f"container:{'4d' * 32}"
 
 
 # ---------------------------------------------------------------------------
@@ -330,6 +405,7 @@ async def test_a_removal_that_fails_is_never_reported_as_done(bots, daemon, capl
     assert daemon.changes[2:] == [("stop", NAME, 0), ("remove", NAME, True)]
     assert ("could NOT be removed and may still run" in message) is stays
     assert ("was stopped and removed" in message) is not stays
+    assert "on the exchange" in message  # it can have placed an order before it was stopped
     assert any(record.levelno == logging.CRITICAL for record in caplog.records) is stays
 
 
@@ -344,13 +420,47 @@ async def test_a_start_that_fails_leaves_no_container(bots, daemon):  # noqa: F8
 
 
 async def test_a_start_without_an_answer_leaves_no_container(bots, daemon):  # noqa: F811
-    """The bot may run by then, and nobody has seen in which network."""
+    """Docker shows that the bot does not run. The caller learns what came of the container."""
     daemon.errors["start"] = ReadTimeout("no answer")
 
-    with pytest.raises(ReadTimeout):
-        await deploy("service", daemon)
+    response = await deploy("service", daemon)
 
+    assert response["success"] is False
+    assert "no answer" in response["message"] and "stopped and removed" in response["message"]
+    assert "on the exchange" in response["message"]
     assert daemon.changes[2:] == [("stop", NAME, 0), ("remove", NAME, True)]
+
+
+@pytest.mark.parametrize("way", WAYS)
+@pytest.mark.parametrize("error", [DAEMON_ERROR, ReadTimeout("no answer")], ids=["error", "no_answer"])
+async def test_a_bot_that_runs_in_the_vpn_is_kept_when_the_answer_to_its_start_is_lost(bots, daemon, way, error):  # noqa: F811
+    """It trades by then. To remove it would leave its orders on the exchange, and no run would tell of them."""
+    daemon.errors["answer_of_start"] = error
+    bots_manager = MagicMock(create_bot_run=AsyncMock())
+
+    response = await deploy(way, daemon, bots_manager)
+
+    assert response["success"] is True
+    name = daemon.created_with["name"]
+    assert daemon.changes == [("create", name), ("start", name)]
+    assert sorted(daemon.by_name) == sorted([VPN_NAME, name])
+    if way != "service":
+        bots_manager.create_bot_run.assert_awaited_once()
+
+
+@pytest.mark.parametrize("seen", ["elsewhere", "not_at_all"])
+async def test_a_bot_that_is_not_seen_in_the_vpn_goes_also_when_the_answer_to_its_start_is_lost(bots, daemon, seen):  # noqa: F811
+    daemon.errors["answer_of_start"] = ReadTimeout("no answer")
+    if seen == "elsewhere":
+        daemon.comes_up_in = "host"
+    else:
+        daemon.errors["reload"] = ReadTimeout("no answer")
+
+    reason, message = await refusal_of("controllers_route", daemon)
+
+    assert reason == "BOT_OUTSIDE_VPN"
+    assert "stopped and removed" in message and "on the exchange" in message
+    assert list(daemon.by_name) == [VPN_NAME]
 
 
 # ---------------------------------------------------------------------------
@@ -375,7 +485,8 @@ async def test_without_the_setting_no_image_is_accepted(
 @pytest.mark.parametrize("way", WAYS)
 @pytest.mark.parametrize("requested", [
     "hummingbot/hummingbot:latest", f"hummingbot-nonkyc-evil:{COMMIT}", f"hummingbot-nonkyc/evil:{COMMIT}",
-    f"evil/hummingbot-nonkyc:{COMMIT}", f"registry.example:5000/hummingbot-nonkyc:{COMMIT}", "hummingbot", "sha256:1"])
+    f"evil/hummingbot-nonkyc:{COMMIT}", f"registry.example:5000/hummingbot-nonkyc:{COMMIT}",
+    f"docker.io/hummingbot-nonkyc:{COMMIT}", f"hummingbot-nonkyc:1:{COMMIT}", "hummingbot", "sha256:1"])
 async def test_an_image_of_another_repository_is_refused(bots, daemon, written, way, requested):  # noqa: F811
     daemon.images_here.add(requested)  # it is there, so only its name can refuse it
 
@@ -386,9 +497,27 @@ async def test_an_image_of_another_repository_is_refused(bots, daemon, written, 
     assert_nothing_happened(bots, daemon, written)
 
 
+@pytest.mark.parametrize("requested, allowed", [
+    (None, True), ("registry.example/hummingbot-nonkyc:2", True),
+    ("docker.io/registry.example/hummingbot-nonkyc:1", False), ("hummingbot-nonkyc:1", False)])
+async def test_the_registry_is_part_of_the_repository(bots, daemon, written, monkeypatch, requested, allowed):  # noqa: F811
+    """With ``docker.io/`` in front, the same words name an image of Docker Hub and not one of that registry."""
+    setting = "registry.example/hummingbot-nonkyc:1"
+    monkeypatch.setenv("DOCKER_BOT_IMAGE", setting)
+    daemon.images_here = {setting, requested}
+
+    if allowed:
+        assert (await deploy("service", daemon, image=requested))["success"] is True
+        assert daemon.created_with["image"] == (requested or setting)
+        return
+    reason, _ = await refusal_of("service", daemon, image=requested)
+    assert reason == "BOT_IMAGE_REFUSED"
+    assert_nothing_happened(bots, daemon, written)
+
+
 @pytest.mark.parametrize("requested", ["hummingbot-nonkyc:another-commit", f"hummingbot-nonkyc@sha256:{'cd' * 32}"])
 async def test_another_image_of_the_same_repository_is_used_and_recorded(bots, daemon, requested):  # noqa: F811
-    daemon.images_here.add(requested)
+    daemon.images_here = {requested}  # the image of the setting is not there, and nobody asked for it
     bots_manager = MagicMock(create_bot_run=AsyncMock())
 
     assert (await deploy("script_route", daemon, bots_manager, image=requested))["success"] is True
@@ -400,7 +529,7 @@ async def test_another_image_of_the_same_repository_is_used_and_recorded(bots, d
 @pytest.mark.parametrize("way", WAYS)
 @pytest.mark.parametrize("requested", [None, "hummingbot-nonkyc:another-commit"], ids=["of_the_setting", "requested"])
 async def test_an_image_that_is_not_there_is_refused_and_never_pulled(bots, daemon, written, way, requested):  # noqa: F811
-    daemon.images_here.clear()
+    daemon.images_here = {IMAGE} if requested else set()  # the image of the setting does not stand in for another
 
     reason, message = await refusal_of(way, daemon, image=requested)
 
@@ -426,6 +555,36 @@ async def test_a_daemon_that_does_not_answer_for_the_image(bots, daemon, written
     assert reason == "BOT_IMAGE_REFUSED"
     assert "http+docker" not in message
     assert_nothing_happened(bots, daemon, written)
+
+
+class AtOnce:
+    """A thread whose work is done when ``start`` returns, so that a pull in the background cannot come too late."""
+
+    def __init__(self, target, args, daemon):
+        self.start = lambda: target(*args)
+
+
+@pytest.mark.parametrize("name, pulled", [
+    (IMAGE, False), ("hummingbot-nonkyc", False), ("hummingbot-nonkyc:another-commit", False),
+    (f"hummingbot-nonkyc@sha256:{'cd' * 32}", False), ("docker.io/hummingbot-nonkyc:1", False),
+    ("docker.io/library/hummingbot-nonkyc:1", False), ("index.docker.io/library/hummingbot-nonkyc:1", False),
+    ("postgres:16", True), ("hummingbot-nonkyc-tools:1", True)])
+async def test_the_route_that_pulls_images_never_pulls_one_for_a_bot(daemon, monkeypatch, name, pulled):
+    """Docker would fetch it past the VPN, and a deployment would then find it on the machine."""
+    monkeypatch.setattr(docker_service, "threading", SimpleNamespace(Thread=AtOnce))
+    service = make_service(daemon)
+    service._pull_status = {}
+
+    if pulled:
+        assert (await pull_image(DockerImage(image_name=name), service))["status"] == "started"
+        assert daemon.changes == [("pull", name)]
+        return
+    with pytest.raises(HTTPException) as refused:
+        await pull_image(DockerImage(image_name=name), service)
+    assert refused.value.status_code == 409
+    assert "DOCKER_BOT_IMAGE" in refused.value.detail
+    assert daemon.changes == []
+    assert service._pull_status == {}
 
 
 # ---------------------------------------------------------------------------
@@ -474,8 +633,8 @@ async def test_a_stopped_bot_does_not_start_without_the_vpn(bots, daemon, monkey
 
 @pytest.fixture
 def api(monkeypatch, tmp_path, own_login):
-    """The real application with its login, its Gateway service and its self-upgrade. Their Docker client writes down every
-    call, and it has a Gateway that runs."""
+    """The real application with its login, its Gateway service, its self-upgrade and its service for bots. Their Docker
+    client writes down every call, and it has a Gateway that runs."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(main.app, "dependency_overrides", {})
     main._rate_limiter._requests.clear()
@@ -488,6 +647,10 @@ def api(monkeypatch, tmp_path, own_login):
     upgrade = SelfUpgradeService(SimpleNamespace(client=client))
     monkeypatch.setattr(main.app.state, "gateway_service", gateway, raising=False)
     monkeypatch.setattr(main.app.state, "self_upgrade_service", upgrade, raising=False)
+    monkeypatch.setattr(main.app.state, "docker_service", make_service(client), raising=False)
+    monkeypatch.setattr(main.app.state, "bots_orchestrator", MagicMock(
+        stopping_bots=set(), is_bot_stopping=MagicMock(return_value=False)), raising=False)
+    monkeypatch.setattr(main.app.state, "bot_archiver", MagicMock(), raising=False)
     monkeypatch.setattr(gateway_service, "ensure_gateway_certs", MagicMock())
     http = TestClient(main.app)
     http.auth = own_login
@@ -524,6 +687,48 @@ def test_on_the_nas_a_route_refuses_before_any_docker_call(api, tmp_path, monkey
 def test_elsewhere_the_same_route_goes_on(api, path, body, status):
     assert api.http.post(path, json=body).status_code == status
     assert api.docker.mock_calls != []
+
+
+@pytest.mark.parametrize("path, status_elsewhere", [("start-container", 409), ("remove-container", 200)])
+def test_on_the_nas_a_folder_does_not_make_gateway_a_bot(api, tmp_path, monkeypatch, path, status_elsewhere):
+    """An old bot can have left a folder of that name, and by such a folder these two routes know a bot."""
+    (tmp_path / "bots/instances/gateway").mkdir(parents=True)
+    assert api.http.post(f"/docker/{path}/gateway").status_code == status_elsewhere
+    assert api.docker.mock_calls != []
+    api.docker.reset_mock()
+    main.app.state.bot_archiver.reset_mock()
+
+    monkeypatch.setattr(settings.security, "deployment", "nas")
+    response = api.http.post(f"/docker/{path}/gateway")
+
+    assert response.status_code == 403
+    assert "HBOT_API_DEPLOYMENT=nas" in response.json()["detail"]
+    assert api.docker.mock_calls == []
+    assert main.app.state.bot_archiver.mock_calls == []
+
+
+def test_on_the_nas_a_bot_can_still_be_removed(api, tmp_path, monkeypatch):
+    (tmp_path / "bots/instances" / NAME).mkdir(parents=True)
+    monkeypatch.setattr(settings.security, "deployment", "nas")
+
+    assert api.http.post(f"/docker/remove-container/{NAME}").json()["success"] is True
+    api.docker.containers.get.assert_called_once_with(NAME)
+
+
+@pytest.mark.parametrize("deployed_on, gateway_goes", [("nas", False), ("", True)], ids=["nas", "elsewhere"])
+def test_the_cleanup_leaves_gateway_alone_on_the_nas(api, tmp_path, monkeypatch, deployed_on, gateway_goes):
+    exited = {}
+    for name in ("gateway", NAME):
+        (tmp_path / "bots/instances" / name).mkdir(parents=True)
+        exited[name] = MagicMock()
+        exited[name].name = name
+    api.docker.containers.list.return_value = list(exited.values())
+    monkeypatch.setattr(settings.security, "deployment", deployed_on)
+
+    assert api.http.post("/docker/clean-exited-containers").status_code == 200
+
+    assert exited[NAME].remove.called is True
+    assert exited["gateway"].remove.called is gateway_goes
 
 
 def test_on_the_nas_the_login_comes_first(api, monkeypatch):

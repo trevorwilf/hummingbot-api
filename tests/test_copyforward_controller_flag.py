@@ -1574,6 +1574,49 @@ class TestFlagDrivenDeploy:
         # No half-seeded instance left behind.
         assert not (p3_bots / "instances" / P3_NEW).exists()
 
+    @pytest.mark.asyncio
+    async def test_after_a_bot_outside_the_vpn_the_next_deploy_needs_the_override(self, p3_bots, p3_security):
+        # API-3.1: a bot that is not seen in the network of the VPN container is removed, but its folder stays,
+        # with the ledger that was copied into it. That is the newest carrier now, and no run tells how it ended,
+        # so the next flag-driven deploy refuses until the request accepts it (upgrade/TEST_DISPOSITION.md).
+        nxt = "DASH_DEPLOY_V1-20260702-020000"
+        _p3_write_template(p3_bots, P3_FLAGGED_FILE, P3_CID, flagged=True)
+        for name in (P3_NEW, nxt):
+            _p3_write_script(p3_bots, [P3_FLAGGED_FILE], script_name=f"{name}.yml")
+        _p3_write_source(p3_bots, P3_SRC, [(P3_LEDGER, P3_CID)])
+
+        @asynccontextmanager
+        async def session():
+            yield MagicMock()
+
+        async def deploy(client, name, **overrides):
+            service = _p3_service(client, db_manager=SimpleNamespace(get_session_context=session))
+            with patch("database.BotRunRepository", return_value=_p3_graceful_repo(P3_SRC)):
+                return await service.create_hummingbot_instance(_p3_deployment(
+                    instance_name=name, script_config=f"{name}.yml",
+                    **{"resume_accept_ungraceful": False, **overrides}))
+
+        elsewhere = _p3_client()
+        elsewhere.containers.create.side_effect = lambda **kwargs: MagicMock(
+            attrs={"HostConfig": {"NetworkMode": "host"}})
+        with pytest.raises(ResumeError) as ei:
+            await deploy(elsewhere, P3_NEW)
+        assert ei.value.reason == ResumeAbortReason.BOT_OUTSIDE_VPN
+        ledger = json.dumps(valid_ledger_payload(P3_CID)).encode()
+        assert (_p3_new_data(p3_bots) / P3_LEDGER).read_bytes() == ledger
+
+        client = _p3_client()
+        with pytest.raises(ResumeError) as ei:
+            await deploy(client, nxt)
+        assert ei.value.reason == ResumeAbortReason.UNGRACEFUL_SOURCE
+        assert P3_NEW in ei.value.message
+        client.containers.create.assert_not_called()
+        assert (_p3_new_data(p3_bots) / P3_LEDGER).read_bytes() == ledger
+
+        assert (await deploy(client, nxt, resume_accept_ungraceful=True))["success"] is True
+        assert _p3_read_manifest(p3_bots, nxt)["source_instance"] == P3_NEW
+        assert (_p3_new_data(p3_bots, nxt) / P3_LEDGER).read_bytes() == ledger
+
 
 # ---------------------------------------------------------------------------
 # Preview parity — the same source + plan the deploy uses (§4/§5)

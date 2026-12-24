@@ -107,12 +107,13 @@ changed with the rule:
 - `test_create_instance_uses_dynamic_network_mode` demands the id of the VPN container, where it demanded the text of the setting.
 - The bot is created and then started, because `containers.run` of the Docker library pulls an image that is not there. The tests that
   deploy (`test_copyforward_*`, `test_docker_service_deploy`, one of `test_retirement_fsm`) therefore look at `containers.create`
-  where they looked at `containers.run`. `tests/docker_stand_in.py` gives them a VPN container that runs; its `containers.run` fails.
+  where they looked at `containers.run`. `tests/docker_stand_in.py` gives them a VPN container that runs; its `containers.run` fails,
+  and a new bot shows its network only when it is read back after its start, so each deployment that succeeds has done both.
 - The golden arguments of `test_copyforward_e2e` changed in two places: the network, which was `host`, and `no-new-privileges`.
 - `test_deploy_controllers_path_traversal` had no Docker client at all. It has one that knows the VPN container.
 - `test_a_start_that_works_reports_it` starts a bot that was created in the network of the VPN container.
 - `conftest.py` in the root sets throwaway values for `DOCKER_BOT_NETWORK_MODE` and `DOCKER_BOT_IMAGE`, and keeps those of the machine out.
-- New: `tests/test_bot_behind_the_vpn.py`.
+- New: `tests/test_bot_behind_the_vpn.py`, and in `test_copyforward_controller_flag` what a deployment after a refused bot does.
 
 ## What only PostgreSQL can prove
 
@@ -208,11 +209,21 @@ rehearsal in the Linux image has run them.
   while the retirement runs, and a start after the exit is noticed. The rest belongs to the confirmation of the stop (API-3).
 - A deployment whose container cannot be started, or that has no configuration password, answers `success: false` after the instance has
   got its name (`DockerService._run_instance_container`). The folder is complete, but no container runs on it, and it stays under
-  `bots/instances` with the script config of the route. The next deployment gets another name, so it is not in the way. The same
-  folder stays when a bot is stopped and removed because it is not in the network of the VPN container; that answers 409.
-- `POST /docker/pull-image/` (`services/docker_service.py`, `pull_image_async`) still lets the daemon fetch any image, also on the NAS. The
-  daemon does that from the network of the machine, not through the VPN. No bot can start from such an image unless it is of the
-  repository of `DOCKER_BOT_IMAGE`. `setup.sh` still fetches the public image `hummingbot/hummingbot:latest`, which is no longer used.
+  `bots/instances` with the script config of the route. The same folder stays when a bot is stopped and removed because it is not
+  known to be in the network of the VPN container; that answers 409. The next deployment gets another name. But with
+  `resume_mode: latest` in a controller file, the ledger that was copied into this folder is now the newest one, and no run tells
+  how it ended: the next deployment takes it as its source and refuses with `UNGRACEFUL_SOURCE`. Keep the folder, it can hold the
+  only record of what the bot did before it was removed. Look for open orders on the exchange, then deploy with
+  `resume_accept_ungraceful: true`, which copies from this folder. A request with `resume_mode: latest` goes by the recorded runs
+  and does not see the folder, unless the database cannot be read.
+- `POST /docker/pull-image/` (`services/docker_service.py`, `pull_image_async`) still lets the daemon fetch any image but a bot's, also on
+  the NAS. The daemon does that from the network of the machine, not through the VPN. An image of the repository of
+  `DOCKER_BOT_IMAGE` is refused, and no bot starts from another one. `setup.sh` still fetches the public image
+  `hummingbot/hummingbot:latest`, which is no longer used.
+- A stopped bot that was created with the **name** of the VPN container and is started again (`DockerService.start_container`). Docker
+  looks the name up at the start. When the VPN container is replaced in the moment between the check and the start, the bot joins the
+  new container of that name, whose health was not checked. It is still the container that `DOCKER_BOT_NETWORK_MODE` names, and Docker
+  refuses the start when that does not run. A new bot is bound to the id and does not have this.
 - `POST /gateway/stop` (`routers/gateway.py`) is not refused on the NAS. It starts and replaces nothing.
 - The network of a bot is read back once, right after its start (`DockerService._run_instance_container`). It cannot change for a
   container that exists. What the VPN container itself lets out is its own matter: the API sees only that it runs and is healthy.

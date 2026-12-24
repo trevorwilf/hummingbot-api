@@ -11,7 +11,10 @@ VPN_ID = "5e" * 32
 
 def with_vpn(client, on_create=None):
     """Put the VPN container into ``client`` and let it create bots. ``on_create`` gets what the bot is created with, at
-    that moment. Every other container is still the test's own answer."""
+    that moment. Every other container is still the test's own answer.
+
+    A new bot shows its network only when it is read back after its start. So a deployment that reports success has
+    done both, in that order."""
     vpn = MagicMock(id=VPN_ID, attrs={"State": {"Status": "running"}})
     vpn.name = VPN_NAME
     others = client.containers.get
@@ -22,7 +25,14 @@ def with_vpn(client, on_create=None):
     def create(**kwargs):
         if on_create is not None:
             on_create(**kwargs)
-        return MagicMock(attrs={"HostConfig": {"NetworkMode": kwargs["network_mode"]}})
+        bot = MagicMock(attrs={})
+
+        def reload():
+            if bot.start.called:
+                bot.attrs = {"State": {"Status": "running"}, "HostConfig": {"NetworkMode": kwargs["network_mode"]}}
+
+        bot.reload.side_effect = reload
+        return bot
 
     client.containers.get = MagicMock(side_effect=get)
     client.containers.create = MagicMock(side_effect=create)
