@@ -578,6 +578,12 @@ class TestBuildImage:
         ({"vendor/ENGINE.json": None}, "The commit has no vendor/ENGINE.json"),
         ({"vendor/ENGINE.json": "{}\n"}, "is not as scripts/set_engine.sh writes it"),
         ({"vendor/ENGINE.json": record().removesuffix("}\n")}, "is not as scripts/set_engine.sh writes it"),
+        # No JSON: a control character inside a value. The first is no line end, and bash drops the second from a variable.
+        ({"vendor/ENGINE.json": record().replace("hummingbot-", "hummingbot\r-")}, "is not as scripts/set_engine.sh writes it"),
+        ({"vendor/ENGINE.json": record().replace(f'{ENGINE_COMMIT}"', f'{ENGINE_COMMIT}\r"').replace("\n", "\r\n")},
+         "is not as scripts/set_engine.sh writes it"),
+        ({"vendor/ENGINE.json": record().replace(WHEEL_SHA256, f"{WHEEL_SHA256[:9]}\0{WHEEL_SHA256[9:]}")},
+         "is not as scripts/set_engine.sh writes it"),
         ({"vendor/ENGINE.json": record(commit=OTHER_COMMIT)}, "was not built from the commit"),
         ({"vendor/ENGINE.json": record(file="../../" + WHEEL)}, "is not the owner's engine"),
         ({"vendor/ENGINE.json": record(sha256="0" * 64)}, "uv.lock does not name the engine"),
@@ -588,9 +594,12 @@ class TestBuildImage:
         ({"uv.lock": LOCK.replace("    { filename", "    # { filename")}, "uv.lock does not name the engine"),
         ({"uv.lock": LOCK.replace(f'filename = "{WHEEL}"', 'filename = "other.whl"')}, "uv.lock does not name the engine"),
         ({"Dockerfile": read("Dockerfile") + "\nFROM python:3.12\n"}, "without a digest: FROM python:3.12"),
-    ], ids=["no_dockerfile", "no_lock", "no_record", "empty_record", "truncated_record", "record_of_another_commit",
+        ({"Dockerfile": 'ARG _DIGEST=""\n' + read("Dockerfile") + "\nFROM python:3.12${_DIGEST:+@$_DIGEST}\n"},
+         "without a digest: it has 4 FROM lines"),
+    ], ids=["no_dockerfile", "no_lock", "no_record", "empty_record", "truncated_record", "return_in_the_file_name",
+            "return_in_the_commit", "zero_byte_in_the_sha256", "record_of_another_commit",
             "record_with_a_path", "record_of_another_file", "lock_of_another_file", "lock_from_pypi", "lock_with_a_second_file",
-            "lock_with_the_wheel_in_a_comment", "lock_with_another_file_name", "unpinned_image"])
+            "lock_with_the_wheel_in_a_comment", "lock_with_another_file_name", "unpinned_image", "fourth_image"])
     def test_it_refuses_a_commit_whose_engine_does_not_fit(self, bench, build, files, message):
         proc = build(files)
         assert proc.returncode != 0
@@ -605,10 +614,36 @@ class TestBuildImage:
          "FROM python:3.12-slim-bookworm${OTHER_DIGEST"),
         ("${RUNTIME_DIGEST:+@$RUNTIME_DIGEST}", "${BUILDER_DIGEST:+@$BUILDER_DIGEST}",
          "FROM python:3.12-slim-bookworm${BUILDER_DIGEST"),
+        # The line ends as it should, but for Docker the end is text inside `${X:+...}`, and X is not set: python:3.12 alone.
+        ("FROM python:3.12-slim-bookworm${RUNTIME_DIGEST:", "FROM python:3.12${X:+\\${RUNTIME_DIGEST:",
+         "FROM python:3.12${X:+\\${RUNTIME_DIGEST:+@$RUNTIME_DIGEST}"),
         ("FROM python:3.12-slim-bookworm${RUNTIME_DIGEST:+@$RUNTIME_DIGEST}\n", "", "it has 2 FROM lines"),
         ('ARG UV_DIGEST=""\n', '# syntax=docker/dockerfile:1\nARG UV_DIGEST=""\n', "# syntax=docker/dockerfile:1"),
-    ], ids=["uv_from_a_tag", "mount_from_a_tag", "undeclared", "unknown_digest", "digest_of_another_image", "unused_digest",
-            "syntax_line"])
+        ('ARG UV_DIGEST=""\n', '//syntax=docker/dockerfile:1\nARG UV_DIGEST=""\n', "//syntax=docker/dockerfile:1"),
+        # One instruction on more than one line, as Docker joins them.
+        ("COPY --from=uv ", "COPY --from\\\n=python:3.12 ", "COPY --from=python:3.12 /uv"),
+        ("COPY --from=uv ", "COPY --fr\\ \t\r\n  # a comment\r\n\r\nom=python:3.12 ", "COPY --from=python:3.12 /uv"),
+        ("COPY --from=uv ", "COPY --from=uv\\\n:latest ", "COPY --from=uv:latest /uv"),
+        ("COPY --from=uv ", "# a comment \\\nCOPY --from=python:3.12 ", "COPY --from=python:3.12 /uv"),
+        ("FROM python:3.12-slim-bookworm${RUNTIME_DIGEST:+@$RUNTIME_DIGEST}", "FROM \\\npython:3.12", "FROM python:3.12"),
+        ('ARG UV_DIGEST=""\n', '# Escape = `\nARG UV_DIGEST=""\n', "# Escape = `"),
+        # The other ways to write a word that Docker reads as `from=`.
+        ("COPY --from=uv ", 'COPY --fr"om"=python:3.12 ', 'COPY --fr"om"=python:3.12 /uv'),
+        ("COPY --from=uv ", "COPY --fr\\om=python:3.12 ", "COPY --fr\\om=python:3.12 /uv"),
+        # Lines that are no instructions, and an instruction behind the mark that Docker skips at the start of the file.
+        ("RUN uv sync", "RUN <<END\nFROM x AS python\nEND\nRUN uv sync", "RUN <<END"),
+        ("# The images this build starts from.",
+         "\N{ZERO WIDTH NO-BREAK SPACE}FROM python:3.12\n# The images this build starts from.",
+         "\N{ZERO WIDTH NO-BREAK SPACE}FROM python:3.12"),
+        # Docker skips these lines as comments, because it takes the first character for a space, and joins the other two.
+        ("COPY --from=uv ", "COPY --from\\\n\f# a comment \\\n=python:3.12 ", "\f# a comment \\"),
+        ("COPY --from=uv ", "COPY --from\\\n\N{NO-BREAK SPACE}# a comment \\\n=python:3.12 ",
+         "\N{NO-BREAK SPACE}# a comment \\"),
+    ], ids=["uv_from_a_tag", "mount_from_a_tag", "undeclared", "unknown_digest", "digest_of_another_image",
+            "digest_inside_a_condition", "unused_digest", "syntax_line", "syntax_line_with_slashes",
+            "continued_before_the_sign", "continued_past_a_comment", "continued_in_the_name",
+            "comment_with_a_backslash", "continued_from_line", "escape_line", "quotes", "backslash",
+            "text_after_the_line", "byte_order_mark", "comment_after_a_form_feed", "comment_after_a_no_break_space"])
     def test_it_refuses_a_dockerfile_that_goes_past_the_digests(self, bench, build, old, new, refused):
         dockerfile = read("Dockerfile")
         assert dockerfile.count(old) == 1
@@ -616,6 +651,16 @@ class TestBuildImage:
         assert proc.returncode != 0
         assert f"without a digest: {refused}" in proc.stderr
         assert bench.calls() == []
+
+    def test_a_dockerfile_that_only_looks_different_is_built(self, bench, build):
+        """The same instructions for Docker: a stage named on the next line, quotes, and a last line without its end."""
+        dockerfile = read("Dockerfile")
+        for old, new in (("COPY --from=uv ", 'COPY \\\n  # a comment\n  --from="uv" '), ("FROM python", "from python")):
+            assert old in dockerfile
+            dockerfile = dockerfile.replace(old, new)
+        proc = build({"Dockerfile": dockerfile.rstrip("\n") + " \\"})
+        assert proc.returncode == 0, proc.stderr
+        assert bench.calls()[-1] == TAG
 
     @pytest.mark.parametrize("name, kind", [
         (f"vendor/{WHEEL}", tarfile.SYMTYPE), (f"vendor/{WHEEL}", tarfile.LNKTYPE), ("vendor", tarfile.SYMTYPE),

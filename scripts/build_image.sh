@@ -66,8 +66,7 @@ done
 engine_file="$(engine_record_field "$source/vendor/ENGINE.json" file)"
 engine_sha256="$(engine_record_field "$source/vendor/ENGINE.json" sha256)"
 engine_commit="$(engine_record_field "$source/vendor/ENGINE.json" commit)"
-is_sha256 "$engine_sha256" && is_commit "$engine_commit" \
-  && [ "$(tr -d '\r' < "$source/vendor/ENGINE.json")" = "$(engine_record "$engine_file" "$engine_sha256" "$engine_commit")" ] \
+is_engine_record "$source/vendor/ENGINE.json" "$engine_file" "$engine_sha256" "$engine_commit" \
   || fail "vendor/ENGINE.json is not as scripts/set_engine.sh writes it."
 engine_version="$(version_of_engine "$engine_file" "$engine_commit")"
 check_locked_engine "$source/uv.lock" "$engine_version" "$engine_file" "$engine_sha256"
@@ -75,28 +74,44 @@ cp -- "$engine_wheel" "$source/vendor/$engine_file" || fail "The wheel of the en
 check_sha256 "$source/vendor/$engine_file" "$engine_sha256" "The wheel of the engine"
 
 # Every image that the Dockerfile takes has to be one that a digest of this call pins. So it has three FROM lines, each with the
-# digest of its own, declared by ARG before the first of them; `from=` names a stage above; and there is no syntax line, which
-# would fetch the program that reads the Dockerfile.
+# digest of its own, declared by ARG before the first of them, and `from=` names a stage above. The digest follows a plain name:
+# inside another `${...}` it could be there to read and still not count.
+# The instructions are read as Docker reads them: a backslash at the end joins a line to the next one, past empty lines and
+# comments, and quotes and backslashes inside a word do not count. What could make Docker read them in another way is refused:
+# a syntax line (it fetches the program that reads the Dockerfile), an escape line (it names another sign than the backslash),
+# text after `<<` (its lines are no instructions), a line that does not begin with the name of an instruction, and, outside of
+# comments, a character that is not plain text: Docker takes more of them for a space than awk does.
 unpinned="$(awk '
-  BEGIN { split("UV BUILDER RUNTIME", digests) }
-  { sub(/\r$/, ""); lower = tolower($0) }
-  lower ~ /^[ \t]*#[ \t]*syntax[ \t]*=/ { print; next }
-  /^[ \t]*#/ { next }
-  toupper($1) == "ARG" && !images { name = $2; sub(/[=].*/, "", name); declared[name] = 1 }
-  toupper($1) == "FROM" {
-    name = digests[++images] "_DIGEST"
-    pin = "${" name ":+@$" name "}"
-    if (!(name in declared) || substr($2, length($2) - length(pin) + 1) != pin) print
-    if (toupper($3) == "AS") stages[tolower($4)] = 1
-    next
-  }
-  {
-    while (match(lower, /from=[^ \t,]*/)) {
-      if (!(substr(lower, RSTART + 5, RLENGTH - 5) in stages)) { print; break }
-      lower = substr(lower, RSTART + RLENGTH)
+  function check(line,    words, name, pin, tag, rest) {
+    split(line, words)
+    if (words[1] !~ /^[A-Za-z]+$/ || line ~ /<</) { print line; return }
+    if (toupper(words[1]) == "ARG" && !images) { name = words[2]; sub(/[=].*/, "", name); declared[name] = 1 }
+    if (toupper(words[1]) == "FROM") {
+      name = digests[++images] "_DIGEST"
+      pin = "${" name ":+@$" name "}"
+      tag = substr(words[2], 1, length(words[2]) - length(pin))
+      if (!(name in declared) || words[2] != (tag pin) || tag !~ /^[A-Za-z0-9._:\/-]+$/) print line
+      if (toupper(words[3]) == "AS") stages[tolower(words[4])] = 1
+      return
+    }
+    rest = tolower(line)
+    gsub(/["\047\\]/, "", rest)
+    while (match(rest, /from=[^ \t,]*/)) {
+      if (!(substr(rest, RSTART + 5, RLENGTH - 5) in stages)) { print line; return }
+      rest = substr(rest, RSTART + RLENGTH)
     }
   }
-  END { if (images < 3) print "it has " (images + 0) " FROM lines, not three" }
+  BEGIN { split("UV BUILDER RUNTIME", digests) }
+  { sub(/\r+$/, "") }
+  tolower($0) ~ /^[^a-z]*(syntax|escape)[^a-z]*=/ { print; next }
+  /^[ \t]*(#|$)/ { next }
+  /[^ -~\t]/ { print; next }
+  /(^|[^\\])\\[ \t]*$/ { sub(/\\[ \t]*$/, ""); joined = joined $0; next }
+  { check(joined $0); joined = "" }
+  END {
+    if (joined != "") check(joined)
+    if (images != 3) print "it has " (images + 0) " FROM lines, not three"
+  }
 ' "$source/Dockerfile")"
 [ -z "$unpinned" ] \
   || fail "The Dockerfile of the commit does not use the three digests, or takes an image without a digest: $unpinned"

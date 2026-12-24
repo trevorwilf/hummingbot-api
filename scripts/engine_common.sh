@@ -59,8 +59,17 @@ engine_record() {  # file name, SHA-256, full commit
   printf '{\n  "file": "%s",\n  "sha256": "%s",\n  "commit": "%s"\n}\n' "$1" "$2" "$3"
 }
 engine_record_field() {  # file, field
-  tr -d '\r' < "$1" | sed -n 's/^  "'"$2"'": "\([^"]*\)",\{0,1\}$/\1/p'
+  unix_lines "$1" | sed -n 's/^  "'"$2"'": "\([^"]*\)",\{0,1\}$/\1/p'
 }
+# Whether the file is, byte for byte, the record of these values, which engine_record_field took from it. The bytes go through
+# pipes only: a shell variable would lose a zero byte, and the record would then look better than it is. JSON allows no control
+# character inside a value.
+is_engine_record() {  # file, file name, SHA-256, full commit
+  is_sha256 "$3" && is_commit "$4" && [[ "$2" != *[[:cntrl:]]* ]] \
+    && [ "$(unix_lines "$1" | sha256sum)" = "$(engine_record "$2" "$3" "$4" | sha256sum)" ]
+}
+# The file with the line ends of Unix. Git for Windows may end a line with a carriage return; one anywhere else stays.
+unix_lines() { sed $'s/\r$//' < "$1"; }
 
 # Refuses a lock file that names any other engine than this one: another version, another source, another or a second file.
 # The list of wheels is compared as a whole, line by line as uv writes it, so a line that is only a comment does not count.
