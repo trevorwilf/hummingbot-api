@@ -61,16 +61,12 @@ test/test_deploy_controllers_path_traversal.py::test_well_formed_controller_entr
 tests/test_docker_service.py::TestDockerServiceVPNNetworkMode::test_create_instance_uses_dynamic_network_mode
 tests/test_docker_service.py::TestDockerServiceVPNNetworkMode::test_no_hardcoded_network_mode_host
 
-# API-2.3 Application module and login policy (9)
+# API-2.3 Application module and login policy (5)
 test/test_cors_settings.py::TestCORSMiddlewareBehavior::test_default_allows_localhost_origins
 test/test_env_template_matches_config.py::TestEnvTemplateMatchesConfig::test_documented_defaults_match_config
 test/test_env_template_matches_config.py::TestEnvTemplateMatchesConfig::test_every_settings_group_is_represented
 tests/test_config.py::TestSecuritySettingsEnvPrefix::test_explicit_env_vars_still_work
 tests/test_health_endpoint.py::TestHealthEndpoint::test_health_endpoint_exists
-tests/test_purse_readmodel.py::TestEndpointsASGI::test_history_through_asgi_excludes_records_json
-tests/test_purse_readmodel.py::TestEndpointsASGI::test_registered_authed_path_returns_200_with_provenance
-tests/test_purse_readmodel.py::TestEndpointsASGI::test_unauthenticated_request_is_rejected
-tests/test_purse_readmodel.py::TestEndpointsASGI::test_unknown_controller_404_through_router
 
 # Rehearsal on Linux (fail on upstream alone on Windows) (9)
 test/test_backtest_candle_cache.py::test_workers_that_miss_the_same_market_together_download_once

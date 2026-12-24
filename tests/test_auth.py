@@ -4,6 +4,11 @@ from unittest.mock import MagicMock, patch
 from fastapi.testclient import TestClient
 
 
+# Load the application with its real settings first. Loaded for the first time under the patch below, it would
+# keep the stand-in settings for the rest of the run, and every later test that sends a request through it would fail.
+import main  # noqa: E402,F401
+
+
 class TestAuthDebugMode:
     """Verify debug mode behavior and warnings."""
 

@@ -24,9 +24,12 @@ are in `tests/test_nonkyc_live_api.py`, which needs the exchange; the gate leave
 | API-1.3 Fills and order states | 1 |
 | API-2.1 Retirement identity | 24 |
 | API-2.2 Docker service | 8 |
-| API-2.3 Application module and login policy | 9 |
+| API-2.3 Application module and login policy | 5 |
 | Rehearsal on Linux (fail on upstream alone on Windows) | 9 |
-| **All** | **67** |
+| **All** | **63** |
+
+The first measurement had 67. 4 of them failed only because `tests/test_auth.py` loaded the application for the first time under
+replaced settings; it now loads it before that.
 
 The nine tests of the last group depend on process control, timing or a Gateway service. They stay in the list until the
 rehearsal in the Linux image has run them.
