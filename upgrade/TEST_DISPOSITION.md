@@ -9,8 +9,6 @@ are in `tests/test_nonkyc_live_api.py`, which needs the exchange; the gate leave
 | test_retirement_fsm (15), test_purse_harvest_honesty (2), test_purse_readmodel ordering (2) | 19 | the fork's tests still pass `container_name`; upstream uses one name for bot and container | API-2.1 |
 | test_stop_and_archive_bot_name (2), test_stop_and_archive_failure_paths (3) | 5 | upstream's stand-ins lack the fork's evidence methods | API-2.1 |
 | test_deploy_controllers_path_traversal (6), test_docker_service (2) | 8 | the deploy call is a coroutine in the fork and the tests do not await it; one finds the words network_mode="host" in an upstream comment | API-2.2 |
-| test_migrations: schema (2), settings (1), start-up (1) | 4 | no Alembic revision for upstream's new tables yet | API-1.2 |
-| test_migration_failure_aborts_startup (4), test_position_models_match_their_tables (1) | 5 | upstream tests its run-time migrations, which the fork replaced by Alembic | API-1.2 |
 | test_purse_readmodel endpoints (4), test_health_endpoint (1) | 5 | newer FastAPI: "first argument must be string or compiled pattern", included routers have no path. **Check whether the purse endpoints are really broken or only the test application** | API-2.3 |
 | test_config (1), test_cors_settings (1), test_env_template_matches_config (2) | 4 | settings prefix and CORS defaults of fork and upstream differ | API-2.3 |
 | test_trading_pair_split (1) | 1 | a line of the fork splits a trading pair with a bare split | API-1.3 |
@@ -20,13 +18,12 @@ are in `tests/test_nonkyc_live_api.py`, which needs the exchange; the gate leave
 | Phase | Entries |
 |---|---|
 | The operator (lock file) | 1 |
-| API-1.2 Database schema | 9 |
 | API-1.3 Fills and order states | 1 |
 | API-2.1 Retirement identity | 24 |
 | API-2.2 Docker service | 8 |
 | API-2.3 Application module and login policy | 5 |
 | Rehearsal on Linux (fail on upstream alone on Windows) | 9 |
-| **All** | **57** |
+| **All** | **48** |
 
 The first measurement had 67. 4 of them failed only because `tests/test_auth.py` loaded the application for the first time under
 replaced settings; it now loads it before that.
@@ -46,10 +43,27 @@ API-1.1 cleared its 7 entries and added the lock file test:
 API-1.1b changes no entry. It reduced `REQUIRED_CORE_SURFACE` to the NonKYC connector and five fields, and removed the test
 cases of the names that left the list, with the test of the constructor inspection that was only needed for them.
 
+API-1.2 cleared its 9 entries with revision `0005_upstream_tables`:
+
+- Three of `test_migrations` (the two of the schema and the one of the settings) failed because no revision had upstream's
+  tables. They pass unchanged.
+- `test_lifespan_aborts_when_schema_not_at_head` had another cause: upstream logs the master account in before the schema check,
+  and the test had no stand-in for the login. It has one now.
+- `test_migration_failure_aborts_startup.py` keeps the names of its tests and runs the real revisions. One rule of upstream no
+  longer holds: a duplicate column was the normal second start and was ignored. Alembic decides by revision, so a repeated upgrade
+  issues no statement, and a column that is there without its revision is a failure. Both are tested.
+- `test_every_model_column_addition_has_a_migration` looks up every column of every model in a database that the revisions built.
+
 ## What only PostgreSQL can prove
 
 - The comparison with the baseline (`database/baseline_adoption.py`) runs here on SQLite. On PostgreSQL it goes through asyncpg
   and sees the tables on the search path of the user in `DATABASE_URL`. To be run once against a copy of the real database.
+- Revision `0005` as a whole or not at all. PostgreSQL runs an upgrade in one transaction, so a failure leaves the database at
+  `0004` with nothing of `0005` in it. SQLite keeps the statements before the failure. The same holds for the downgrade.
+- Revision `0005` on a copy of the real database with its rows: the upgrade through asyncpg, then `alembic check`, which compares
+  the result with the models as PostgreSQL reports it. Here only the text of the statements for PostgreSQL is compared.
+- The lock. The new column needs an exclusive lock on `gateway_clmm_positions` for a moment. Another project that is reading that
+  table in a long transaction makes the upgrade wait.
 
 The nine tests of the last group depend on process control, timing or a Gateway service. They stay in the list until the
 rehearsal in the Linux image has run them.

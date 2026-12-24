@@ -9,6 +9,8 @@ Covers, against REAL sqlite databases driven by the REAL alembic scaffold
     does NOT carry the phase 7/8 columns, so a stamped production database is
     BEHIND head and the fatal check makes it apply 0002 rather than silently
     running without the retirement evidence columns or the fill dedup index.
+  * Revision 0005 brings upstream's tables to a database at 0004, changes no row
+    that is there, and is removed again only while it holds nothing.
   * The startup check is fatal when the alembic_version table is absent, when
     the database is behind head, and when the check cannot be performed at
     all; it passes only at head. Exercised through the REAL startup entrypoint
@@ -23,6 +25,7 @@ sync sqlite Connection (the pattern established in test_retirement_fsm.py) —
 the real check function runs against a real database.
 """
 import asyncio
+import io
 import json
 import os
 import re
@@ -32,14 +35,20 @@ import subprocess
 import sys
 import tomllib
 from contextlib import asynccontextmanager
+from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
 from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.schema import CreateIndex, CreateTable
 
 from database import baseline_adoption
 from database.baseline_adoption import needs_baseline_stamp
@@ -63,6 +72,69 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 PHASE_78_BOT_RUN_COLUMNS = {"retirement_status", "retirement_evidence"}
 PHASE_78_TRADE_COLUMNS = {"account_name", "connector_name", "exchange_trade_id"}
 DEDUP_INDEX = "uq_trade_scoped_exchange_trade_id"
+
+DEPLOYED_REVISION = "0004_purse_harvest_honesty"  # the last one before the merge of upstream
+UPSTREAM_REVISION = "0005_upstream_tables"
+UPSTREAM_TABLES = {
+    "gateway_amm_positions", "gateway_amm_events", "executor_performance_snapshots", "request_idempotency",
+}
+
+# Every table and column at 0004, written down by hand. A column that is added to a released
+# revision reaches an empty database and never the owner's; only this list shows it.
+SCHEMA_AT_0004 = {
+    "account_states": "id timestamp account_name connector_name",
+    "token_states": "id account_state_id token units price value available_units",
+    "orders": "id client_order_id exchange_order_id created_at updated_at account_name connector_name trading_pair"
+              " trade_type order_type amount price status filled_amount average_fill_price fee_paid fee_currency"
+              " error_message",
+    "trades": "id order_id trade_id account_name connector_name exchange_trade_id timestamp trading_pair trade_type"
+              " amount price fee_paid fee_currency",
+    "position_snapshots": "id account_name connector_name trading_pair timestamp side exchange_size entry_price"
+                          " mark_price unrealized_pnl percentage_pnl leverage initial_margin maintenance_margin"
+                          " cumulative_funding_fees fee_currency calculated_size calculated_entry_price"
+                          " size_difference exchange_position_id is_reconciled",
+    "funding_payments": "id funding_payment_id timestamp account_name connector_name trading_pair funding_rate"
+                        " funding_payment fee_currency position_size position_side exchange_funding_id",
+    "bot_runs": "id bot_name instance_name deployed_at strategy_type strategy_name config_name stopped_at"
+                " deployment_status run_status retirement_status retirement_evidence deployment_config final_status"
+                " account_name image_version error_message",
+    "gateway_swaps": "id transaction_hash timestamp network connector wallet_address trading_pair base_token"
+                     " quote_token side input_amount output_amount price slippage_pct gas_fee gas_token status"
+                     " pool_address quote_id error_message",
+    "gateway_clmm_positions": "id position_address pool_address network connector wallet_address trading_pair"
+                              " base_token quote_token created_at closed_at status lower_price upper_price"
+                              " lower_bin_id upper_bin_id entry_price current_price initial_base_token_amount"
+                              " initial_quote_token_amount position_rent base_token_amount quote_token_amount"
+                              " in_range percentage base_fee_collected quote_fee_collected base_fee_pending"
+                              " quote_fee_pending last_updated",
+    "gateway_clmm_events": "id position_id transaction_hash timestamp event_type base_token_amount"
+                           " quote_token_amount base_fee_collected quote_fee_collected gas_fee gas_token status"
+                           " error_message",
+    "controller_performance_snapshots": "id timestamp bot_name controller_id status performance custom_info",
+    "executors": "id executor_id executor_type account_name connector_name trading_pair controller_id created_at"
+                 " closed_at status close_type net_pnl_quote net_pnl_pct cum_fees_quote filled_amount_quote"
+                 " error_log config final_state",
+    "executor_orders": "id executor_id client_order_id exchange_order_id order_type trade_type amount price status"
+                       " filled_amount average_fill_price created_at updated_at",
+    "position_holds": "id account_name connector_name trading_pair controller_id buy_amount_base buy_amount_quote"
+                      " sell_amount_base sell_amount_quote realized_pnl_quote cum_fees_quote executor_ids status"
+                      " created_at last_updated cleared_at",
+    "purse_snapshots": "id controller_id harvested_at source_instance_name source_bot_run_id purse_sha256 sequence"
+                       " records_json derived_contributed derived_withdrawn derived_earned_realized"
+                       " derived_earned_total derived_unrealized derived_drift reference_price_used"
+                       " opening_basis_quality latest_epoch_id reanchor_count source_degraded",
+}
+
+# Upstream's list of ALTER statements at start-up, and the revision that has the column here.
+UPSTREAM_STARTUP_ALTERS = {
+    ("executors", "controller_id"): BASELINE_REVISION,
+    ("executors", "error_log"): BASELINE_REVISION,
+    ("position_holds", "cum_fees_quote"): BASELINE_REVISION,
+    ("gateway_clmm_positions", "position_rent"): BASELINE_REVISION,
+    ("gateway_clmm_positions", "position_rent_refunded"): UPSTREAM_REVISION,
+    ("gateway_amm_positions", "position_rent"): UPSTREAM_REVISION,
+    ("gateway_amm_positions", "position_rent_refunded"): UPSTREAM_REVISION,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -313,10 +385,176 @@ class TestBaselineIsDeployedSchema:
 
 
 # ===========================================================================
+# 0005: upstream's tables, on a database that has rows
+# ===========================================================================
+
+def describe(url: str) -> dict:
+    """Every table with its columns, indexes and constraints, as the database reports them."""
+    inspector = inspect(create_engine(url))
+    return {table: {
+        "columns": {c["name"]: (str(c["type"]), c["nullable"], c["default"]) for c in inspector.get_columns(table)},
+        "primary_key": inspector.get_pk_constraint(table)["constrained_columns"],
+        "indexes": {i["name"]: (i["column_names"], i["unique"]) for i in inspector.get_indexes(table)},
+        "unique": {u["name"]: u["column_names"] for u in inspector.get_unique_constraints(table)},
+        "foreign_keys": [(k["constrained_columns"], k["referred_table"], k["referred_columns"], k["options"])
+                         for k in inspector.get_foreign_keys(table)],
+    } for table in inspector.get_table_names() if table != "alembic_version"}
+
+
+def contents(url: str) -> dict:
+    """Every row of every table, as stored."""
+    engine = create_engine(url)
+    tables = [table for table in inspect(engine).get_table_names() if table != "alembic_version"]
+    with engine.connect() as conn:
+        return {table: [dict(row) for row in conn.execute(text(f"SELECT * FROM {table}")).mappings()]
+                for table in tables}
+
+
+def insert_row(url: str, table: str) -> None:
+    """One row with a value in every column. A text column holds its own name, so that a
+    column that refers to another table by name finds its row there."""
+    engine = create_engine(url)
+    values = {}
+    for number, column in enumerate(inspect(engine).get_columns(table), start=1):
+        values[column["name"]] = {
+            int: 1,
+            bool: True,
+            str: column["name"],
+            Decimal: number + 0.5,
+            datetime: f"2026-01-01 00:00:{number:02d}",
+        }[column["type"].python_type]
+    with engine.begin() as conn:
+        conn.execute(text(f"INSERT INTO {table} ({', '.join(values)}) VALUES (:{', :'.join(values)})"), values)
+
+
+def revision_of(url: str) -> str:
+    with create_engine(url).connect() as conn:
+        return get_current_revision(conn)
+
+
+class TestUpstreamTables:
+
+    @pytest.fixture
+    def deployed(self, tmp_path):
+        """A database at 0004 with a row in every table."""
+        url = upgrade_to(tmp_path, DEPLOYED_REVISION)
+        for table in SCHEMA_AT_0004:
+            insert_row(url, table)
+        return url
+
+    def test_the_released_revisions_build_what_they_always_built(self, tmp_path):
+        url = upgrade_to(tmp_path, DEPLOYED_REVISION)
+        assert {table: set(description["columns"]) for table, description in describe(url).items()} == {
+            table: set(columns.split()) for table, columns in SCHEMA_AT_0004.items()}
+
+    def test_the_upgrade_only_adds_and_changes_no_row(self, deployed):
+        rows, schema = contents(deployed), describe(deployed)
+        assert all(len(found) == 1 for found in rows.values())
+
+        command.upgrade(alembic_config(deployed), UPSTREAM_REVISION)
+
+        # What was refunded for a position from before is unknown, and unknown is not zero.
+        rows["gateway_clmm_positions"][0]["position_rent_refunded"] = None
+        assert contents(deployed) == {**rows, **{table: [] for table in UPSTREAM_TABLES}}
+
+        upgraded = describe(deployed)
+        assert set(upgraded) - set(schema) == UPSTREAM_TABLES
+        added = upgraded["gateway_clmm_positions"]["columns"].pop("position_rent_refunded")
+        assert added == ("NUMERIC(30, 18)", True, None)
+        assert {table: upgraded[table] for table in schema} == schema
+
+    def test_the_same_upgrade_twice_changes_nothing(self, deployed):
+        command.upgrade(alembic_config(deployed), "head")
+        for table in UPSTREAM_TABLES:
+            insert_row(deployed, table)
+        before = contents(deployed), describe(deployed)
+
+        command.upgrade(alembic_config(deployed), "head")
+
+        assert (contents(deployed), describe(deployed)) == before
+        assert revision_of(deployed) == get_head_revision()
+
+    def test_an_empty_database_at_head_is_the_one_the_models_build(self, tmp_path):
+        """Alembic's own comparison above leaves out primary keys, among others."""
+        (tmp_path / "models").mkdir()
+        from_models = db_url(tmp_path / "models")
+        Base.metadata.create_all(create_engine(from_models))
+        assert describe(upgrade_to(tmp_path, "head")) == describe(from_models)
+
+    def test_the_statements_for_postgresql_are_those_of_the_models(self):
+        """SQLite reports neither a time zone nor a serial id. The statements for the owner's
+        kind of database show both, and need no server."""
+        output = io.StringIO()
+        context = MigrationContext.configure(
+            dialect_name="postgresql", opts={"as_sql": True, "output_buffer": output})
+        with Operations.context(context):
+            ScriptDirectory.from_config(alembic_config()).get_revision(UPSTREAM_REVISION).module.upgrade()
+        issued = sorted(" ".join(statement.split()) for statement in output.getvalue().split(";") if statement.strip())
+
+        expected = ["ALTER TABLE gateway_clmm_positions ADD COLUMN position_rent_refunded NUMERIC(30, 18)"]
+        for name in UPSTREAM_TABLES:
+            table = Base.metadata.tables[name]
+            for statement in (CreateTable(table), *map(CreateIndex, table.indexes)):
+                expected.append(" ".join(str(statement.compile(dialect=postgresql.dialect())).split()))
+        assert issued == sorted(expected)
+
+    def test_every_startup_alter_of_upstream_is_in_a_revision(self, tmp_path):
+        """Upgraded one revision at a time, each column appears where the list above says."""
+        url = db_url(tmp_path)
+        first_seen = {}
+        for script in reversed(list(ScriptDirectory.from_config(alembic_config()).walk_revisions())):
+            command.upgrade(alembic_config(url), script.revision)
+            for table, description in describe(url).items():
+                for column in description["columns"]:
+                    first_seen.setdefault((table, column), script.revision)
+        assert {column: first_seen.get(column) for column in UPSTREAM_STARTUP_ALTERS} == UPSTREAM_STARTUP_ALTERS
+
+    def test_the_downgrade_removes_what_the_revision_added_and_nothing_else(self, deployed):
+        before = contents(deployed), describe(deployed)
+        command.upgrade(alembic_config(deployed), UPSTREAM_REVISION)
+
+        command.downgrade(alembic_config(deployed), DEPLOYED_REVISION)
+
+        assert (contents(deployed), describe(deployed)) == before
+        assert revision_of(deployed) == DEPLOYED_REVISION
+
+    @pytest.mark.parametrize("recorded", [*sorted(UPSTREAM_TABLES), "gateway_clmm_positions.position_rent_refunded"])
+    def test_the_downgrade_refuses_while_something_is_recorded(self, tmp_path, recorded):
+        url = upgrade_to(tmp_path, UPSTREAM_REVISION)
+        insert_row(url, recorded.split(".")[0])
+        before = contents(url), describe(url)
+
+        with pytest.raises(RuntimeError, match=rf"recorded in {re.escape(recorded)}\. Nothing was changed"):
+            command.downgrade(alembic_config(url), DEPLOYED_REVISION)
+
+        assert (contents(url), describe(url)) == before
+        assert revision_of(url) == UPSTREAM_REVISION
+
+
+# ===========================================================================
 # Fatal migration state at startup
 # ===========================================================================
 
 class TestStartupSchemaCheck:
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("revision, missing", [
+        ("0004_purse_harvest_honesty", "0005_upstream_tables"),
+        ("0002_evidence_fill_identity", "0003_purse_snapshots, 0004_purse_harvest_honesty, 0005_upstream_tables"),
+    ])
+    async def test_an_older_revision_is_fatal_and_the_missing_ones_are_named(self, tmp_path, revision, missing):
+        """The message has the names and the command that adds them. A stamp is for a database
+        without a version table; here it would record a schema that is not there."""
+        url = upgrade_to(tmp_path, revision)
+
+        with pytest.raises(MigrationStateError) as exc:
+            await startup_manager(url).verify_schema_at_head()
+
+        message = str(exc.value)
+        assert f"at alembic revision '{revision}'" in message
+        assert f"Missing: {missing}" in message
+        assert "alembic upgrade head" in message
+        assert "alembic stamp" not in message
 
     @pytest.mark.asyncio
     async def test_absent_version_table_is_fatal(self, tmp_path):
@@ -452,6 +690,8 @@ class TestDeadCodeRemoved:
             main.BackendAPISecurity, "new_password_required", staticmethod(lambda: False)
         )
         monkeypatch.setattr(main, "ETHKeyFileSecretManger", MagicMock())
+        # Upstream logs the master account in before the schema check.
+        monkeypatch.setattr(main.BackendAPISecurity, "login_account", staticmethod(lambda **kwargs: True))
         monkeypatch.setattr(main.GatewayHttpClient, "get_instance", MagicMock())
         # http gateway URL -> the mTLS cert-sync branch (which imports extra
         # modules) is skipped; the check still runs right after.
@@ -891,6 +1131,17 @@ class TestMigrateScriptBehavior:
         assert proc.returncode != 0
         assert "column trades.fee_currency" in proc.stderr
         assert (tmp_path / "api.db").read_bytes() == before
+
+    def test_a_failed_upgrade_ends_with_an_error(self, tmp_path):
+        """The API's container is started after this script reported success. A column that is
+        there without its revision makes the real upgrade fail."""
+        url = upgrade_to(tmp_path, DEPLOYED_REVISION)
+        execute(url, "ALTER TABLE gateway_clmm_positions ADD COLUMN position_rent_refunded NUMERIC(30, 18)")
+        proc = self._run_real(tmp_path, url)
+        assert proc.returncode != 0
+        assert "position_rent_refunded" in proc.stderr
+        assert "migrations applied" not in proc.stdout
+        assert revision_of(url) == DEPLOYED_REVISION
 
     @pytest.mark.parametrize("named_by_settings", ["empty", "legacy"])
     def test_the_database_that_is_compared_is_the_one_that_is_stamped(self, tmp_path, named_by_settings):

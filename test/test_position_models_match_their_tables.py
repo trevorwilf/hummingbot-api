@@ -16,8 +16,11 @@ import inspect
 import re
 
 import pytest
+import sqlalchemy
+from alembic import command
 
-from database.models import GatewayAMMPosition, GatewayCLMMPosition
+from database.migration_state import alembic_config
+from database.models import Base, GatewayAMMPosition, GatewayCLMMPosition
 from database.repositories.gateway_amm_repository import GatewayAMMRepository
 from database.repositories.gateway_clmm_repository import GatewayCLMMRepository
 
@@ -69,20 +72,22 @@ def test_both_position_tables_carry_the_rent_columns():
         assert "position_rent_refunded" in _columns(model), model.__name__
 
 
-def test_every_model_column_addition_has_a_migration():
-    """create_all only creates missing tables, so a new column needs an ALTER to land.
+def test_every_model_column_addition_has_a_migration(tmp_path):
+    """Only an Alembic revision creates a table or a column, so a new one needs a revision to land.
 
-    Without one the model and an existing database disagree, which is the same failure in
-    a different disguise — the attribute exists in Python and the column does not in SQL.
+    Without one the model and the database disagree, which is the same failure in a
+    different disguise — the attribute exists in Python and the column does not in SQL.
+    The revisions run here, and every column of every model is looked up in the result.
     """
-    from database import connection
+    url = f"sqlite:///{(tmp_path / 'api.db').as_posix()}"
+    command.upgrade(alembic_config(url), "head")
+    inspector = sqlalchemy.inspect(sqlalchemy.create_engine(url))
+    tables = {name: {column["name"] for column in inspector.get_columns(name)} for name in inspector.get_table_names()}
 
-    migration_source = inspect.getsource(connection.AsyncDatabaseManager._run_migrations)
-
-    for model in (GatewayAMMPosition, GatewayCLMMPosition):
-        for column in ("position_rent", "position_rent_refunded"):
-            expected = f'"{model.__tablename__}", "{column}"'
-            assert expected in migration_source, (
-                f"{model.__tablename__}.{column} has no migration entry, so it will be missing "
-                f"from any database created before it was added to the model."
-            )
+    missing = [
+        f"{table.name}.{column.name}"
+        for table in Base.metadata.sorted_tables
+        for column in table.columns
+        if column.name not in tables.get(table.name, set())
+    ]
+    assert missing == [], f"{missing} are in the models and in no revision, so no database has them."

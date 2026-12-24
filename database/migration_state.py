@@ -15,7 +15,7 @@ knows.
 """
 import logging
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 from alembic.config import Config
 from alembic.migration import MigrationContext
@@ -104,6 +104,18 @@ def get_current_revision(connection) -> Optional[str]:
     return heads[0]
 
 
+def get_missing_revisions(current: str) -> List[str]:
+    """The revisions between this one and the head, oldest first.
+
+    Empty for a revision that this code does not know: nothing can be said about it.
+    """
+    script = ScriptDirectory.from_config(alembic_config())
+    revisions = [entry.revision for entry in script.walk_revisions()]  # head first
+    if current not in revisions:
+        return []
+    return revisions[:revisions.index(current)][::-1]
+
+
 def _runbook(head: str) -> str:
     return (
         "RUNBOOK — run ONE of these against this database, then restart:\n"
@@ -142,6 +154,18 @@ def check_schema_at_head(connection) -> str:
             + _runbook(head)
         )
     if current != head:
+        missing = get_missing_revisions(current)
+        if missing:
+            # Alembic tracks this database, so the upgrade alone is right. The runbook
+            # below also offers a stamp, which would be wrong here.
+            raise MigrationStateError(
+                f"Database schema is at alembic revision '{current}' but this code "
+                f"requires head '{head}'. Missing: {', '.join(missing)}. Run this "
+                "against this database, then restart:\n"
+                "      alembic upgrade head\n"
+                f"    (run from the application root, {_REPO_ROOT}, with DATABASE_URL set "
+                "to this database)"
+            )
         raise MigrationStateError(
             f"Database schema is at alembic revision '{current}' but this code "
             f"requires head '{head}'. Pending migrations must be applied before "
