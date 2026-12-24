@@ -25,30 +25,58 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 CONNECTORS = "services/unified_connector_service.py"
 RECORDER = "services/orders_recorder.py"
 EXECUTORS = "services/executor_service.py"
+TRADING = "services/trading_service.py"
+ACCOUNTS = "services/accounts_service.py"
 NEW_ORDER = {"order_id", "trading_pair", "type", "amount", "price", "exchange_order_id"}
+PYDANTIC_MODELS = {"ExecutorInfo", "ExecutorConfigBase"}
 
 # What this API reads off each class of the core, and the module that reads it. Written out
 # and not taken from REQUIRED_CORE_SURFACE, so that a name which disappears there fails here.
-READS = {
-    "NonkycExchange": (CONNECTORS, {
+READS = [
+    ("NonkycExchange", CONNECTORS, {
+        "_initialize_trading_pair_symbol_map", "_update_trading_rules",
         "_trading_rules_polling_loop", "_trading_fees_polling_loop", "_create_user_stream_tracker_task",
         "_user_stream_event_listener", "_lost_orders_update_polling_loop", "in_flight_orders",
         "_set_current_timestamp", "_update_balances", "_update_order_status", "_request_order_status",
         "_is_order_not_found_during_status_update_error",
     }),
-    "OrderFilledEvent": (RECORDER, {
+    ("NonkycExchange", RECORDER, {"add_listener", "remove_listener", "_get_last_traded_price"}),
+    ("NonkycExchange", TRADING, {"buy", "sell", "cancel"}),
+    ("NonkycExchange", ACCOUNTS, {"get_all_balances", "get_available_balance"}),
+    ("InFlightOrder", CONNECTORS, {
+        "client_order_id", "exchange_order_id", "trading_pair", "trade_type", "order_type", "amount", "price",
+        "creation_timestamp", "current_state", "executed_amount_base",
+    }),
+    ("OrderUpdate", CONNECTORS, {"new_state"}),
+    ("OrderState", CONNECTORS, {
+        "PENDING_CREATE", "OPEN", "PENDING_CANCEL", "CANCELED", "PARTIALLY_FILLED", "FILLED", "FAILED",
+        "PENDING_APPROVAL", "APPROVED", "CREATED", "COMPLETED",
+    }),
+    ("MarketEvent", RECORDER, {
+        "BuyOrderCreated", "SellOrderCreated", "OrderFilled", "OrderCancelled", "OrderFailure",
+        "BuyOrderCompleted", "SellOrderCompleted",
+    }),
+    ("TradeFeeBase", RECORDER, {"fee_amount_in_token", "percent", "flat_fees"}),
+    ("TokenAmount", RECORDER, {"token", "amount"}),
+    ("OrderFilledEvent", RECORDER, {
         "exchange_trade_id", "order_id", "trading_pair", "trade_type", "timestamp", "amount", "price", "trade_fee",
     }),
-    "BuyOrderCreatedEvent": (RECORDER, NEW_ORDER),
-    "SellOrderCreatedEvent": (RECORDER, NEW_ORDER),
-    "BuyOrderCompletedEvent": (RECORDER, {"order_id", "exchange_order_id"}),
-    "SellOrderCompletedEvent": (RECORDER, {"order_id", "exchange_order_id"}),
-    "OrderCancelledEvent": (RECORDER, {"order_id"}),
-    "MarketOrderFailureEvent": (RECORDER, {"order_id"}),
-    "ExecutorInfo": (EXECUTORS, {"net_pnl_quote", "net_pnl_pct", "cum_fees_quote", "filled_amount_quote"}),
-    "ExecutorBase": (EXECUTORS, {"executor_info", "filled_amount_quote", "cum_fees_quote"}),
-}
-READ_FIELDS = sorted((class_name, field) for class_name, (_, fields) in READS.items() for field in fields)
+    ("BuyOrderCreatedEvent", RECORDER, NEW_ORDER),
+    ("SellOrderCreatedEvent", RECORDER, NEW_ORDER),
+    ("BuyOrderCompletedEvent", RECORDER, {"order_id", "exchange_order_id"}),
+    ("SellOrderCompletedEvent", RECORDER, {"order_id", "exchange_order_id"}),
+    ("OrderCancelledEvent", RECORDER, {"order_id"}),
+    ("MarketOrderFailureEvent", RECORDER, {"order_id"}),
+    ("ExecutorBase", EXECUTORS, {
+        "start", "stop", "early_stop", "is_closed", "status", "close_type", "get_custom_info",
+        "executor_info", "filled_amount_quote", "cum_fees_quote",
+    }),
+    ("ExecutorInfo", EXECUTORS, {"net_pnl_quote", "net_pnl_pct", "cum_fees_quote", "filled_amount_quote"}),
+    ("ExecutorConfigBase", EXECUTORS, {"controller_id"}),
+    ("CloseType", EXECUTORS, {"POSITION_HOLD", "FAILED"}),
+    ("TrackedOrder", EXECUTORS, {"order_id", "price", "executed_amount_base", "executed_amount_quote"}),
+]
+READ_FIELDS = sorted((class_name, field) for class_name, _, fields in READS for field in fields)
 
 
 def test_the_installed_core_carries_everything_this_api_reads():
@@ -59,17 +87,17 @@ def test_the_installed_core_carries_everything_this_api_reads():
 def test_the_list_names_what_this_api_reads_and_nothing_else():
     """A name nobody reads any more would refuse a core that works."""
     assert sorted((path.partition(":")[2], attribute) for path, attribute, _ in REQUIRED_CORE_SURFACE) == READ_FIELDS
-    for class_name, field in READ_FIELDS:
-        reader = READS[class_name][0]
+    for class_name, reader, fields in READS:
         source = (REPO_ROOT / reader).read_text(encoding="utf-8")
-        assert re.search(rf"\b{field}\b", source), f"{reader} does not read {class_name}.{field}"
+        for field in fields:
+            assert re.search(rf"\b{field}\b", source), f"{reader} does not read {class_name}.{field}"
 
 
 @pytest.mark.parametrize("class_name, field", READ_FIELDS)
 def test_a_core_that_lacks_one_field_is_refused_by_its_name(monkeypatch, class_name, field):
     """The real list against a core that carries everything but this one field."""
-    others = READS[class_name][1] - {field}
-    if class_name == "ExecutorInfo":  # a pydantic model is asked for its fields
+    others = [name for owner, name in READ_FIELDS if owner == class_name and name != field]
+    if class_name in PYDANTIC_MODELS:  # a pydantic model is asked for its fields
         lacking = SimpleNamespace(model_fields=dict.fromkeys(others))
     else:
         lacking = SimpleNamespace(**dict.fromkeys(others))
@@ -152,6 +180,24 @@ def test_an_unimportable_target_is_reported_rather_than_raised_raw(monkeypatch):
         require_core_surface()
 
     assert "could not be imported" in str(excinfo.value)
+
+
+def test_what_only_the_constructor_sets_is_found():
+    """close_type exists on an executor and not on its class, and so do an order's fields."""
+
+    class Base:
+        def __init__(self, config):
+            self.close_type = None
+            self.read_only = config.not_mine
+
+    class Executor(Base):
+        def __init__(self, config):
+            super().__init__(config)
+            self.status = None
+
+    assert core_compatibility._carries(Executor, "status")
+    assert core_compatibility._carries(Executor, "close_type")  # set by the base class
+    assert not core_compatibility._carries(Executor, "not_mine")  # read there, not set
 
 
 def test_a_plain_class_is_checked_by_attribute_not_model_fields(monkeypatch):
