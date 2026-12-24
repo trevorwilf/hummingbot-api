@@ -6,13 +6,6 @@
 # operator regenerates it against the engine's own package, which does not exist yet.
 tests/test_packaging.py::test_lock_file_does_not_name_the_pypi_engine
 
-# API-2.3 Application module and login policy (5)
-test/test_cors_settings.py::TestCORSMiddlewareBehavior::test_default_allows_localhost_origins
-test/test_env_template_matches_config.py::TestEnvTemplateMatchesConfig::test_documented_defaults_match_config
-test/test_env_template_matches_config.py::TestEnvTemplateMatchesConfig::test_every_settings_group_is_represented
-tests/test_config.py::TestSecuritySettingsEnvPrefix::test_explicit_env_vars_still_work
-tests/test_health_endpoint.py::TestHealthEndpoint::test_health_endpoint_exists
-
 # Rehearsal on Linux (fail on upstream alone on Windows) (9)
 test/test_backtest_candle_cache.py::test_workers_that_miss_the_same_market_together_download_once
 test/test_backtest_offloading.py::test_a_backtest_past_its_budget_is_terminated_and_reported

@@ -6,17 +6,14 @@ are in `tests/test_nonkyc_live_api.py`, which needs the exchange; the gate leave
 
 | Tests | Count | Cause | Phase |
 |---|---|---|---|
-| test_purse_readmodel endpoints (4), test_health_endpoint (1) | 5 | newer FastAPI: "first argument must be string or compiled pattern", included routers have no path. **Check whether the purse endpoints are really broken or only the test application** | API-2.3 |
-| test_config (1), test_cors_settings (1), test_env_template_matches_config (2) | 4 | settings prefix and CORS defaults of fork and upstream differ | API-2.3 |
 | test_packaging: lock file (1) | 1 | added by API-1.1: `uv.lock` names the engine from PyPI, which has no NonKYC connector, and does not contain `alembic`, which `pyproject.toml` declares. The image installs with `uv sync --locked`, which refuses such a file, so **no image can be built until it is regenerated** | the operator regenerates `uv.lock` when the engine's package exists |
 | test_backtest_candle_cache (1), test_backtest_offloading (2), test_gateway_lp_executor (3), test_system_info (2), test_ticker_sources (1) | 9 | also fail on upstream alone on this PC (processes and timing on Windows, a Gateway service that is not there); to be run in the Linux image | rehearsal |
 
 | Phase | Entries |
 |---|---|
 | The operator (lock file) | 1 |
-| API-2.3 Application module and login policy | 5 |
 | Rehearsal on Linux (fail on upstream alone on Windows) | 9 |
-| **All** | **15** |
+| **All** | **10** |
 
 The first measurement had 67. 4 of them failed only because `tests/test_auth.py` loaded the application for the first time under
 replaced settings; it now loads it before that.
@@ -81,6 +78,20 @@ API-2.2 cleared its 8 entries:
 - The tests of a link out of the controllers folder make a real one. Where Windows does not allow a symbolic link to a file, they
   use a junction to its folder, so they never skip.
 
+API-2.3 cleared its 5 entries:
+
+- `test_health_endpoint_exists` finds the route with the walk of `tests/route_walk.py`, which looks into included routers.
+- `test_explicit_env_vars_still_work` sets `HBOT_API_USERNAME`, `HBOT_API_PASSWORD` and `HBOT_API_CONFIG_PASSWORD`, the names of the
+  owner's stack. A new test demands that upstream's names without the prefix count for nothing.
+- `test_default_allows_localhost_origins` described upstream's rule, any port of this machine. It demands the four origins of the
+  Dashboard and the log viewer, and that other ports are refused.
+- The two tests of the template pass with the corrected `setup.sh`. It wrote the login under names that `config.py` does not read, so
+  an API set up with it would have run with the default passwords. `doctor.sh` read the same names and is corrected with it.
+- Not in the list, but changed with the rule: `test_health_no_auth_required` is now `test_health_requires_the_login`, and
+  `test_health_returns_components` logs in.
+- The four purse endpoints of `test_purse_readmodel` were never broken. They failed with the application that `tests/test_auth.py` had
+  loaded under replaced settings (above).
+
 ## What only PostgreSQL can prove
 
 - The comparison with the baseline (`database/baseline_adoption.py`) runs here on SQLite. On PostgreSQL it goes through asyncpg
@@ -107,6 +118,12 @@ The nine tests of the last group depend on process control, timing or a Gateway 
 rehearsal in the Linux image has run them.
 
 ## Known weaknesses, written down and not fixed
+
+- Debug mode (`main.py`, `auth_user`) accepts any user name and password, but a request without any is still answered with 401 by
+  FastAPI's `HTTPBasic`, and the websockets (`routers/websocket.py`) ask for the real login in debug mode too. API-2.3 left both as they
+  were. The log line at the start says that no login is needed, which is more than is true.
+- An executor (`POST /executors/`) places and cancels orders of its own. Its routes count as ordinary ones, 120 a minute each
+  (`main.py`, `_ORDER_COUNTERS`); only the two order routes of `routers/trading.py` have the lower limit.
 
 - API-2.1, two operations on one bot at the same time (last review of the phase, findings R3-001, R3-003 and R3-004). A request to remove a
   container that overlaps with the start of its retirement can pass the check and remove it before it is archived; and a retirement

@@ -108,9 +108,9 @@ class MarketDataSettings(BaseSettings):
 # Insecure default credential values (SEC-018), mapped to the environment variables that override them.
 # They are kept only for local development convenience and MUST be overridden in production deployments.
 _INSECURE_SECURITY_DEFAULTS = {
-    "USERNAME": "admin",
-    "PASSWORD": "admin",
-    "CONFIG_PASSWORD": "a",
+    "HBOT_API_USERNAME": "admin",
+    "HBOT_API_PASSWORD": "admin",
+    "HBOT_API_CONFIG_PASSWORD": "a",
 }
 
 
@@ -123,6 +123,8 @@ class SecuritySettings(BaseSettings):
     - HBOT_API_CONFIG_PASSWORD: password used to encrypt ALL connector credentials (default "a" — local development
       only, never use in production)
     - HBOT_API_DEBUG_MODE: disables auth for local debugging (default False; never enable in production)
+    - HBOT_API_DEPLOYMENT: "nas" on the NAS, where the API refuses to start with debug mode on or with a default
+      password (see refuse_unsafe_deployment); empty everywhere else
     """
 
     username: str = Field(default="admin", description="API basic auth username (override via HBOT_API_USERNAME in production)")
@@ -132,6 +134,7 @@ class SecuritySettings(BaseSettings):
         default="a",
         description="Bot configuration encryption password (override via HBOT_API_CONFIG_PASSWORD in production)"
     )
+    deployment: str = Field(default="", description="Where this API runs: 'nas' refuses an unsafe start, empty does not")
 
     model_config = SettingsConfigDict(
         env_prefix="HBOT_API_",
@@ -140,7 +143,11 @@ class SecuritySettings(BaseSettings):
 
     def insecure_defaults_in_use(self) -> List[str]:
         """Return the env var names of security settings still set to their insecure default values."""
-        current_values = {"USERNAME": self.username, "PASSWORD": self.password, "CONFIG_PASSWORD": self.config_password}
+        current_values = {
+            "HBOT_API_USERNAME": self.username,
+            "HBOT_API_PASSWORD": self.password,
+            "HBOT_API_CONFIG_PASSWORD": self.config_password,
+        }
         return [name for name, default in _INSECURE_SECURITY_DEFAULTS.items() if current_values[name] == default]
 
 
@@ -150,16 +157,46 @@ def warn_if_insecure_security_defaults(security: SecuritySettings) -> List[str]:
     Returns the list of env var names that are still at their defaults (empty list when fully configured).
     """
     insecure = security.insecure_defaults_in_use()
-    if insecure:
+    if insecure == ["HBOT_API_USERNAME"]:
+        logging.warning("SECURITY WARNING: HBOT_API_USERNAME still has its default value; the passwords do not.")
+    elif insecure:
         logging.critical(
             "SECURITY WARNING: insecure default credentials in use for: %s. "
             "Anyone who can reach this API can authenticate with the default basic auth credentials, and all "
             "connector credentials are encrypted with a trivially guessable password. "
-            "Set the USERNAME, PASSWORD and CONFIG_PASSWORD environment variables (e.g. in .env) before deploying "
-            "to production. Do NOT run a production deployment with these defaults.",
+            "Set the HBOT_API_USERNAME, HBOT_API_PASSWORD and HBOT_API_CONFIG_PASSWORD environment variables (e.g. in "
+            ".env) before deploying to production. Do NOT run a production deployment with these defaults.",
             ", ".join(insecure),
         )
     return insecure
+
+
+def refuse_unsafe_deployment(security: SecuritySettings) -> None:
+    """Raise if HBOT_API_DEPLOYMENT=nas and the login is switched off or a password is the default one or empty.
+
+    A default user name does not stop the start; warn_if_insecure_security_defaults reports it. The message names
+    the settings and never their values.
+    """
+    deployment = security.deployment.strip().lower()
+    if deployment != "nas":
+        if deployment:
+            logging.warning("HBOT_API_DEPLOYMENT has an unknown value, so the checks for the NAS are off. Known: nas")
+        return
+
+    problems = []
+    if security.debug_mode:
+        problems.append("HBOT_API_DEBUG_MODE is on, which switches the login off")
+    at_default = security.insecure_defaults_in_use()
+    for name, value in (
+        ("HBOT_API_PASSWORD", security.password),
+        ("HBOT_API_CONFIG_PASSWORD", security.config_password),
+    ):
+        if name in at_default:
+            problems.append(f"{name} has its default value")
+        elif not value:
+            problems.append(f"{name} is empty")
+    if problems:
+        raise RuntimeError(f"Refusing to start with HBOT_API_DEPLOYMENT=nas: {'; '.join(problems)}.")
 
 
 class AWSSettings(BaseSettings):

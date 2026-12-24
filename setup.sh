@@ -704,10 +704,14 @@ BROKER_DASHBOARD_PASSWORD="$(gen_password)"
 
 cat > .env << EOF
 # Hummingbot API Configuration
-USERNAME=$USERNAME
-PASSWORD=$PASSWORD
-CONFIG_PASSWORD=$CONFIG_PASSWORD
-DEBUG_MODE=false
+HBOT_API_USERNAME=$USERNAME
+HBOT_API_PASSWORD=$PASSWORD
+HBOT_API_CONFIG_PASSWORD=$CONFIG_PASSWORD
+# true switches the login off and the documentation pages on. Only for local debugging.
+HBOT_API_DEBUG_MODE=false
+# Set to nas on the NAS: the API then refuses to start with debug mode on, or
+# while the login password or the config password is empty or the default one.
+#HBOT_API_DEPLOYMENT=
 
 # MQTT Broker
 BROKER_HOST=localhost
@@ -725,7 +729,7 @@ DATABASE_URL=postgresql+asyncpg://hbot:hummingbot-api@localhost:5432/hummingbot_
 # API_BIND=127.0.0.1
 # DB_BIND=127.0.0.1
 
-# Gateway (optional). Reuses CONFIG_PASSWORD rather than a hardcoded default:
+# Gateway (optional). Reuses the config password rather than a hardcoded default:
 # this passphrase unlocks Gateway's DEX wallet keys, and "admin" is the first
 # thing anyone who reaches the port will try.
 GATEWAY_URL=http://localhost:15888
@@ -753,8 +757,17 @@ TAILSCALE_HOSTNAME=$TAILSCALE_HOSTNAME
 # ---------------------------------------------------------------------------
 # Optional settings. Every line below is commented out and shows the default
 # that config.py already applies -- config.py stays the source of truth, so
-# uncomment a line only to override it.
+# uncomment a line only to override it. Put a list, [...], in single quotes
+# then, because the Makefile reads this file as a shell script.
 # ---------------------------------------------------------------------------
+
+# Application
+# Environment name that logfire reports.
+#HBOT_APP_LOGFIRE_ENVIRONMENT=dev
+# How often to update the account states, in minutes.
+#HBOT_APP_ACCOUNT_UPDATE_INTERVAL=5
+# Tokens that are left out, as JSON.
+#HBOT_BANNED_TOKENS=["NAV", "ARS", "ETHW", "ETHF"]
 
 # Performance snapshots
 # How often a live executor's performance is snapshotted, in seconds.
@@ -826,11 +839,12 @@ TAILSCALE_HOSTNAME=$TAILSCALE_HOSTNAME
 #MARKET_DATA_HYPERLIQUID_HIP3_INTERVAL=120
 
 # CORS (SEC-019). A wildcard origin must never be combined with credentials, so
-# trusted origins are restricted to localhost by default.
+# by default only the Dashboard (8501) and the log viewer (8080) on this machine
+# are trusted.
 # Explicit list of trusted origins, as JSON, e.g. ["https://dashboard.example.com"]
-#CORS_ALLOW_ORIGINS=[]
-# Regex matching trusted origins; an empty string disables regex matching.
-#CORS_ALLOW_ORIGIN_REGEX=https?://(localhost|127\.0\.0\.1)(:\d+)?
+#CORS_ALLOW_ORIGINS=["http://127.0.0.1:8501", "http://localhost:8501", "http://127.0.0.1:8080", "http://localhost:8080"]
+# Regex matching further trusted origins; empty, as it is by default, matches none.
+#CORS_ALLOW_ORIGIN_REGEX=
 # Allow credentialed (cookies/auth) cross-origin requests.
 #CORS_ALLOW_CREDENTIALS=true
 # HTTP methods and headers allowed for cross-origin requests.

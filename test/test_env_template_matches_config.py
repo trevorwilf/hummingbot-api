@@ -27,7 +27,7 @@ SETUP_SH = REPO_ROOT / "setup.sh"
 
 # Groups added by READ-117: documented, but every line commented out, so a freshly generated
 # .env keeps producing exactly the settings config.py already applies.
-COMMENTED_ONLY_PREFIXES = ("PERFORMANCE_", "IDEMPOTENCY_", "BACKTESTING_", "MARKET_DATA_", "CORS_", "AWS_")
+COMMENTED_ONLY_PREFIXES = ("HBOT_APP_", "PERFORMANCE_", "IDEMPOTENCY_", "BACKTESTING_", "MARKET_DATA_", "CORS_", "AWS_")
 
 # A variable assignment in the template: "NAME=value" (active) or "#NAME=value" (documented).
 # Prose comments start with "# " and are therefore not matched.
@@ -110,6 +110,28 @@ class TestEnvTemplateMatchesConfig:
             assert value == known[name], (
                 f"setup.sh shows {name}={value} but config.py defaults to {known[name]}"
             )
+
+    def test_login_settings_have_the_names_config_reads(self):
+        """A login written under a name that nobody reads leaves the API on its default password."""
+        active, documented = _assignments()
+        login = {name: value for name, value in active.items() if name.startswith("HBOT_API_")}
+        assert login == {
+            "HBOT_API_USERNAME": "$USERNAME",
+            "HBOT_API_PASSWORD": "$PASSWORD",
+            "HBOT_API_CONFIG_PASSWORD": "$CONFIG_PASSWORD",
+            "HBOT_API_DEBUG_MODE": "false",
+        }
+        assert set(login) <= set(_defaults_by_env_name())
+        assert "HBOT_API_DEPLOYMENT" in documented
+        assert not {"USERNAME", "PASSWORD", "CONFIG_PASSWORD", "DEBUG_MODE"} & (set(active) | set(documented))
+
+    def test_doctor_reads_the_names_of_the_template(self):
+        """doctor.sh takes the login out of the same .env."""
+        doctor = (REPO_ROOT / "doctor.sh").read_text(encoding="utf-8")
+        active, _ = _assignments()
+        read = set(re.findall(r"\$\(env_get (\w*(?:USERNAME|PASSWORD))\)", doctor))
+        assert {"HBOT_API_USERNAME", "HBOT_API_PASSWORD", "HBOT_API_CONFIG_PASSWORD"} <= read
+        assert read <= set(active)
 
     @pytest.mark.parametrize("prefix", COMMENTED_ONLY_PREFIXES)
     def test_optional_groups_are_documented_but_not_set(self, prefix):

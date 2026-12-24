@@ -70,7 +70,7 @@ After hummingbot-api is running, these services are available:
 | Service | Local URL | Tailnet URL (when Tailscale enabled) | Description |
 |---------|-----------|--------------------------------------|-------------|
 | **API** | http://localhost:8000 | http://hummingbot-api:8000 | REST API |
-| **Swagger UI** | http://localhost:8000/docs | http://hummingbot-api:8000/docs | Interactive API documentation |
+| **Swagger UI** | http://localhost:8000/docs | http://hummingbot-api:8000/docs | Interactive API documentation, only in debug mode |
 | **PostgreSQL** | localhost:5432 | — | Database |
 | **EMQX** | 127.0.0.1:1883 | — | MQTT broker (auth required, loopback-only) |
 | **EMQX Dashboard** | http://127.0.0.1:18083 | — | Broker admin (`admin` / `BROKER_DASHBOARD_PASSWORD`) |
@@ -152,12 +152,12 @@ Gateway enables decentralized exchange trading. Start it via MCP:
 
 > "Start Gateway"
 
-Or via API at http://localhost:8000/docs using the Gateway endpoints (`POST /gateway/start` with an empty body).
+Or via API using the Gateway endpoints (`POST /gateway/start` with an empty body).
 
 Gateway always runs **secured**: it serves TLS + mutual-cert (mTLS) authentication and the required
 certificates are auto-generated on first start under `bots/gateway-files/certs/` — no passphrase
 prompt and no manual cert step. The single secret protecting the Gateway (TLS + wallet encryption)
-is your `CONFIG_PASSWORD`. Once running, Gateway is available at https://localhost:15888.
+is your `HBOT_API_CONFIG_PASSWORD`. Once running, Gateway is available at https://localhost:15888.
 
 > There is no development/insecure mode: a Gateway holding wallet keys must never be served over
 > plain HTTP, so the API only ever runs it with mTLS.
@@ -167,10 +167,11 @@ is your `CONFIG_PASSWORD`. Once running, Gateway is available at https://localho
 The `.env` file contains all configuration. Key settings:
 
 ```bash
-USERNAME=admin              # API username
-PASSWORD=admin              # API password
-CONFIG_PASSWORD=admin       # Encrypts bot credentials
-DEBUG_MODE=false            # Verbose logging and reload
+HBOT_API_USERNAME=...       # API username
+HBOT_API_PASSWORD=...       # API password
+HBOT_API_CONFIG_PASSWORD=...  # Encrypts bot credentials
+HBOT_API_DEBUG_MODE=false   # true switches the login off and the documentation pages on
+HBOT_API_DEPLOYMENT=nas     # Only on the NAS: no start in debug mode or with a default password
 DATABASE_URL=...            # PostgreSQL connection
 GATEWAY_URL=...             # Gateway URL (for DEX)
 
@@ -194,7 +195,7 @@ TAILSCALE_HOSTNAME=hummingbot-api   # MagicDNS hostname on your tailnet
 
 These are the settings most deployments touch, not the full list: `config.py` is the authoritative
 list of every setting, its default and what it does. The `.env` that `setup.sh` generates also carries
-the optional `PERFORMANCE_`, `IDEMPOTENCY_`, `BACKTESTING_`, `MARKET_DATA_`, `CORS_` and `AWS_` groups
+the optional `HBOT_APP_`, `PERFORMANCE_`, `IDEMPOTENCY_`, `BACKTESTING_`, `MARKET_DATA_`, `CORS_` and `AWS_` groups
 as commented-out lines showing their defaults, so you can see and override them without leaving the file.
 
 Edit `.env` and restart with `make deploy` to apply changes.
@@ -280,7 +281,12 @@ curl -u YOUR_USERNAME:YOUR_PASSWORD http://hummingbot-api:8000/
 - **Market Data**: Prices, orderbooks, candles, funding rates
 - **Strategies**: Create and manage trading strategies
 
-Full API documentation at http://localhost:8000/docs
+Every page and websocket needs the login, `/` and `/health` included. The documentation at
+http://localhost:8000/docs and the schema exist only while `HBOT_API_DEBUG_MODE=true`, which also switches
+the login off, so use it on your own machine only.
+
+Requests are limited for each address and minute: 120 for each route, whatever ids its path names, 30 for placing
+orders and 30 for cancelling them. Beyond that the answer is `429`.
 
 ### Idempotent order placement
 
@@ -358,5 +364,5 @@ Confirm the node appears in `tailscale status` and that MagicDNS is enabled in y
 
 - **Docs**: https://hummingbot.org/hummingbot-api/
 - **Tailscale guide**: https://hummingbot.org/hummingbot-api/tailscale/
-- **API Docs**: http://localhost:8000/docs
+- **API Docs**: http://localhost:8000/docs (only in debug mode)
 - **Issues**: https://github.com/hummingbot/hummingbot-api/issues

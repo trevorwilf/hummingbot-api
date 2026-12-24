@@ -52,10 +52,15 @@ class TestCORSMiddlewareBehavior:
     """Tests that the middleware (configured as in main.py) rejects untrusted origins."""
 
     def test_default_allows_localhost_origins(self):
+        """The Dashboard (8501) and the log viewer (8080) on this machine, and nothing else on it."""
         client = _build_client(CORSSettings())
-        for origin in ("http://localhost:3000", "http://127.0.0.1:8501"):
+        for origin in ("http://localhost:8501", "http://127.0.0.1:8501", "http://localhost:8080", "http://127.0.0.1:8080"):
             response = client.get("/", headers={"Origin": origin})
             assert response.headers.get("access-control-allow-origin") == origin
+
+        for origin in ("http://localhost:3000", "http://127.0.0.1:8000", "http://localhost", "https://localhost:8501"):
+            response = client.get("/", headers={"Origin": origin})
+            assert "access-control-allow-origin" not in response.headers, origin
 
     def test_default_rejects_untrusted_origin(self):
         client = _build_client(CORSSettings())

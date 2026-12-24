@@ -37,8 +37,9 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials  # noqa: E402
 from hummingbot.client.config.client_config_map import GatewayConfigMap  # noqa: E402
 from hummingbot.client.config.config_crypt import ETHKeyFileSecretManger  # noqa: E402
 from hummingbot.core.gateway.gateway_http_client import GatewayHttpClient  # noqa: E402
+from starlette.routing import Match, Route  # noqa: E402
 
-from config import settings, warn_if_insecure_security_defaults  # noqa: E402
+from config import refuse_unsafe_deployment, settings, warn_if_insecure_security_defaults  # noqa: E402
 from database import AsyncDatabaseManager  # noqa: E402
 from routers import (  # noqa: E402
     accounts,
@@ -116,13 +117,16 @@ async def lifespan(app: FastAPI):
     Lifespan context manager for the FastAPI application.
     Handles startup and shutdown events.
     """
+    # On the NAS nothing starts with the login switched off or with a default password.
+    refuse_unsafe_deployment(settings.security)
+
     # The installed core is unpinned (see pyproject.toml), so check it carries the
     # fields this API reads before anything reads them — the read path substitutes
     # zeros for a missing attribute and logs at DEBUG, which turns a wrong install
     # into silently zeroed accounting rather than a failure.
     require_core_surface()
 
-    # SEC-018: warn loudly if USERNAME/PASSWORD/CONFIG_PASSWORD are still the insecure defaults
+    # SEC-018: warn loudly if HBOT_API_USERNAME/PASSWORD/CONFIG_PASSWORD are still the insecure defaults
     warn_if_insecure_security_defaults(settings.security)
 
     # Ensure password verification file exists
@@ -420,6 +424,10 @@ app = FastAPI(
     version=VERSION,
     lifespan=lifespan,
     redirect_slashes=False,
+    # The documentation and the schema carry no login of their own, so they exist only in debug mode.
+    docs_url="/docs" if debug_mode else None,
+    redoc_url="/redoc" if debug_mode else None,
+    openapi_url="/openapi.json" if debug_mode else None,
 )
 
 # Add CORS middleware (SEC-019). Origins are restricted by default: a wildcard origin must not be
@@ -445,44 +453,65 @@ app.add_middleware(GZipMiddleware, minimum_size=1000)
 # Rate Limiting Middleware
 # ---------------------------------------------------------------------------
 import time as _time
-from collections import defaultdict as _defaultdict
 
 
 class SimpleRateLimiter:
-    """In-memory token-bucket rate limiter. Resets per minute."""
+    """In-memory rate limiter: so many requests for each key in any 60 seconds."""
 
     def __init__(self, default_rpm: int = 120, trading_rpm: int = 30):
         self._default_rpm = default_rpm
         self._trading_rpm = trading_rpm
-        self._requests: dict[str, list[float]] = _defaultdict(list)
+        self._requests: dict[str, list[float]] = {}
+        self._last_sweep = _time.monotonic()
 
     def check(self, key: str, limit: int = None) -> bool:
-        now = _time.time()
+        now = _time.monotonic()  # a corrected system clock must not keep a counter full
         rpm = limit or self._default_rpm
-        window = self._requests[key]
+        # Once a minute, drop every counter whose last request is older than the window
+        if now - self._last_sweep >= 60:
+            self._requests = {k: times for k, times in self._requests.items() if now - times[-1] < 60}
+            self._last_sweep = now
         # Prune entries older than 60 seconds
-        self._requests[key] = [t for t in window if now - t < 60]
-        if len(self._requests[key]) >= rpm:
-            return False
-        self._requests[key].append(now)
-        return True
+        window = [t for t in self._requests.get(key, []) if now - t < 60]
+        allowed = len(window) < rpm
+        if allowed:
+            window.append(now)
+        self._requests[key] = window
+        return allowed
 
 
 _rate_limiter = SimpleRateLimiter(default_rpm=120, trading_rpm=30)
+
+# All placing of orders counts together, and so does all cancelling, whichever account, connector or order it names.
+_ORDER_COUNTERS = {
+    ("POST", "/trading/orders"): "place orders",
+    ("POST", "/trading/{account_name}/{connector_name}/orders/{client_order_id}/cancel"): "cancel orders",
+}
+
+
+def _rate_limit_counter(scope) -> tuple[str, int]:
+    """The counter a request belongs to and its limit for each minute.
+
+    That is the template of its route and not its path, so an id in the path does not open a counter of its own.
+    Every path without a route shares one counter.
+    """
+    counter = "no route"
+    for route in _http_routes:
+        match, _ = route.matches(scope)
+        if match == Match.FULL:
+            shared = _ORDER_COUNTERS.get((scope["method"], route.path))
+            return (shared, 30) if shared else (route.path, 120)
+        if match == Match.PARTIAL and counter == "no route":  # the path fits, the method does not
+            counter = route.path
+    return counter, 120
 
 
 @app.middleware("http")
 async def rate_limit_middleware(request: Request, call_next):
     client_ip = request.client.host if request.client else "unknown"
-    path = request.url.path
+    counter, limit = _rate_limit_counter(request.scope)
 
-    # Stricter limit for trading endpoints
-    if path.startswith("/trading/place") or path.startswith("/trading/cancel"):
-        limit = 30
-    else:
-        limit = 120
-
-    if not _rate_limiter.check(f"{client_ip}:{path}", limit):
+    if not _rate_limiter.check(f"{client_ip}:{counter}", limit):
         return JSONResponse(
             status_code=429,
             content={"detail": "Rate limit exceeded. Try again in a minute."}
@@ -530,35 +559,41 @@ def auth_user(
     return credentials.username
 
 
-# Include all routers with authentication
-app.include_router(docker.router, dependencies=[Depends(auth_user)])
-app.include_router(gateway.router, dependencies=[Depends(auth_user)])
-app.include_router(accounts.router, dependencies=[Depends(auth_user)])
-app.include_router(connectors.router, dependencies=[Depends(auth_user)])
-app.include_router(portfolio.router, dependencies=[Depends(auth_user)])
-app.include_router(trading.router, dependencies=[Depends(auth_user)])
-app.include_router(gateway_swap.router, dependencies=[Depends(auth_user)])
-app.include_router(gateway_clmm.router, dependencies=[Depends(auth_user)])
-app.include_router(gateway_amm.router, dependencies=[Depends(auth_user)])
-app.include_router(bot_orchestration.router, dependencies=[Depends(auth_user)])
-app.include_router(purse.router, dependencies=[Depends(auth_user)])
-app.include_router(controllers.router, dependencies=[Depends(auth_user)])
-app.include_router(scripts.router, dependencies=[Depends(auth_user)])
-app.include_router(market_data.router, dependencies=[Depends(auth_user)])
-app.include_router(bot_rate_oracle.router, dependencies=[Depends(auth_user)])
-app.include_router(performance.router, dependencies=[Depends(auth_user)])
-app.include_router(backtesting.router, dependencies=[Depends(auth_user)])
-app.include_router(archived_bots.router, dependencies=[Depends(auth_user)])
-app.include_router(storage.router, dependencies=[Depends(auth_user)])
-app.include_router(system.router, dependencies=[Depends(auth_user)])
+# All routers with HTTP routes, in the order in which a request is matched. The rate limiter reads this list too: FastAPI
+# keeps an included router as one entry in app.routes, which does not show the routes in it.
+_http_routers = (
+    docker.router,
+    gateway.router,
+    accounts.router,
+    connectors.router,
+    portfolio.router,
+    trading.router,
+    gateway_swap.router,
+    gateway_clmm.router,
+    gateway_amm.router,
+    bot_orchestration.router,
+    purse.router,
+    controllers.router,
+    scripts.router,
+    market_data.router,
+    bot_rate_oracle.router,
+    performance.router,
+    backtesting.router,
+    archived_bots.router,
+    storage.router,
+    system.router,
+    executors.router,
+)
 
-app.include_router(executors.router, dependencies=[Depends(auth_user)])
+# Include all routers with authentication
+for _router in _http_routers:
+    app.include_router(_router, dependencies=[Depends(auth_user)])
 
 # WebSocket router (handles its own auth)
 app.include_router(websocket.router)
 
 
-@app.get("/")
+@app.get("/", dependencies=[Depends(auth_user)])
 async def root():
     """API root endpoint returning basic information."""
     return {
@@ -568,12 +603,13 @@ async def root():
     }
 
 
-@app.get("/health")
+@app.get("/health", dependencies=[Depends(auth_user)])
 async def health_check():
     """Health check endpoint for container orchestration and monitoring.
 
     Returns component status for: API, database, MQTT broker.
-    Does not require authentication.
+    Needs the login like every other page. For the container's own check, which has no password,
+    the 401 is the sign of life.
     """
     from sqlalchemy import text
     from starlette.responses import JSONResponse
@@ -617,3 +653,9 @@ async def health_check():
 
     status_code = 200 if health["status"] == "healthy" else 503
     return JSONResponse(content=health, status_code=status_code)
+
+
+# What the rate limiter counts by. Built last, so that the routes above are in it.
+_http_routes = [
+    route for route in (*(r for router in _http_routers for r in router.routes), *app.routes) if isinstance(route, Route)
+]

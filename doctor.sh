@@ -190,9 +190,9 @@ else
     ENV_OK=true
     row ok ".env" "present"
 
-    HB_USERNAME="$(env_get USERNAME)"
-    HB_PASSWORD="$(env_get PASSWORD)"
-    HB_CONFIG_PASSWORD="$(env_get CONFIG_PASSWORD)"
+    HB_USERNAME="$(env_get HBOT_API_USERNAME)"
+    HB_PASSWORD="$(env_get HBOT_API_PASSWORD)"
+    HB_CONFIG_PASSWORD="$(env_get HBOT_API_CONFIG_PASSWORD)"
     TS_ENABLED="$(env_get TAILSCALE_ENABLED)"
     TS_HOSTNAME="$(env_get TAILSCALE_HOSTNAME)"
     BIND_HOST="$(env_get API_BIND)"
@@ -208,16 +208,16 @@ else
         esac
     }
 
-    # A guessable USERNAME is only half a credential -- it warns. A guessable
-    # PASSWORD or CONFIG_PASSWORD is the whole thing, and fails.
-    for pair in "USERNAME:$HB_USERNAME:warn" "PASSWORD:$HB_PASSWORD:fail" "CONFIG_PASSWORD:$HB_CONFIG_PASSWORD:fail"; do
+    # A guessable user name is only half a credential -- it warns. A guessable
+    # login or config password is the whole thing, and fails.
+    for pair in "HBOT_API_USERNAME:$HB_USERNAME:warn" "HBOT_API_PASSWORD:$HB_PASSWORD:fail" "HBOT_API_CONFIG_PASSWORD:$HB_CONFIG_PASSWORD:fail"; do
         key="${pair%%:*}"; rest="${pair#*:}"
         value="${rest%:*}"; weak_state="${rest##*:}"
         if [ -z "$value" ]; then
             row fail "$key" "empty — set it in .env, then \`make deploy\` to apply"
         elif weak_credential "$value"; then
             row "$weak_state" "$key" "set to a well-known default — anyone scanning for this API will try it first. Change it in .env, then \`make deploy\`"
-        elif [ "${#value}" -lt 12 ] && [ "$key" != "USERNAME" ]; then
+        elif [ "${#value}" -lt 12 ] && [ "$key" != "HBOT_API_USERNAME" ]; then
             row warn "$key" "shorter than 12 characters — fine on a laptop, weak on anything with a public IP"
         else
             row ok "$key" "set"
@@ -479,11 +479,8 @@ if ! has_cmd curl; then
 elif [ "$ENV_OK" != true ]; then
     row warn "Reachability" "skipped — no .env to read credentials from"
 else
-    # / is a deliberately public liveness endpoint (no auth_user dependency in main.py) --
-    # it returns 200 to everyone, correct credentials, wrong credentials, or none at all.
-    # Checking it here would validate nothing: use an actual protected route instead, so a
-    # non-200 here means what it says (bad credentials) rather than being unreachable in
-    # principle.
+    # Every route needs the login. This one answers without the database or the broker, so a
+    # non-200 here means what it says (bad credentials) and not that another service is down.
     code="$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 8 \
         -u "${HB_USERNAME}:${HB_PASSWORD}" http://localhost:8000/system/resources 2>/dev/null)"
     case "$code" in
@@ -512,7 +509,7 @@ else
             fi
             ;;
         401|403)
-            row fail "Authenticated request" "$code — the API is up but USERNAME/PASSWORD in .env do not match what it is running with. Restart it after changing them: \`make deploy\`"
+            row fail "Authenticated request" "$code — the API is up but HBOT_API_USERNAME/HBOT_API_PASSWORD in .env do not match what it is running with. Restart it after changing them: \`make deploy\`"
             ;;
         000|"")
             row fail "Authenticated request" "no response from http://localhost:8000/system/resources — the API is not listening. \`make deploy\` (Docker) or \`make run\` (source)"
