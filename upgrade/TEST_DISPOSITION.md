@@ -11,19 +11,17 @@ are in `tests/test_nonkyc_live_api.py`, which needs the exchange; the gate leave
 | test_deploy_controllers_path_traversal (6), test_docker_service (2) | 8 | the deploy call is a coroutine in the fork and the tests do not await it; one finds the words network_mode="host" in an upstream comment | API-2.2 |
 | test_purse_readmodel endpoints (4), test_health_endpoint (1) | 5 | newer FastAPI: "first argument must be string or compiled pattern", included routers have no path. **Check whether the purse endpoints are really broken or only the test application** | API-2.3 |
 | test_config (1), test_cors_settings (1), test_env_template_matches_config (2) | 4 | settings prefix and CORS defaults of fork and upstream differ | API-2.3 |
-| test_trading_pair_split (1) | 1 | a line of the fork splits a trading pair with a bare split | API-1.3 |
 | test_packaging: lock file (1) | 1 | added by API-1.1: `uv.lock` names the engine from PyPI, which has no NonKYC connector, and does not contain `alembic`, which `pyproject.toml` declares. The image installs with `uv sync --locked`, which refuses such a file, so **no image can be built until it is regenerated** | the operator regenerates `uv.lock` when the engine's package exists |
 | test_backtest_candle_cache (1), test_backtest_offloading (2), test_gateway_lp_executor (3), test_system_info (2), test_ticker_sources (1) | 9 | also fail on upstream alone on this PC (processes and timing on Windows, a Gateway service that is not there); to be run in the Linux image | rehearsal |
 
 | Phase | Entries |
 |---|---|
 | The operator (lock file) | 1 |
-| API-1.3 Fills and order states | 1 |
 | API-2.1 Retirement identity | 24 |
 | API-2.2 Docker service | 8 |
 | API-2.3 Application module and login policy | 5 |
 | Rehearsal on Linux (fail on upstream alone on Windows) | 9 |
-| **All** | **48** |
+| **All** | **47** |
 
 The first measurement had 67. 4 of them failed only because `tests/test_auth.py` loaded the application for the first time under
 replaced settings; it now loads it before that.
@@ -54,6 +52,11 @@ API-1.2 cleared its 9 entries with revision `0005_upstream_tables`:
   issues no statement, and a column that is there without its revision is a failure. Both are tested.
 - `test_every_model_column_addition_has_a_migration` looks up every column of every model in a database that the revisions built.
 
+API-1.3 cleared its one entry. `test_no_bare_two_way_unpack_survives_in_the_service` accepts one line by file and text: the copy of
+the engine's split in `services/ledger_envelope_contract.py`. The helper cannot take its place, because it reads `DOGE-1-SOL`, which
+the engine refuses, and refuses `SOL-`, which the engine reads. Two new tests compare the copy and the helper with the installed
+engine. The docstring of that function quoted the line and was reworded, so that the search finds it once.
+
 ## What only PostgreSQL can prove
 
 - The comparison with the baseline (`database/baseline_adoption.py`) runs here on SQLite. On PostgreSQL it goes through asyncpg
@@ -78,3 +81,17 @@ rehearsal in the Linux image has run them.
 - `AccountsService.order_status_polling_loop` runs every minute but only writes the states the connector already holds. The
   exchange is asked for open orders in `update_account_state_loop`, every `account_update_interval` minutes (default 5). An
   order update that the user stream missed can therefore be that late in the database.
+- `trades.fee_paid` is NOT NULL (`database/models.py`, revision 0001). A trade whose fee is not known therefore still gets 0, and
+  only the missing `fee_currency` tells it from a fee of zero. `orders.fee_paid` is NULL in that case. It needs a revision that
+  makes the column nullable.
+- `OrderRepository.to_dict` returns `fee_paid: null` for an order with a fee of zero as well as for one with an unknown fee. The
+  database tells them apart, the answer of the API does not.
+- An order that completed after a lost fill keeps its status until something asks the exchange again.
+  `UnifiedConnectorService._sync_orders_to_database` only looks at the orders the connector still tracks; for one that it has let go,
+  that is the reconciliation at the next start. It settles the status, not the missing fill. Until then the order counts as active,
+  so a retirement of its account is not confirmed.
+- `OrderRepository.update_order_fill` derives the status from the amounts. A partial fill that is recorded after the cancellation of
+  its order (`OrdersRecorder._handle_order_cancelled` does not wait for fills) turns CANCELLED into PARTIALLY_FILLED. The amounts are
+  right, but the order counts as active until the reconciliation at the next start.
+- `OrdersRecorder` knows a fill without an exchange trade id by order, time and amount. Two such fills of one order with the same time
+  and the same amount are taken for one. A fill with an exchange trade id, as NonKYC gives, is not affected.

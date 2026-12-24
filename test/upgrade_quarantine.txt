@@ -6,9 +6,6 @@
 # operator regenerates it against the engine's own package, which does not exist yet.
 tests/test_packaging.py::test_lock_file_does_not_name_the_pypi_engine
 
-# API-1.3 Fills and order states (1)
-test/test_trading_pair_split.py::test_no_bare_two_way_unpack_survives_in_the_service
-
 # API-2.1 Retirement identity (24)
 test/test_stop_and_archive_bot_name.py::test_every_step_uses_the_bot_name_verbatim
 test/test_stop_and_archive_bot_name.py::test_s3_archive_uses_the_bot_name_verbatim

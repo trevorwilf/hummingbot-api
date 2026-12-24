@@ -41,6 +41,45 @@ def test_the_error_is_a_value_error():
     assert issubclass(InvalidTradingPair, ValueError)
 
 
+def _outcome(split, pair):
+    """The two assets, or None when the pair is refused."""
+    try:
+        return tuple(split(pair))
+    except ValueError:
+        return None
+
+
+@pytest.mark.parametrize(
+    "pair", ["XMR-USDT", "SOL-USDC", "DOGE-1-SOL", "A-B-C", "XMRUSDT", "", "-SOL", "SOL-", "-", "--"]
+)
+def test_the_ledger_mirror_splits_like_the_engine(pair):
+    """The copied line is right only as long as the engine still splits this way."""
+    from hummingbot.connector.utils import split_hb_trading_pair
+
+    from services.ledger_envelope_contract import _split_hb_trading_pair
+
+    assert _outcome(_split_hb_trading_pair, pair) == _outcome(split_hb_trading_pair, pair)
+
+
+def test_the_helper_cannot_replace_the_ledger_mirror():
+    """The reason for the one exception below: the helper and the engine disagree."""
+    from hummingbot.connector.utils import split_hb_trading_pair
+
+    # The engine refuses this pair and sets the ledger aside; the helper reads it.
+    assert _outcome(split_hb_trading_pair, "DOGE-1-SOL") is None
+    assert _outcome(split_trading_pair, "DOGE-1-SOL") == ("DOGE-1", "SOL")
+    # The engine accepts this pair; the helper refuses it.
+    assert _outcome(split_hb_trading_pair, "SOL-") == ("SOL", "")
+    assert _outcome(split_trading_pair, "SOL-") is None
+
+
+# The one bare split that is allowed. This function answers whether the engine will accept a
+# ledger, so it has to split as the engine does, also where the engine refuses a pair that the
+# helper can read. With the helper the API would accept a ledger that the engine then sets
+# aside, and the bot would start again from the wallet balances.
+ENGINE_MIRROR = ("services/ledger_envelope_contract.py", 'base, quote = trading_pair.split("-")')
+
+
 def test_no_bare_two_way_unpack_survives_in_the_service():
     """The defect was one line repeated; this is what stops it being reintroduced.
 
@@ -52,10 +91,15 @@ def test_no_bare_two_way_unpack_survives_in_the_service():
 
     root = pathlib.Path(__file__).resolve().parent.parent
     offenders = []
+    mirrors = 0
     for directory in ("routers", "services", "utils", "models"):
         for path in (root / directory).rglob("*.py"):
-            for number, line in enumerate(path.read_text().splitlines(), 1):
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
                 if re.search(r"=\s*[\w.]*(trading_pair|pair)\.split\(\"-\"\)", line):
-                    offenders.append(f"{path.relative_to(root)}:{number}")
+                    if (path.relative_to(root).as_posix(), line.strip()) == ENGINE_MIRROR:
+                        mirrors += 1
+                    else:
+                        offenders.append(f"{path.relative_to(root)}:{number}")
 
     assert offenders == [], "bare split('-') on a trading pair: use split_trading_pair"
+    assert mirrors == 1, "the exception is for one line; remove it when that line is gone"

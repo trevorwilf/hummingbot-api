@@ -232,12 +232,16 @@ STATE_MAX_FUTURE_SKEW_SECONDS = Decimal("86400")
 def _split_hb_trading_pair(trading_pair: str):
     """Mirror of ``split_hb_trading_pair`` (hummingbot/connector/utils.py:29).
 
-    The engine's body is ``base, quote = trading_pair.split("-")`` — a split on
-    EVERY hyphen, unpacked into exactly two names. So "XMR-USDT" splits, while
+    The engine's body is ``trading_pair.split("-")``, a split on EVERY hyphen,
+    unpacked into exactly two names. So "XMR-USDT" splits, while
     "XMRUSDT" (0 hyphens) and "A-B-C" (2) raise ValueError at the unpack. That
     ValueError is raised at :1966, inside ``_validate_loaded_state`` and before any
     ledger key is read — i.e. it quarantines the state just like every other
     rejection here, which is why this mirror maps it to LEDGER_INVALID.
+
+    ``utils.trading_pair.split_trading_pair`` must not replace it: that helper reads
+    "A-B-C" as "A-B" over "C", and the API would then accept a ledger that the engine
+    quarantines. ``test/test_trading_pair_split.py`` compares both with the engine.
 
     Raises:
         ValueError: exactly where the engine's unpack does.

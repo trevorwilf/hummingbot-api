@@ -13,6 +13,7 @@ from hummingbot.core.event.events import BuyOrderCreatedEvent, MarketEvent, Orde
 from contextlib import asynccontextmanager
 
 from database import AsyncDatabaseManager, OrderRepository, TradeRepository
+from database.order_status import ORDER_SUBMITTED
 from utils.trading_pair import split_trading_pair
 
 # Initialize logger
@@ -24,6 +25,9 @@ logger = logging.getLogger(__name__)
 # state and the last writer erases the other fill. Serialize per order id
 # in-process; OrderRepository.update_order_fill additionally takes a
 # SELECT ... FOR UPDATE row lock for cross-process safety on postgres.
+# The creation and the completion of an order take the same lock. It is granted
+# in the order of the events, so a fill finds the row that the creation before it
+# writes, and a completion sees the fills that were delivered before it.
 # Entries are refcounted so the registry cannot grow without bound.
 _order_fill_locks: dict = {}
 
@@ -173,7 +177,7 @@ class OrdersRecorder:
         """Handle order creation events"""
         logger.debug(f"OrdersRecorder: _handle_order_created started for order {event.order_id}")
         try:
-            async with self.db_manager.get_session_context() as session:
+            async with _order_fill_lock(event.order_id), self.db_manager.get_session_context() as session:
                 order_repo = OrderRepository(session)
 
                 # Check if order already exists first
@@ -230,8 +234,9 @@ class OrdersRecorder:
                 order_repo = OrderRepository(session)
                 trade_repo = TradeRepository(session)
 
-                # Calculate fees
-                trade_fee_paid = 0
+                # Calculate fees. None means that the fee is not known; a fill
+                # without a fee has the fee 0 in the quote asset.
+                trade_fee_paid = None
                 trade_fee_currency = None
 
                 if event.trade_fee:
@@ -263,26 +268,39 @@ class OrdersRecorder:
                                     f"Fallback fee calculation succeeded: {trade_fee_paid} {trade_fee_currency}")
                             else:
                                 logger.error(f"Fallback fee calculation returned None for {event.order_id}")
-                                trade_fee_paid = 0
-                                trade_fee_currency = None
                         except Exception as fallback_err:
                             logger.error(f"Fallback fee calculation also failed: {fallback_err}")
-                            trade_fee_paid = 0
-                            trade_fee_currency = None
+                if trade_fee_paid is not None and not math.isfinite(trade_fee_paid):
+                    trade_fee_paid = None
+                if trade_fee_paid is None:
+                    trade_fee_currency = None
+
                 # Validate numeric inputs BEFORE touching the DB (handle
                 # potential NaN values like Hummingbot does)
                 try:
                     filled_amount = Decimal(str(event.amount))
                     fill_price = Decimal(str(event.price))
-                    fee_paid_decimal = Decimal(str(trade_fee_paid)) if trade_fee_paid else None
+                    fee_paid_decimal = Decimal(str(trade_fee_paid)) if trade_fee_paid is not None else None
                 except (ValueError, InvalidOperation) as e:
                     logger.error(f"Error processing order fill for {event.order_id}: {e}, skipping update")
                     return
 
                 order = await order_repo.get_order_by_client_id(event.order_id)
                 if order is None:
-                    logger.warning(f"Fill event for unknown order {event.order_id}; nothing recorded")
-                    return
+                    # A fill can be delivered before the creation event that normally
+                    # writes the row. The connector tracks the order already, so write
+                    # the row from there; the creation event then finds it.
+                    order_details = self._get_order_details_from_connector(event.order_id)
+                    if order_details is None:
+                        logger.warning(f"Fill event for unknown order {event.order_id}; nothing recorded")
+                        return
+                    order = await order_repo.create_order({
+                        "client_order_id": event.order_id,
+                        "account_name": self.account_name,
+                        "connector_name": self.connector_name,
+                        "status": ORDER_SUBMITTED,
+                        **order_details,
+                    })
 
                 # CDX-006: insert the immutable trade FIRST — the DB unique
                 # constraints are the dedup authority. Aggregates are mutated
@@ -290,7 +308,9 @@ class OrdersRecorder:
                 # session/transaction.
                 validated_timestamp = event.timestamp if event.timestamp and not math.isnan(
                     event.timestamp) else time.time()
-                validated_fee = trade_fee_paid if trade_fee_paid and not math.isnan(trade_fee_paid) else 0
+                # trades.fee_paid is NOT NULL, so a trade cannot say that its fee is
+                # unknown: it gets 0 without a currency. orders.fee_paid can.
+                validated_fee = trade_fee_paid if trade_fee_paid is not None else 0
 
                 # Empty/whitespace exchange_trade_id maps to None so the scoped
                 # unique constraint never collides unrelated id-less fills
@@ -326,6 +346,11 @@ class OrdersRecorder:
                         f"(trade_id={trade_id}, exchange_trade_id={exchange_trade_id}): "
                         f"trade already recorded, aggregates left untouched")
                     return
+
+                if fee_paid_decimal is None:
+                    logger.warning(
+                        f"The fee of a fill of order {event.order_id} is not known (trade_id={trade_id}): "
+                        f"the order is recorded without a fee, the trade with 0 and no currency")
 
                 # A failure past this point propagates out of the session
                 # context, rolling back the trade insert together with any
@@ -506,17 +531,41 @@ class OrdersRecorder:
         except Exception as e:
             logger.error(f"Error recording order failure: {e}")
 
+    @staticmethod
+    def _recorded_fills_cover_amount(order) -> bool:
+        """Whether the fills recorded for the order add up to its amount.
+
+        filled_amount changes only together with the insert of a trade, so it is the sum
+        of the recorded fills. The amounts are stored through floats: a remainder of their
+        rounding is not a missing fill. The tolerance is the default of math.isclose, 1e-9
+        of the amount.
+        """
+        filled = Decimal(str(order.filled_amount or 0))
+        amount = Decimal(str(order.amount))
+        return filled >= amount or math.isclose(filled, amount)
+
     async def _handle_order_completed(self, event: Any):
-        """Handle order completion events"""
+        """Handle order completion events.
+
+        The order becomes FILLED only when its recorded fills cover its amount. Otherwise a
+        fill is missing in the database, for example because its transaction failed: the
+        status stays, and the next synchronisation with the exchange settles it.
+        """
         try:
-            async with self.db_manager.get_session_context() as session:
+            async with _order_fill_lock(event.order_id), self.db_manager.get_session_context() as session:
                 order_repo = OrderRepository(session)
                 order = await order_repo.get_order_by_client_id(event.order_id)
                 if order:
-                    order.status = "FILLED"
                     eoid = getattr(event, 'exchange_order_id', None)
                     if eoid:
                         order.exchange_order_id = eoid
+                    if self._recorded_fills_cover_amount(order):
+                        order.status = "FILLED"
+                    else:
+                        logger.warning(
+                            f"Order {event.order_id} was reported complete, but its recorded fills are "
+                            f"{order.filled_amount} of {order.amount}: a fill is missing, "
+                            f"status {order.status} is left as it is")
 
             logger.debug(f"Recorded order completed: {event.order_id}")
         except Exception as e:

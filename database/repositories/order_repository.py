@@ -7,6 +7,7 @@ from sqlalchemy import func, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.models import Order
+from database.order_status import ACTIVE_ORDER_STATUSES
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +80,9 @@ class OrderRepository:
         must apply each fill exactly once — dedup is the trade insert's job
         (TradeRepository.insert_trade_if_new), in the same transaction.
 
+        ``fee_paid=None`` means that the fee of this fill is not known; a fill
+        without a fee passes 0.
+
         The row is read with FOR UPDATE: two DISTINCT concurrent fills would
         otherwise both read the same pre-fill aggregates and the last writer
         would erase the other fill (lost update on money). Postgres renders
@@ -104,8 +108,12 @@ class OrderRepository:
                 new_avg = (prev_avg * prev_filled + fill_price * filled_amount) / new_filled
                 order.average_fill_price = float(new_avg)
 
-            # Add to existing fees
-            if fee_paid is not None:
+            # Add to existing fees. Once the fee of one fill is unknown the total is
+            # unknown too, and stays NULL: the sum of the other fills would pass for
+            # the whole fee. The known fees remain on the trades.
+            if fee_paid is None:
+                order.fee_paid = None
+            elif order.fee_paid is not None or prev_filled == 0:
                 previous_fee = Decimal(str(order.fee_paid or 0))
                 order.fee_paid = float(previous_fee + fee_paid)
             if fee_currency:
@@ -197,14 +205,14 @@ class OrderRepository:
                                 connector_name: Optional[str] = None,
                                 trading_pair: Optional[str] = None,
                                 limit: Optional[int] = DEFAULT_ACTIVE_ORDERS_LIMIT) -> List[Order]:
-        """Get active orders (SUBMITTED, OPEN, PARTIALLY_FILLED, PENDING_CANCEL).
+        """Get active orders (``database.order_status.ACTIVE_ORDER_STATUSES``).
 
         `limit` caps how many rows come back, newest first; pass `limit=None` to get the
         whole book with no cap. A query that reaches the cap logs a warning, so a
         truncated result is never silent.
         """
         query = select(Order).where(
-            Order.status.in_(["SUBMITTED", "OPEN", "PARTIALLY_FILLED", "PENDING_CANCEL"])
+            Order.status.in_(ACTIVE_ORDER_STATUSES)
         )
 
         # Apply filters
@@ -254,9 +262,7 @@ class OrderRepository:
         filled_orders = counts.get("FILLED", 0)
         cancelled_orders = counts.get("CANCELLED", 0)
         failed_orders = counts.get("FAILED", 0)
-        active_orders = (
-            counts.get("SUBMITTED", 0) + counts.get("OPEN", 0) + counts.get("PARTIALLY_FILLED", 0)
-        )
+        active_orders = sum(counts.get(status, 0) for status in ACTIVE_ORDER_STATUSES)
 
         return {
             "total_orders": total_orders,

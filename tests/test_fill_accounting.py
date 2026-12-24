@@ -32,6 +32,12 @@ Covers:
     concurrent tasks are serialized by the per-order lock — the second
     cannot enter the critical section while the first is mid-transaction,
     and both fills land in the aggregates (no lost update).
+  * API-1.3: an unknown fee is recorded as missing and not as zero; a
+    completion does not fill an order whose recorded fills are smaller than
+    its amount; a fill that overtakes the creation of its order is recorded;
+    two accounts with the same exchange order id stay apart; and the active
+    order states, with the order that waits for its cancellation, are the same
+    for the queries, the retirement and the connector.
 
 Test authenticity: everything runs the REAL OrdersRecorder fill handler and
 REAL repositories against a REAL sqlite database with real OrderFilledEvent
@@ -44,9 +50,11 @@ from the phase spec (the VWAP formula), never from running the implementation.
 """
 
 import asyncio
+import logging
 from contextlib import asynccontextmanager
 from datetime import datetime
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -56,14 +64,18 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from hummingbot.core.data_type.common import OrderType, TradeType
-from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
-from hummingbot.core.event.events import OrderFilledEvent
+from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
+from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount
+from hummingbot.core.event.events import BuyOrderCompletedEvent, BuyOrderCreatedEvent, OrderFilledEvent
 
 from database.connection import AsyncDatabaseManager
 from database.models import Base, Order, Trade
+from database.order_status import ACTIVE_ORDER_STATUSES
 from database.repositories.order_repository import OrderRepository
 from database.repositories.trade_repository import TradeRepository
+from services.bots_orchestrator import BotsOrchestrator, RetirementTimeouts
 from services.orders_recorder import OrdersRecorder
+from services.unified_connector_service import UnifiedConnectorService
 
 
 # ---------------------------------------------------------------------------
@@ -132,8 +144,9 @@ def make_recorder(db, account=ACCOUNT, connector=CONNECTOR):
     return OrdersRecorder(db_manager=db, account_name=account, connector_name=connector)
 
 
-def fill_event(order_id, price, amount, exchange_trade_id="", ts=TS):
-    """A REAL hummingbot OrderFilledEvent, as the connector would emit it."""
+def fill_event(order_id, price, amount, exchange_trade_id="", ts=TS, fee=None):
+    """A REAL hummingbot OrderFilledEvent, as the connector would emit it. Without
+    ``fee`` the fill has no fee, which is a known fee of zero."""
     return OrderFilledEvent(
         timestamp=ts,
         order_id=order_id,
@@ -142,12 +155,45 @@ def fill_event(order_id, price, amount, exchange_trade_id="", ts=TS):
         order_type=OrderType.LIMIT,
         price=Decimal(str(price)),
         amount=Decimal(str(amount)),
-        trade_fee=AddedToCostTradeFee(),
+        trade_fee=AddedToCostTradeFee() if fee is None else fee,
         exchange_trade_id=exchange_trade_id,
     )
 
 
-async def seed_order(db, client_order_id="ord-1", account=ACCOUNT, amount=2, connector=CONNECTOR):
+def created_event(order_id, amount, exchange_order_id):
+    """A REAL hummingbot BuyOrderCreatedEvent."""
+    return BuyOrderCreatedEvent(
+        timestamp=TS,
+        type=OrderType.LIMIT,
+        trading_pair=PAIR,
+        amount=Decimal(str(amount)),
+        price=Decimal("100"),
+        order_id=order_id,
+        creation_timestamp=TS,
+        exchange_order_id=exchange_order_id,
+    )
+
+
+def completed_event(order_id, amount, exchange_order_id="EX-1"):
+    """A REAL hummingbot BuyOrderCompletedEvent."""
+    return BuyOrderCompletedEvent(
+        timestamp=TS,
+        order_id=order_id,
+        base_asset="XMR",
+        quote_asset="USDT",
+        base_asset_amount=Decimal(str(amount)),
+        quote_asset_amount=Decimal(str(amount)) * 100,
+        order_type=OrderType.LIMIT,
+        exchange_order_id=exchange_order_id,
+    )
+
+
+def recorder_warnings(caplog):
+    return [r.getMessage() for r in caplog.records
+            if r.name == "services.orders_recorder" and r.levelno == logging.WARNING]
+
+
+async def seed_order(db, client_order_id="ord-1", account=ACCOUNT, amount=2, connector=CONNECTOR, status="OPEN"):
     async with db.get_session_context() as session:
         session.add(Order(
             client_order_id=client_order_id,
@@ -157,7 +203,7 @@ async def seed_order(db, client_order_id="ord-1", account=ACCOUNT, amount=2, con
             trade_type="BUY",
             order_type="LIMIT",
             amount=amount,
-            status="OPEN",
+            status=status,
             filled_amount=0,
         ))
         await session.flush()
@@ -467,6 +513,326 @@ class TestConcurrentDistinctFills:
         assert float(order.average_fill_price) == 150.0  # VWAP, not last price
         assert order.status == "FILLED"
         assert len(await fetch_trades(db)) == 2
+
+
+# ===========================================================================
+# An unknown fee is missing, not zero (API-1.3)
+# ===========================================================================
+
+# A flat fee in a token that has no rate, on a recorder without a connector to ask:
+# the calculation of the engine and the fallback of the recorder both fail.
+UNKNOWN_FEE = AddedToCostTradeFee(flat_fees=[TokenAmount(token="NORATE", amount=Decimal("0.1"))])
+ONE_PERCENT = AddedToCostTradeFee(percent=Decimal("0.01"))
+
+
+class TestUnknownFee:
+
+    @pytest.mark.asyncio
+    async def test_unknown_fee_leaves_the_order_without_a_fee(self, db, caplog):
+        await seed_order(db, amount=2)
+
+        with caplog.at_level(logging.WARNING, logger="services.orders_recorder"):
+            await make_recorder(db)._handle_order_filled(
+                fill_event("ord-1", price=100, amount=1, exchange_trade_id="T1", fee=UNKNOWN_FEE))
+
+        order = await fetch_order(db)
+        assert order.fee_paid is None
+        assert order.fee_currency is None
+        assert float(order.filled_amount) == 1.0  # the fill itself is recorded
+        assert any("ord-1" in w and "not known" in w for w in recorder_warnings(caplog))
+
+        # trades.fee_paid is NOT NULL and this phase changes no table: 0 without a currency.
+        [trade] = await fetch_trades(db)
+        assert Trade.__table__.c.fee_paid.nullable is False
+        assert (float(trade.fee_paid), trade.fee_currency) == (0.0, None)
+
+    @pytest.mark.asyncio
+    async def test_a_fee_that_is_not_a_number_is_unknown(self, db):
+        await seed_order(db, amount=2)
+
+        with patch.object(AddedToCostTradeFee, "fee_amount_in_token", return_value=Decimal("NaN")):
+            await make_recorder(db)._handle_order_filled(
+                fill_event("ord-1", price=100, amount=1, exchange_trade_id="T1"))
+
+        order = await fetch_order(db)
+        assert (order.fee_paid, order.fee_currency) == (None, None)
+        [trade] = await fetch_trades(db)
+        assert (float(trade.fee_paid), trade.fee_currency) == (0.0, None)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fees", [(UNKNOWN_FEE, ONE_PERCENT), (ONE_PERCENT, UNKNOWN_FEE)],
+                             ids=["unknown_first", "unknown_last"])
+    async def test_one_unknown_fee_makes_the_total_unknown(self, db, fees):
+        """The fee of the other fill alone would look like the fee of the whole order."""
+        await seed_order(db, amount=2)
+        recorder = make_recorder(db)
+
+        for number, fee in enumerate(fees):
+            await recorder._handle_order_filled(
+                fill_event("ord-1", price=100, amount=1, exchange_trade_id=f"T{number}", fee=fee))
+
+        order = await fetch_order(db)
+        assert order.fee_paid is None
+        assert order.status == "FILLED"
+        # The known fee (1% of 100) is still on its trade.
+        assert sorted((float(t.fee_paid), t.fee_currency) for t in await fetch_trades(db)) == [
+            (0.0, None), (1.0, "USDT")]
+
+    @pytest.mark.asyncio
+    async def test_a_fill_without_a_fee_is_zero_and_not_unknown(self, db, caplog):
+        await seed_order(db, amount=2)
+        recorder = make_recorder(db)
+
+        with caplog.at_level(logging.WARNING, logger="services.orders_recorder"):
+            await recorder._handle_order_filled(
+                fill_event("ord-1", price=100, amount=1, exchange_trade_id="T1"))
+        order = await fetch_order(db)
+        assert (order.fee_paid, order.fee_currency) == (0, "USDT")
+        assert recorder_warnings(caplog) == []
+
+        await recorder._handle_order_filled(
+            fill_event("ord-1", price=100, amount=1, exchange_trade_id="T2", fee=ONE_PERCENT))
+        assert float((await fetch_order(db)).fee_paid) == 1.0
+
+
+# ===========================================================================
+# Order of the events: creation, fill, completion (API-1.3)
+# ===========================================================================
+
+async def restart_and_reconcile(db, exchange_state):
+    """The real start-up path: load the active orders, ask the exchange, write the answer."""
+    connector = SimpleNamespace(
+        in_flight_orders={},
+        _request_order_status=AsyncMock(return_value=SimpleNamespace(new_state=exchange_state)),
+        _is_order_not_found_during_status_update_error=lambda exc: False,
+    )
+    service = UnifiedConnectorService.__new__(UnifiedConnectorService)
+    service.db_manager = db
+    service._trading_connectors = {ACCOUNT: {CONNECTOR: connector}}
+    await service._load_existing_orders(connector, ACCOUNT, CONNECTOR)
+    return await service.reconcile_active_orders()
+
+
+class TestCompletion:
+
+    async def _complete_after_a_lost_fill(self, db, recorder):
+        """1 of 2 is recorded, the transaction of the second fill fails, the order completes."""
+        await seed_order(db, amount=2)
+        await recorder._handle_order_filled(
+            fill_event("ord-1", price=100, amount=1, exchange_trade_id="T1"))
+        lost = fill_event("ord-1", price=200, amount=1, exchange_trade_id="T2")
+        with patch.object(OrderRepository, "update_order_fill",
+                          new=AsyncMock(side_effect=RuntimeError("injected crash"))):
+            await recorder._handle_order_filled(lost)
+        await recorder._handle_order_completed(completed_event("ord-1", amount=2))
+        return lost
+
+    @pytest.mark.asyncio
+    async def test_completion_after_a_lost_fill_does_not_fill_the_order(self, db, caplog):
+        recorder = make_recorder(db)
+        with caplog.at_level(logging.WARNING, logger="services.orders_recorder"):
+            lost = await self._complete_after_a_lost_fill(db, recorder)
+
+        order = await fetch_order(db)
+        assert order.status == "PARTIALLY_FILLED"
+        assert float(order.filled_amount) == 1.0
+        assert order.exchange_order_id == "EX-1"  # what the start-up needs to ask the exchange
+        assert any("ord-1" in w and "a fill is missing" in w for w in recorder_warnings(caplog))
+
+        # The lost fill is delivered again: now the order is filled, with the right average.
+        await recorder._handle_order_filled(lost)
+        order = await fetch_order(db)
+        assert (order.status, float(order.filled_amount)) == ("FILLED", 2.0)
+        assert float(order.average_fill_price) == 150.0
+        assert len(await fetch_trades(db)) == 2
+
+    @pytest.mark.asyncio
+    async def test_the_reconciliation_at_the_start_settles_it(self, db):
+        await self._complete_after_a_lost_fill(db, make_recorder(db))
+
+        summary = await restart_and_reconcile(db, OrderState.FILLED)
+
+        assert summary["reconciled_terminal"] == 1
+        order = await fetch_order(db)
+        assert order.status == "FILLED"
+        assert float(order.filled_amount) == 1.0  # no fill is made up
+
+    @pytest.mark.asyncio
+    async def test_a_remainder_of_rounding_is_not_a_missing_fill(self, db):
+        """Amounts are stored through floats. One step of a float at this size is 0.0000001."""
+        await seed_order(db, amount=Decimal("1000000000.1234568"))
+        recorder = make_recorder(db)
+        await recorder._handle_order_filled(
+            fill_event("ord-1", price=1, amount=Decimal("1000000000.1234567"), exchange_trade_id="T1"))
+        order = await fetch_order(db)
+        assert order.filled_amount < order.amount
+        assert order.status == "PARTIALLY_FILLED"
+
+        await recorder._handle_order_completed(completed_event("ord-1", amount="1000000000.1234568"))
+
+        assert (await fetch_order(db)).status == "FILLED"
+
+    @pytest.mark.asyncio
+    async def test_completion_waits_for_the_fill_before_it(self, db, caplog):
+        """The connector delivers the last fill and the completion in one go. The
+        completion must not look at the order while that fill is still being written."""
+        await seed_order(db, amount=1)
+        recorder = make_recorder(db)
+        real_update = OrderRepository.update_order_fill
+
+        async def slow_update(repo_self, *args, **kwargs):
+            for _ in range(20):
+                await asyncio.sleep(0)
+            return await real_update(repo_self, *args, **kwargs)
+
+        with caplog.at_level(logging.WARNING, logger="services.orders_recorder"):
+            with patch.object(OrderRepository, "update_order_fill", new=slow_update):
+                recorder._did_fill_order(0, None, fill_event("ord-1", price=100, amount=1, exchange_trade_id="T1"))
+                recorder._did_complete_order(0, None, completed_event("ord-1", amount=1))
+                await recorder.stop()
+
+        assert recorder_warnings(caplog) == []
+        order = await fetch_order(db)
+        assert (order.status, float(order.filled_amount)) == ("FILLED", 1.0)
+
+
+class TestFillAndCreation:
+
+    @pytest.mark.asyncio
+    async def test_fill_waits_for_the_creation_before_it(self, db):
+        """An order that is filled at once: the fill must find the row that the creation
+        is still writing. Without the lock the fill was dropped as one of an unknown order."""
+        recorder = make_recorder(db)
+        real_create = OrderRepository.create_order
+
+        async def slow_create(repo_self, order_data):
+            for _ in range(20):
+                await asyncio.sleep(0)
+            return await real_create(repo_self, order_data)
+
+        with patch.object(OrderRepository, "create_order", new=slow_create):
+            recorder._did_create_order(0, None, created_event("ord-1", amount=1, exchange_order_id="EX-1"))
+            recorder._did_fill_order(0, None, fill_event("ord-1", price=100, amount=1, exchange_trade_id="T1"))
+            await recorder.stop()
+
+        order = await fetch_order(db)
+        assert (order.status, float(order.filled_amount)) == ("FILLED", 1.0)
+        assert order.exchange_order_id == "EX-1"
+        assert len(await fetch_trades(db)) == 1
+
+    @pytest.mark.asyncio
+    async def test_fill_delivered_before_the_creation_is_recorded(self, db):
+        """The user stream can be faster than the reply to the order request. The connector
+        tracks the order from the moment it is sent."""
+        recorder = make_recorder(db)
+        recorder._connector = SimpleNamespace(in_flight_orders={"ord-1": InFlightOrder(
+            client_order_id="ord-1",
+            trading_pair=PAIR,
+            order_type=OrderType.LIMIT,
+            trade_type=TradeType.BUY,
+            amount=Decimal("2"),
+            creation_timestamp=TS,
+            price=Decimal("100"),
+        )})
+
+        await recorder._handle_order_filled(
+            fill_event("ord-1", price=100, amount=1, exchange_trade_id="T1"))
+        await recorder._handle_order_created(
+            created_event("ord-1", amount=2, exchange_order_id="EX-1"), TradeType.BUY)
+
+        order = await fetch_order(db)
+        assert (order.account_name, order.connector_name, order.trade_type) == (ACCOUNT, CONNECTOR, "BUY")
+        assert (order.status, float(order.filled_amount), float(order.amount)) == ("PARTIALLY_FILLED", 1.0, 2.0)
+        assert order.exchange_order_id == "EX-1"
+        [trade] = await fetch_trades(db)
+        assert trade.order_id == order.id
+
+
+class TestSameExchangeOrderId:
+
+    @pytest.mark.asyncio
+    async def test_two_accounts_with_the_same_exchange_order_id_stay_apart(self, db):
+        recorders = {}
+        for account, order_id in (("acct-1", "ord-1"), ("acct-2", "ord-2")):
+            recorders[account] = make_recorder(db, account=account)
+            await recorders[account]._handle_order_created(
+                created_event(order_id, amount=1, exchange_order_id="EX-1"), TradeType.BUY)
+
+        # Only the order of the first account is filled and completed.
+        await recorders["acct-1"]._handle_order_filled(
+            fill_event("ord-1", price=100, amount=1, exchange_trade_id="T1"))
+        await recorders["acct-1"]._handle_order_completed(completed_event("ord-1", amount=1))
+        untouched = await fetch_order(db, "ord-2")
+        assert (untouched.status, float(untouched.filled_amount)) == ("OPEN", 0.0)
+
+        await recorders["acct-2"]._handle_order_filled(
+            fill_event("ord-2", price=200, amount=1, exchange_trade_id="T2"))
+
+        for account, order_id, price in (("acct-1", "ord-1", 100.0), ("acct-2", "ord-2", 200.0)):
+            order = await fetch_order(db, order_id)
+            assert (order.account_name, order.exchange_order_id, order.status) == (account, "EX-1", "FILLED")
+            assert (float(order.filled_amount), float(order.average_fill_price)) == (1.0, price)
+
+
+# ===========================================================================
+# The active order states are defined once (API-1.3)
+# ===========================================================================
+
+class TestActiveOrderStates:
+    # Written out and not taken from the code under test.
+    ACTIVE = {"SUBMITTED", "OPEN", "PARTIALLY_FILLED", "PENDING_CANCEL"}
+    CLOSED = {"FILLED", "CANCELLED", "FAILED"}
+
+    @pytest.mark.asyncio
+    async def test_the_query_and_the_summary_count_the_same_orders(self, db):
+        for status in self.ACTIVE | self.CLOSED:
+            await seed_order(db, client_order_id=f"ord-{status}", status=status)
+
+        async with db.get_session_context() as session:
+            repo = OrderRepository(session)
+            active = await repo.get_active_orders(account_name=ACCOUNT)
+            summary = await repo.get_orders_summary(account_name=ACCOUNT)
+
+        assert {order.status for order in active} == self.ACTIVE
+        assert (summary["active_orders"], summary["total_orders"]) == (4, 7)
+
+    @pytest.mark.asyncio
+    async def test_retirement_does_not_confirm_while_an_order_waits_for_cancellation(self, db):
+        await seed_order(db, client_order_id="ord-done", status="FILLED")
+        await seed_order(db, client_order_id="ord-cancelling", status="PENDING_CANCEL")
+        orchestrator = BotsOrchestrator.__new__(BotsOrchestrator)
+        orchestrator.db_manager = db
+        evidence = {}
+
+        await orchestrator._await_zero_open_orders(
+            ACCOUNT, evidence, RetirementTimeouts(zero_open_orders_timeout=0, poll_interval=0))
+
+        assert "zero_open_orders_confirmed_at" not in evidence
+        assert evidence["open_orders_remaining"] == 1
+        assert await orchestrator._active_order_count(ACCOUNT) == 1
+
+    @pytest.mark.asyncio
+    async def test_every_active_state_survives_a_restart(self, db):
+        """What the synchronisation writes is read back as the same state. PENDING_CANCEL
+        was written and came back as an order that is still being created."""
+        assert set(ACTIVE_ORDER_STATUSES) == self.ACTIVE
+        for status in self.ACTIVE:
+            await seed_order(db, client_order_id=f"ord-{status}", status=status)
+        service = UnifiedConnectorService.__new__(UnifiedConnectorService)
+        service.db_manager = db
+        connector = SimpleNamespace(in_flight_orders={})
+
+        await service._load_existing_orders(connector, ACCOUNT, CONNECTOR)
+
+        states = {order_id: order.current_state for order_id, order in connector.in_flight_orders.items()}
+        assert states == {
+            "ord-SUBMITTED": OrderState.PENDING_CREATE,
+            "ord-OPEN": OrderState.OPEN,
+            "ord-PARTIALLY_FILLED": OrderState.PARTIALLY_FILLED,
+            "ord-PENDING_CANCEL": OrderState.PENDING_CANCEL,
+        }
+        for order_id, state in states.items():
+            assert f"ord-{service._map_order_state_to_status(state)}" == order_id
 
 
 # ===========================================================================

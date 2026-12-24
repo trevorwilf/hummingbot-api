@@ -27,6 +27,7 @@ from hummingbot.core.data_type.common import OrderType, PositionAction, TradeTyp
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 from hummingbot.core.utils.async_utils import safe_ensure_future
 
+from database.order_status import ORDER_OPEN, ORDER_PARTIALLY_FILLED, ORDER_PENDING_CANCEL, ORDER_SUBMITTED
 from services.perpetual_trading_service import sync_position_mode
 from utils.file_system import fs_util
 from utils.hummingbot_api_config_adapter import HummingbotAPIConfigAdapter
@@ -1223,9 +1224,10 @@ class UnifiedConnectorService:
     def _convert_db_order_to_in_flight(self, order_record) -> InFlightOrder:
         """Convert database order to InFlightOrder."""
         status_mapping = {
-            "SUBMITTED": OrderState.PENDING_CREATE,
-            "OPEN": OrderState.OPEN,
-            "PARTIALLY_FILLED": OrderState.PARTIALLY_FILLED,
+            ORDER_SUBMITTED: OrderState.PENDING_CREATE,
+            ORDER_OPEN: OrderState.OPEN,
+            ORDER_PARTIALLY_FILLED: OrderState.PARTIALLY_FILLED,
+            ORDER_PENDING_CANCEL: OrderState.PENDING_CANCEL,
             "FILLED": OrderState.FILLED,
             "CANCELLED": OrderState.CANCELED,
             "FAILED": OrderState.FAILED,
@@ -1271,19 +1273,19 @@ class UnifiedConnectorService:
     def _map_order_state_to_status(self, order_state: OrderState) -> str:
         """Map OrderState to database status string."""
         mapping = {
-            OrderState.PENDING_CREATE: "SUBMITTED",
-            OrderState.OPEN: "OPEN",
-            OrderState.PENDING_CANCEL: "PENDING_CANCEL",
+            OrderState.PENDING_CREATE: ORDER_SUBMITTED,
+            OrderState.OPEN: ORDER_OPEN,
+            OrderState.PENDING_CANCEL: ORDER_PENDING_CANCEL,
             OrderState.CANCELED: "CANCELLED",
-            OrderState.PARTIALLY_FILLED: "PARTIALLY_FILLED",
+            OrderState.PARTIALLY_FILLED: ORDER_PARTIALLY_FILLED,
             OrderState.FILLED: "FILLED",
             OrderState.FAILED: "FAILED",
-            OrderState.PENDING_APPROVAL: "SUBMITTED",
-            OrderState.APPROVED: "SUBMITTED",
-            OrderState.CREATED: "SUBMITTED",
+            OrderState.PENDING_APPROVAL: ORDER_SUBMITTED,
+            OrderState.APPROVED: ORDER_SUBMITTED,
+            OrderState.CREATED: ORDER_SUBMITTED,
             OrderState.COMPLETED: "FILLED",
         }
-        return mapping.get(order_state, "SUBMITTED")
+        return mapping.get(order_state, ORDER_SUBMITTED)
 
     # =========================================================================
     # Metrics
