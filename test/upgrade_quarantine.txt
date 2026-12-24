@@ -6,16 +6,6 @@
 # operator regenerates it against the engine's own package, which does not exist yet.
 tests/test_packaging.py::test_lock_file_does_not_name_the_pypi_engine
 
-# API-2.2 Docker service (8)
-test/test_deploy_controllers_path_traversal.py::test_a_traversal_controller_entry_is_never_copied[../../../../etc/hosts]
-test/test_deploy_controllers_path_traversal.py::test_a_traversal_controller_entry_is_never_copied[../../../secret.txt]
-test/test_deploy_controllers_path_traversal.py::test_a_traversal_controller_entry_is_never_copied[..]
-test/test_deploy_controllers_path_traversal.py::test_a_traversal_controller_entry_is_never_copied[/etc/hosts]
-test/test_deploy_controllers_path_traversal.py::test_a_traversal_controller_entry_is_never_copied[subdir/good.yml]
-test/test_deploy_controllers_path_traversal.py::test_well_formed_controller_entries_are_still_copied
-tests/test_docker_service.py::TestDockerServiceVPNNetworkMode::test_create_instance_uses_dynamic_network_mode
-tests/test_docker_service.py::TestDockerServiceVPNNetworkMode::test_no_hardcoded_network_mode_host
-
 # API-2.3 Application module and login policy (5)
 test/test_cors_settings.py::TestCORSMiddlewareBehavior::test_default_allows_localhost_origins
 test/test_env_template_matches_config.py::TestEnvTemplateMatchesConfig::test_documented_defaults_match_config

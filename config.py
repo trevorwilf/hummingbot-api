@@ -16,6 +16,11 @@ class BrokerSettings(BaseSettings):
 
     model_config = SettingsConfigDict(env_prefix="BROKER_", extra="ignore")
 
+    def login_is_configured(self) -> bool:
+        """Whether BROKER_USERNAME or BROKER_PASSWORD is set. The defaults above are nobody's login,
+        and with an empty value the API itself connects without one."""
+        return bool(self.model_fields_set & {"username", "password"}) and bool(self.username and self.password)
+
 
 class DatabaseSettings(BaseSettings):
     """Database configuration."""

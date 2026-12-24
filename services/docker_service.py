@@ -8,7 +8,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, List, Optional, Tuple
 
 import docker
 from docker.errors import DockerException, NotFound
@@ -744,6 +744,72 @@ class DockerService:
         return response
 
     @staticmethod
+    def _read_controllers_list(script_config: str) -> list:
+        """The controllers that the script configuration names.
+
+        A configuration that cannot be read refuses the deployment: nobody could tell which
+        controllers the bot starts without. An empty file is one as well, a failed write leaves it.
+
+        Raises:
+            ResumeError: ``SCRIPT_CONFIG_UNREADABLE``, mapped to 409.
+        """
+        def refusal(reason) -> ResumeError:
+            return ResumeError(
+                ResumeAbortReason.SCRIPT_CONFIG_UNREADABLE,
+                f"Script config '{script_config}' cannot be read: {reason}. Nothing was deployed.",
+            )
+
+        try:
+            # Path relative to fs_util base_path (which is "bots")
+            content = fs_util.read_yaml_file(f"conf/scripts/{script_config}")
+        except Exception as e:
+            raise refusal(e) from e
+        if not isinstance(content, dict) or not content:
+            raise refusal("it is empty or not a mapping")
+        controllers_list = content.get("controllers_config") or []
+        if not isinstance(controllers_list, list):
+            raise refusal("its controllers_config is not a list")
+        return controllers_list
+
+    @staticmethod
+    def _locate_controller_configs(
+        controllers_list, source_dir: str, dest_dir: str
+    ) -> List[Tuple[str, str, str]]:
+        """``(name, source path, destination path)`` of every controller that the script names.
+
+        SEC-058: the list is read back from a YAML file, so it never went through the validators of
+        the request. Each entry must be one safe name, and both paths must stay in their folder.
+        All entries are checked before any of the files is opened, and one bad entry refuses the
+        whole deployment: a bot must not start without a controller that its script names.
+
+        Raises:
+            ResumeError: ``CONTROLLER_CONFIG_UNSAFE`` or ``CONTROLLER_CONFIG_MISSING``, mapped to 409.
+        """
+        located = []
+        for controller_file in controllers_list:
+            try:
+                if not isinstance(controller_file, str):
+                    raise ValueError("It is not a string.")
+                validate_safe_config_name(controller_file, "controllers_config")
+                source_controller_file = DockerService._ensure_contained(
+                    os.path.join(source_dir, controller_file), source_dir, "controllers_config")
+                destination_controller_file = DockerService._ensure_contained(
+                    os.path.join(dest_dir, controller_file), dest_dir, "controllers_config")
+            except ValueError as e:
+                raise ResumeError(
+                    ResumeAbortReason.CONTROLLER_CONFIG_UNSAFE,
+                    f"The script names an unsafe controller config: {controller_file!r}. {e} Nothing was deployed.",
+                ) from e
+            if not os.path.isfile(source_controller_file):
+                raise ResumeError(
+                    ResumeAbortReason.CONTROLLER_CONFIG_MISSING,
+                    f"The script names controller config '{controller_file}', which is not in "
+                    f"'{source_dir}'. Nothing was deployed.",
+                )
+            located.append((controller_file, source_controller_file, destination_controller_file))
+        return located
+
+    @staticmethod
     def _stage_controller_configs(
         controllers_list, source_dir: str, dest_dir: str
     ) -> Dict[str, str]:
@@ -760,32 +826,12 @@ class DockerService:
 
         Returns ``{controller_file: resume_mode}`` for every controller staged
         (absent flag -> ``"off"``), the single collection point phase 3 feeds to
-        the resume gate. Missing source files are warned-and-skipped, exactly as
-        before.
+        the resume gate. An unsafe entry or a missing file raises before the first
+        file is opened (``_locate_controller_configs``).
         """
         resume_flags: Dict[str, str] = {}
-        for controller_file in controllers_list:
-            # SEC-058: this list is read back from a YAML file, so it never went through the
-            # validators of the request. Each entry must be one safe name, and both paths must
-            # stay in their folder, before any file is opened.
-            try:
-                if not isinstance(controller_file, str):
-                    raise ValueError(f"Invalid controllers_config entry: {controller_file!r} is not a string.")
-                validate_safe_config_name(controller_file, "controllers_config")
-                source_controller_file = DockerService._ensure_contained(
-                    os.path.join(source_dir, controller_file), source_dir, "controllers_config")
-                destination_controller_file = DockerService._ensure_contained(
-                    os.path.join(dest_dir, controller_file), dest_dir, "controllers_config")
-            except ValueError as e:
-                logger.warning(f"Skipping unsafe controller config entry {controller_file!r}: {e}")
-                continue
-
-            if not os.path.exists(source_controller_file):
-                logger.warning(
-                    f"Controller config file {controller_file} not found in {source_dir}"
-                )
-                continue
-
+        located = DockerService._locate_controller_configs(controllers_list, source_dir, dest_dir)
+        for controller_file, source_controller_file, destination_controller_file in located:
             # Read as bytes and decode utf-8 (YAML's mandated encoding) so the
             # flag can be parsed; the source file itself is never mutated.
             with open(source_controller_file, "rb") as fh:
@@ -830,6 +876,18 @@ class DockerService:
         # still under its staging name at this point.
         staging_fs_rel = f"instances/{os.path.basename(staging_dir)}"
 
+        script_config_dir = os.path.join("bots", 'conf', 'scripts')
+        controllers_config_dir = os.path.join("bots", 'conf', 'controllers')
+        destination_scripts_config_dir = os.path.join(staging_dir, 'conf', 'scripts')
+        destination_controllers_config_dir = os.path.join(staging_dir, 'conf', 'controllers')
+
+        # Everything the script names is checked before anything is copied, the credentials included.
+        controllers_list = []
+        if config.script_config:
+            controllers_list = self._read_controllers_list(config.script_config)
+            self._locate_controller_configs(
+                controllers_list, controllers_config_dir, destination_controllers_config_dir)
+
         # Copy credentials into the staging instance. The staging dir is fresh,
         # so conf/ cannot already exist — the old rmtree-then-recopy of an
         # existing conf/ (which destroyed a live instance's connector configs on
@@ -843,48 +901,25 @@ class DockerService:
         # it at the resume gate below to activate a flag-driven resume.
         controller_resume_flags: Dict[str, str] = {}
 
-        # Copy specific script config and referenced controllers if provided
+        # Copy specific script config and referenced controllers if provided. Whatever fails here
+        # aborts the deploy: a bot with only some of its controllers must never start.
         if config.script_config:
-            script_config_dir = os.path.join("bots", 'conf', 'scripts')
-            controllers_config_dir = os.path.join("bots", 'conf', 'controllers')
-            destination_scripts_config_dir = os.path.join(staging_dir, 'conf', 'scripts')
-            destination_controllers_config_dir = os.path.join(staging_dir, 'conf', 'controllers')
-
             os.makedirs(destination_scripts_config_dir, exist_ok=True)
 
             # Copy the specific script config file
-            source_script_config_file = os.path.join(script_config_dir, config.script_config)
-            destination_script_config_file = os.path.join(destination_scripts_config_dir, config.script_config)
+            shutil.copy2(
+                os.path.join(script_config_dir, config.script_config),
+                os.path.join(destination_scripts_config_dir, config.script_config),
+            )
 
-            if os.path.exists(source_script_config_file):
-                shutil.copy2(source_script_config_file, destination_script_config_file)
-
-                # Load the script config to find referenced controllers
-                try:
-                    # Path relative to fs_util base_path (which is "bots")
-                    script_config_relative_path = f"conf/scripts/{config.script_config}"
-                    script_config_content = fs_util.read_yaml_file(script_config_relative_path)
-                    controllers_list = script_config_content.get('controllers_config', [])
-
-                    # If there are controllers referenced, copy them
-                    if controllers_list:
-                        os.makedirs(destination_controllers_config_dir, exist_ok=True)
-                        controller_resume_flags = self._stage_controller_configs(
-                            controllers_list,
-                            controllers_config_dir,
-                            destination_controllers_config_dir,
-                        )
-
-                # A RESUME_FLAG_INVALID (or any other ResumeError) from the
-                # staging strip is a fail-closed refusal and MUST abort the
-                # deploy — it must not be swallowed by the lenient handler below,
-                # which exists only to tolerate an unreadable script config.
-                except ResumeError:
-                    raise
-                except Exception as e:
-                    logger.error(f"Error reading script config file {config.script_config}: {e}")
-            else:
-                logger.warning(f"Script config file {config.script_config} not found in {script_config_dir}")
+            # If there are controllers referenced, copy them
+            if controllers_list:
+                os.makedirs(destination_controllers_config_dir, exist_ok=True)
+                controller_resume_flags = self._stage_controller_configs(
+                    controllers_list,
+                    controllers_config_dir,
+                    destination_controllers_config_dir,
+                )
         # Path relative to fs_util base_path (which is "bots"). Read/written
         # under the staging name, but the instance_id written INTO it is the
         # final instance name — that is the bot's identity, not its build
@@ -893,15 +928,18 @@ class DockerService:
         client_config = fs_util.read_yaml_file(conf_file_path)
         client_config['instance_id'] = instance_name
 
-        # SEC: the broker rejects anonymous connections (see the EMQX_AUTHENTICATION__* block in
-        # docker-compose.yml), so every instance has to present the shared broker credentials —
+        # SEC: a broker that rejects anonymous connections (see the EMQX_AUTHENTICATION__* block in
+        # docker-compose.yml) needs every instance to present the login that the API itself uses —
         # the credential templates under bots/credentials/ ship with empty mqtt_username/password.
-        # mqtt_host is deliberately left untouched: this container runs with network_mode="host"
-        # and must reach the broker on the host loopback, not at the compose DNS name the API uses.
-        mqtt_bridge = client_config.get('mqtt_bridge') or {}
-        mqtt_bridge['mqtt_username'] = settings.broker.username
-        mqtt_bridge['mqtt_password'] = settings.broker.password
-        client_config['mqtt_bridge'] = mqtt_bridge
+        # Without a configured login both fields stay as the template has them.
+        # mqtt_host is deliberately left untouched in either case: the bot runs in the network that
+        # DOCKER_BOT_NETWORK_MODE names (_get_bot_network_mode), which need not be the network of the
+        # API. The address the API uses may not lead to the broker from there; the template's does.
+        if settings.broker.login_is_configured():
+            mqtt_bridge = client_config.get('mqtt_bridge') or {}
+            mqtt_bridge['mqtt_username'] = settings.broker.username
+            mqtt_bridge['mqtt_password'] = settings.broker.password
+            client_config['mqtt_bridge'] = mqtt_bridge
 
         # SEC-048: point the instance at the secured (mTLS) Gateway and give it the shared
         # cert set. Cert keys are decrypted inside the container with CONFIG_PASSWORD, so this

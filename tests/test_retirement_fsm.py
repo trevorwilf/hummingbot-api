@@ -1424,6 +1424,36 @@ class TestOnlyWhatIsKnown:
         assert orch.stopping_bots == set()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("shown", [137, None], ids=["killed", "not_known"])
+    async def test_another_exit_code_before_the_archive_voids_the_clean_exit(self, db, shown):
+        """Somebody started the container with Docker itself after its clean exit, and it has ended again.
+        It is stopped, so it is archived, but the clean exit is not the last thing the bot did."""
+        await seed_bot_run(db, run_status="RUNNING")
+        await seed_order(db, status="FILLED")
+        dockermgr, archiver = StubDockerManager(exit_code=0), StubArchiver()
+        orch = make_orchestrator(db, StubMQTT())
+
+        async def harvest(*args, **kwargs):
+            dockermgr.exit_code = shown
+            return []
+
+        orch._harvest_purses = harvest
+
+        await run_fsm(orch, dockermgr, archiver)
+
+        assert (archiver.archived, dockermgr.remove_calls) == (["bot1"], [("bot1", False)])
+        run = await fetch_run(db)
+        assert (run.run_status, run.deployment_status) == ("STOPPED", "ARCHIVED")
+        assert run.retirement_status == RETIREMENT_UNVERIFIED
+        ev = evidence_of(run)
+        assert ev["missing_evidence"] == ["state_flushed_at"]  # the exit code is the only reason
+        assert "state_flush_basis" not in ev
+        assert ev["container_exit_code"] == shown
+        assert ev["earlier_exit"]["container_exit_code"] == 0
+        assert ev["earlier_exit"]["state_flushed_at"] is not None
+        assert "bot1" not in orch.active_bots  # it has exited
+
+    @pytest.mark.asyncio
     async def test_a_final_commit_that_comes_late_leaves_the_run_unverified(self, db, monkeypatch):
         """The connection breaks while the database works on the first final write. The second write
         reads the run as it was before, and only then is the first one committed. A status that looks
@@ -1566,6 +1596,22 @@ class TestDuringARetirement:
         assert {name: (bot["status"], bot["source"]) for name, bot in data.items()} == {
             "bot1": ("stopping", "docker")}
         assert get_active_bots_status(bots_manager=orch)["data"] == {}
+
+    def test_a_bot_that_disappears_while_the_status_is_collected_is_left_out(self, db):
+        """The route runs in a thread, and a retirement removes its entry from the event loop. "bot1"
+        goes while its own status is read, "bot2" before. Each made the whole answer fail."""
+        class RemovingMQTT(StubMQTT):
+            def get_bot_logs(self, bot_id):
+                if bot_id == "bot1":
+                    del orch.active_bots["bot1"], orch.active_bots["bot2"]
+                return super().get_bot_logs(bot_id)
+
+        orch = make_orchestrator(db, RemovingMQTT(), containers=["bot1", "bot2", "bot3"])
+
+        data = get_active_bots_status(bots_manager=orch)["data"]
+
+        assert {name: (bot["status"], bot["source"]) for name, bot in data.items()} == {
+            "bot3": ("stopped", "docker")}
 
     @pytest.mark.asyncio
     async def test_a_failed_stop_keeps_a_running_bot_whose_image_lost_its_tag(self, db):

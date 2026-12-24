@@ -2,6 +2,8 @@
 import os
 import pytest
 from unittest.mock import MagicMock, patch
+from config import settings
+from models import V2ScriptDeployment
 from services.docker_service import DockerService
 
 
@@ -50,25 +52,27 @@ class TestDockerServiceVPNNetworkMode:
                         f"Found hardcoded network_mode='host' at line {i}: {line.strip()}"
                     )
 
+    @pytest.mark.asyncio
     @patch("services.docker_service.docker")
-    def test_create_instance_uses_dynamic_network_mode(self, mock_docker_module):
+    async def test_create_instance_uses_dynamic_network_mode(self, mock_docker_module, tmp_path, monkeypatch):
         """containers.run() should use _get_bot_network_mode(), not hardcoded 'host'."""
         mock_client = MagicMock()
         mock_docker_module.from_env.return_value = mock_client
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(settings.security, "config_password", "")
+        credentials = tmp_path / "bots" / "credentials" / "master_account"
+        credentials.mkdir(parents=True)
+        (credentials / "conf_client.yml").write_text("instance_id: placeholder\n", encoding="utf-8")
 
         with patch.dict(os.environ, {"DOCKER_BOT_NETWORK_MODE": "container:gluetun"}):
             service = DockerService()
             service.client = mock_client
 
-            # Create a minimal config mock
-            config = MagicMock()
-            config.image = "hummingbot/hummingbot:latest"
-            config.script_config = None
-            config.headless = False
-
-            service.create_hummingbot_instance(
-                config=config,
+            response = await service.create_hummingbot_instance(
+                config=V2ScriptDeployment(instance_name="vpn-bot", credentials_profile="master_account"),
             )
+            assert response["success"] is True
 
             # Verify containers.run was called with dynamic network_mode
             call_kwargs = mock_client.containers.run.call_args

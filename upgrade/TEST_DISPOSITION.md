@@ -6,7 +6,6 @@ are in `tests/test_nonkyc_live_api.py`, which needs the exchange; the gate leave
 
 | Tests | Count | Cause | Phase |
 |---|---|---|---|
-| test_deploy_controllers_path_traversal (6), test_docker_service (2) | 8 | the deploy call is a coroutine in the fork and the tests do not await it; one finds the words network_mode="host" in an upstream comment | API-2.2 |
 | test_purse_readmodel endpoints (4), test_health_endpoint (1) | 5 | newer FastAPI: "first argument must be string or compiled pattern", included routers have no path. **Check whether the purse endpoints are really broken or only the test application** | API-2.3 |
 | test_config (1), test_cors_settings (1), test_env_template_matches_config (2) | 4 | settings prefix and CORS defaults of fork and upstream differ | API-2.3 |
 | test_packaging: lock file (1) | 1 | added by API-1.1: `uv.lock` names the engine from PyPI, which has no NonKYC connector, and does not contain `alembic`, which `pyproject.toml` declares. The image installs with `uv sync --locked`, which refuses such a file, so **no image can be built until it is regenerated** | the operator regenerates `uv.lock` when the engine's package exists |
@@ -15,10 +14,9 @@ are in `tests/test_nonkyc_live_api.py`, which needs the exchange; the gate leave
 | Phase | Entries |
 |---|---|
 | The operator (lock file) | 1 |
-| API-2.2 Docker service | 8 |
 | API-2.3 Application module and login policy | 5 |
 | Rehearsal on Linux (fail on upstream alone on Windows) | 9 |
-| **All** | **23** |
+| **All** | **15** |
 
 The first measurement had 67. 4 of them failed only because `tests/test_auth.py` loaded the application for the first time under
 replaced settings; it now loads it before that.
@@ -69,6 +67,17 @@ API-2.1 cleared its 24 entries. Every test keeps its name:
   The fourth test of that file, which was not in the list, demanded that the bot leaves the active list; it now demands the opposite.
 - `mark_bot_run_errored` stays in the orchestrator without a caller, and `update_bot_run_archived` in the repository: the
   retirement writes the run status, the deployment status and the evidence in one transaction.
+
+API-2.2 cleared its 8 entries:
+
+- The tests of `test_deploy_controllers_path_traversal.py` await the deployment. Upstream's rule no longer holds: an unsafe entry was
+  skipped with a warning. It now refuses the deployment, and the tests demand that the script config is the only file that was opened.
+  `test_a_non_string_controller_entry_is_skipped` passed only because nothing was awaited; it is now `..._is_refused`.
+  `test_well_formed_controller_entries_are_still_copied` had an unsafe entry in its list; it now deploys two good ones.
+- `test_create_instance_uses_dynamic_network_mode` awaits the deployment and gives it a real request and folder tree.
+- `test_no_hardcoded_network_mode_host` passes unchanged with the corrected comment.
+- Not in the list, but changed with the rule: `test_missing_source_is_warned_and_skipped` of `test_copyforward_controller_flag.py` is
+  now `test_missing_source_is_refused_and_nothing_is_staged`.
 
 ## What only PostgreSQL can prove
 
@@ -151,6 +160,9 @@ rehearsal in the Linux image has run them.
 - A container that is started again with Docker itself between the bot's confirmation of the stop and its exit: the exit of the new
   process is taken for that of the confirmed one (`BotsOrchestrator.stop_and_archive_bot`, steps 3 to 5). The API refuses such a start
   while the retirement runs, and a start after the exit is noticed. The rest belongs to the confirmation of the stop (API-3).
+- A deployment whose container cannot be started, or that has no configuration password, answers `success: false` after the instance has
+  got its name (`DockerService._run_instance_container`). The folder is complete, but no container runs on it, and it stays under
+  `bots/instances` with the script config of the route. The next deployment gets another name, so it is not in the way.
 - `POST /docker/remove-container` (`routers/docker.py`, `remove_container`) removes the container before it archives. When the archive
   fails, the instance folder stays, but the container's own log is gone. The retirement keeps the container in that case; its
   bot has exited and left the active list, so the retirement cannot be repeated by its route, and this route is what is left.

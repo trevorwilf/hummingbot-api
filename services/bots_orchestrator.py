@@ -516,11 +516,17 @@ class BotsOrchestrator:
     def get_all_bots_status(self):
         """Get status information for all active bots.
 
-        A bot that is being retired is shown as "stopping": it may still trade until it has exited."""
+        A bot that is being retired is shown as "stopping": it may still trade until it has exited.
+
+        The status route runs in a thread, so a retirement can remove its bot at any point in here.
+        That bot is left out, and the others are still shown."""
         all_bots_status = {}
         for bot in list(self.active_bots):
             status = self.get_bot_status(bot)
-            status["source"] = self.active_bots[bot].get("source", "unknown")
+            entry = self.active_bots.get(bot)
+            if entry is None:
+                continue
+            status["source"] = entry.get("source", "unknown")
             all_bots_status[bot] = status
         return all_bots_status
 
@@ -926,6 +932,15 @@ class BotsOrchestrator:
         self._note_docker_failure(evidence, "get_container_status", result)
         return {"status": result.get("error")}
 
+    @staticmethod
+    def _set_exit_aside(evidence: Dict[str, Any]):
+        """Keep what was recorded about an exit, but where it no longer counts as evidence."""
+        evidence["earlier_exit"] = {
+            key: evidence.pop(key)
+            for key in ("process_exited_at", "container_exit_code", "state_flushed_at", "state_flush_basis")
+            if key in evidence
+        }
+
     async def _exit_no_longer_holds(
         self, docker_manager: DockerService, bot_name: str, evidence: Dict[str, Any], next_step: str
     ) -> bool:
@@ -936,16 +951,27 @@ class BotsOrchestrator:
         nothing about the bot that may trade now. So the retirement ends like one whose container never
         exited: nothing more is touched, the run keeps its status, and the bot stays in active_bots.
 
+        A container that is stopped, but no longer with the clean exit code that was recorded, ran again
+        and ended another way. It can be archived and removed, but its state counts as not flushed, so
+        the run is not verified.
+
         Nothing is awaited between a look that finds the container stopped and the return."""
-        status = self._look_at_container(docker_manager, bot_name, evidence).get("status")
+        state = self._look_at_container(docker_manager, bot_name, evidence)
+        status = state.get("status")
         if status in _NOT_RUNNING:
+            # A look that failed has no exit code, and the failure is in the evidence already.
+            if evidence.get("container_exit_code") == 0 and state.get("exit_code", 0) != 0:
+                exit_code = state["exit_code"]
+                logger.warning(
+                    f"Container {bot_name} exited with code 0 and shows {exit_code!r} before {next_step} — "
+                    f"state flush unconfirmed, retirement cannot be verified"
+                )
+                self._set_exit_aside(evidence)
+                evidence["process_exited_at"] = self._utc_iso()
+                evidence["container_exit_code"] = exit_code
             return False
         logger.error(f"Container {bot_name} is not known to be stopped any more ({status}), it is kept")
-        evidence["earlier_exit"] = {
-            key: evidence.pop(key)
-            for key in ("process_exited_at", "container_exit_code", "state_flushed_at", "state_flush_basis")
-            if key in evidence
-        }
+        self._set_exit_aside(evidence)
         evidence["container_kept"] = True
         evidence["failure"] = (
             f"container was not known to be stopped any more before {next_step} (status: {status}), it was kept"

@@ -128,6 +128,12 @@ class ResumeAbortReason(str, Enum):
     # source that lost its journal is a data-loss event, not a fresh first run —
     # resuming would silently drop inception accounting, so it aborts.
     PURSE_MISSING = "PURSE_MISSING"
+    # API-2.2: refusals of every deployment, with or without a resume. The bot would start without a
+    # controller that its script names: the entry is not one safe file name, the file does not exist,
+    # or the script configuration that names the controllers cannot be read.
+    CONTROLLER_CONFIG_UNSAFE = "CONTROLLER_CONFIG_UNSAFE"
+    CONTROLLER_CONFIG_MISSING = "CONTROLLER_CONFIG_MISSING"
+    SCRIPT_CONFIG_UNREADABLE = "SCRIPT_CONFIG_UNREADABLE"
 
 
 class ResumeError(Exception):
@@ -3644,12 +3650,11 @@ async def preview_resume(
         for ctrl_name in ctrl_names:
             src = bots_path / "conf" / "controllers" / ctrl_name
             if not src.is_file():
-                logger.warning(
-                    "preview_resume: template '%s' not found at '%s' — "
-                    "controller skipped in copy plan.",
-                    ctrl_name, src,
+                # The deploy refuses this, so the preview must not promise that it would succeed.
+                raise ResumeError(
+                    ResumeAbortReason.CONTROLLER_CONFIG_MISSING,
+                    f"Controller config '{ctrl_name}' was not found at '{src}'.",
                 )
-                continue
             source_text = src.read_bytes().decode("utf-8")
             staged_text, flag = stage_controller_config(source_text, controller_name=ctrl_name)
             controller_resume_flags[ctrl_name] = flag.mode

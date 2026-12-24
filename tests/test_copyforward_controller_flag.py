@@ -13,8 +13,8 @@ Phase 1 (spec §1 "The flag", §2 "Strip at staging"):
     closed via the post-strip verification.
   * ``DockerService._stage_controller_configs`` — the staging call site: writes
     the stripped copy for flagged ymls, plain byte-identical ``copy2`` for
-    non-flagged, collects ``{controller_file: mode}``, raises on an invalid flag,
-    warns-and-skips a missing source.
+    non-flagged, collects ``{controller_file: mode}``, raises on an invalid flag
+    and on a missing source.
 
 Phase 2 (spec §4 "Controller-identity resolution"):
 
@@ -424,27 +424,25 @@ class TestStageControllerConfigs:
         assert ei.value.reason == ResumeAbortReason.RESUME_FLAG_INVALID
         assert not (dst / "bad.yml").exists()
 
-    def test_missing_source_is_warned_and_skipped(self, tmp_path, caplog):
+    def test_missing_source_is_refused_and_nothing_is_staged(self, tmp_path):
+        # API-2.2: this was a warning, and the bot started without the controller.
         src = tmp_path / "src"
         dst = tmp_path / "dst"
         src.mkdir()
         dst.mkdir()
         _write(src, "present.yml", "controller_name: x\n")
 
-        with caplog.at_level(logging.WARNING, logger="services.docker_service"):
-            flags = DockerService._stage_controller_configs(
-                ["absent.yml", "present.yml"], str(src), str(dst)
+        with pytest.raises(ResumeError) as ei:
+            DockerService._stage_controller_configs(
+                ["present.yml", "absent.yml"], str(src), str(dst)
             )
 
-        # The missing controller is skipped (not in the collection, no raise);
-        # the present non-flagged one is copied and recorded off.
-        assert flags == {"present.yml": "off"}
-        assert not (dst / "absent.yml").exists()
-        # ...and the operator is WARNED, naming the absent controller and source.
-        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-        assert len(warnings) == 1
-        assert "absent.yml" in warnings[0].getMessage()
-        assert str(src) in warnings[0].getMessage()
+        assert ei.value.reason == ResumeAbortReason.CONTROLLER_CONFIG_MISSING
+        # The message names the absent controller and the folder it was looked for in.
+        assert "absent.yml" in ei.value.message
+        assert str(src) in ei.value.message
+        # The present one before it was not staged either.
+        assert list(dst.iterdir()) == []
 
     def test_mixed_batch_collects_every_controller(self, tmp_path):
         src = tmp_path / "src"
@@ -463,11 +461,10 @@ class TestStageControllerConfigs:
 
 # ---------------------------------------------------------------------------
 # CDX-R05: the deploy-staging boundary must let a RESUME_FLAG_INVALID escape.
-# The staging strip runs inside ``_stage_instance``'s try/except; the new
-# ``except ResumeError: raise`` clause sits immediately before a broad
-# ``except Exception`` that only LOGS and continues. This test drives the REAL
+# The staging strip used to run inside a try/except of ``_stage_instance`` that
+# only LOGGED other errors and continued. This test drives the REAL
 # ``_stage_instance`` (real script config + real invalid controller yml) so a
-# regression that swallows the abort (``raise`` -> ``pass``) is caught.
+# regression that swallows the abort is caught.
 # ---------------------------------------------------------------------------
 
 class TestStageInstancePropagatesInvalidFlag:

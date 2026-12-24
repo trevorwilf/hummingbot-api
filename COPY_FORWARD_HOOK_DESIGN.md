@@ -159,6 +159,7 @@ There is **no** soft/best-effort mode: any guard failure aborts the deploy befor
 | `resume_extra_paths` escapes source `data/` | Abort (containment violation) |
 | Copy I/O error | Abort before container start (no half-seeded run) |
 | Controller `resume_mode` value not `latest`/`off`, or a flagged yml that cannot be safely stripped (5a) | Abort `RESUME_FLAG_INVALID` (never guess; never let the engine-forbidden key through unstripped) |
+| Any deploy, with or without a resume: the script config cannot be read, or names a controller whose file name is unsafe or whose file is missing | Abort `SCRIPT_CONFIG_UNREADABLE` / `CONTROLLER_CONFIG_UNSAFE` / `CONTROLLER_CONFIG_MISSING` before anything is copied; the preview refuses a missing file as well |
 | Flagged controllers resolve to DIFFERENT source instances (5a) | Abort `CONTROLLER_SOURCES_DIVERGENT`; message names each controller and its winning instance; require request-level `explicit` |
 
 Every failure aborts **before** the container launches: a failed resume can never produce a silently-fresh, mis-seeded live bot. Two non-abort flag-driven outcomes (5a) also proceed to launch: a TRUE first run (no flagged controller's ledger exists anywhere → `RESUME_FIRST_RUN_FRESH_SEED` warning, no manifest) and a non-flagged controller in a flag-driven resume (`skipped_not_flagged` + warning, its ledger left behind).

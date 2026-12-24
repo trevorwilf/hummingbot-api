@@ -558,7 +558,15 @@ async def deploy_v2_controllers(
         # Set generated config on the deployment and deploy
         deployment.instance_name = unique_instance_name
         deployment.script_config = script_config_filename
-        response = await docker_manager.create_hummingbot_instance(deployment)
+        try:
+            response = await docker_manager.create_hummingbot_instance(deployment)
+        except ResumeError:
+            # A refusal comes before the instance exists, and the script config was written for it alone.
+            try:
+                fs_util.delete_file(scripts_dir, script_config_filename)
+            except OSError as e:
+                logger.warning(f"Could not remove script config {script_config_filename} of a refused deploy: {e}")
+            raise
 
         if response.get("success"):
             response["script_config_generated"] = script_config_filename
