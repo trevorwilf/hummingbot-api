@@ -116,8 +116,9 @@ class TestApplicationStartUp:
 
     @pytest.mark.asyncio
     async def test_lifespan_stops_before_any_service_when_the_core_lacks_a_requirement(self, monkeypatch):
-        """The image was built with the wrong engine: the real check, called by the real
-        main.lifespan, ends the start before the login, the database or a service exists."""
+        """The image was built with the wrong engine: the real check ends the start before the
+        login, the database or a service exists. The start is entered as the server enters it,
+        through the application, so it also fails when main.lifespan is not registered there."""
         import main
         from utils import core_compatibility
 
@@ -135,7 +136,7 @@ class TestApplicationStartUp:
         monkeypatch.setattr(main.settings.gateway, "url", "http://localhost:15888")  # no certificates to prepare
 
         with pytest.raises(RuntimeError, match="ExecutorInfo.not_a_field"):
-            async with main.lifespan(SimpleNamespace(state=SimpleNamespace())):
+            async with main.app.router.lifespan_context(main.app):
                 pytest.fail("the application started on a core that lacks a requirement")
 
         assert created.mock_calls == []
