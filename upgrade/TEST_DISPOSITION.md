@@ -97,6 +97,11 @@ rehearsal in the Linux image has run them.
 
 ## Known weaknesses, written down and not fixed
 
+- API-2.1, two operations on one bot at the same time (last review of the phase, findings R3-001, R3-003 and R3-004). A request to remove a
+  container that overlaps with the start of its retirement can pass the check and remove it before it is archived; and a retirement
+  can end as verified although one status request to the broker or one read of the purse journal failed on the way and
+  succeeded later. The owner works alone: do not remove or restart a bot while it is being archived.
+
 - API-1.3, digits beyond a float (last review of the phase, findings 001, 005, 006 and V001). Amounts and prices that differ only from about the
   17th significant digit on can be treated as equal: a recorded 0.299999999999999989 counts as a complete order of 0.3, a fill
   of 0.000000000000000006 can vanish from an order's total, and two fills **without an exchange trade id** whose prices differ
