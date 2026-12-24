@@ -43,6 +43,9 @@ API-1.1 cleared its 7 entries and added the lock file test:
 - Not in the list, but changed with the rule: `test_absent_scaffold_skips_cleanly` is now `test_absent_scaffold_fails`, and the
   test that `REQUIRED_CORE_SURFACE` is empty now checks its contents.
 
+API-1.1b changes no entry. It reduced `REQUIRED_CORE_SURFACE` to the NonKYC connector and five fields, and removed the test
+cases of the names that left the list, with the test of the constructor inspection that was only needed for them.
+
 ## What only PostgreSQL can prove
 
 - The comparison with the baseline (`database/baseline_adoption.py`) runs here on SQLite. On PostgreSQL it goes through asyncpg

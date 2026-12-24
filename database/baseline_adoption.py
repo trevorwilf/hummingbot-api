@@ -2,9 +2,10 @@
 
 ``scripts/run-migrations.sh`` runs this module before it touches the database:
 
-    python -m database.baseline_adoption
+    python -m database.baseline_adoption alembic.ini
 
-It prints ``yes`` (stamp the baseline, then upgrade) or ``no`` (upgrade only) on
+The argument is the Alembic configuration file that the stamp and the upgrade are given
+as well; without it the repository's own is used. It prints ``yes`` (stamp the baseline, then upgrade) or ``no`` (upgrade only) on
 stdout and everything meant for a reader on stderr. It exits non-zero, with no
 answer, when the database holds part of the API's schema but not all of it.
 
@@ -16,13 +17,20 @@ import os
 import sys
 from typing import Dict, Set
 
+from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine, inspect
 
 from database.migration_runner import run_online_migrations
-from database.migration_state import BASELINE_REVISION, MigrationStateError, alembic_config, resolve_database_url
+from database.migration_state import (
+    ALEMBIC_INI_PATH,
+    BASELINE_REVISION,
+    MigrationStateError,
+    alembic_config,
+    resolve_database_url,
+)
 
 VERSION_TABLE = "alembic_version"
 
@@ -93,7 +101,7 @@ def needs_baseline_stamp(connection) -> bool:
     return True
 
 
-def main() -> int:
+def main(config_file: str = str(ALEMBIC_INI_PATH)) -> int:
     if not os.environ.get("DATABASE_URL"):
         # The settings would fall back to a default database, which nobody asked to migrate.
         _log("ERROR: DATABASE_URL is not set.")
@@ -104,7 +112,7 @@ def main() -> int:
         # Not DATABASE_URL itself: the settings can override it, and alembic stamps and
         # upgrades the database that the settings name.
         run_online_migrations(
-            resolve_database_url(alembic_config()),
+            resolve_database_url(Config(config_file)),
             lambda connection: answers.append(needs_baseline_stamp(connection)),
         )
     except MigrationStateError as error:
@@ -115,4 +123,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(*sys.argv[1:]))

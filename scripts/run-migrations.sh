@@ -27,6 +27,11 @@ set -euo pipefail
 # Must match alembic/versions/0001_baseline_*.py. Kept next to that file, in the same image.
 BASELINE_REVISION="0001_baseline"
 
+# The Alembic configuration file, relative to the application folder. The check, the stamp and
+# the upgrade are all given it by name: without a name alembic takes the file an inherited
+# ALEMBIC_CONFIG points to, and could change another database than the one that was checked.
+ALEMBIC_INI="alembic.ini"
+
 log() { echo "[migrate] $*"; }
 fail() { log "ERROR: $*" >&2; exit 1; }
 
@@ -39,7 +44,7 @@ else
     || fail "application folder not found (/hummingbot-api or /app). Nothing was migrated."
 fi
 
-[ -f alembic.ini ] || fail "alembic.ini is missing in $PWD. Nothing was migrated."
+[ -f "$ALEMBIC_INI" ] || fail "$ALEMBIC_INI is missing in $PWD. Nothing was migrated."
 compgen -G "alembic/versions/*.py" > /dev/null \
   || fail "alembic/versions in $PWD is missing or holds no revision. Nothing was migrated."
 
@@ -47,19 +52,19 @@ log "alembic.ini and revisions found -- detecting database state..."
 
 # python, alembic and asyncpg come from the image's venv, which the Dockerfile puts on PATH.
 # Prints exactly "yes" or "no"; its messages go to stderr.
-if ! NEED_STAMP="$(python -m database.baseline_adoption < /dev/null)"; then
+if ! NEED_STAMP="$(python -m database.baseline_adoption "$ALEMBIC_INI" < /dev/null)"; then
   fail "database state check failed; see the message above. Is the database reachable and DATABASE_URL set correctly?"
 fi
 
 case "$NEED_STAMP" in
   yes)
     log "pre-existing schema without alembic_version -- stamping $BASELINE_REVISION for one-time adoption."
-    alembic stamp "$BASELINE_REVISION"
+    alembic -c "$ALEMBIC_INI" stamp "$BASELINE_REVISION"
     ;;
   no) ;;
   *) fail "database state check gave no clear answer. Nothing was migrated." ;;
 esac
 
-log "running: alembic upgrade head"
-alembic upgrade head
+log "running: alembic -c $ALEMBIC_INI upgrade head"
+alembic -c "$ALEMBIC_INI" upgrade head
 log "Alembic migrations applied."

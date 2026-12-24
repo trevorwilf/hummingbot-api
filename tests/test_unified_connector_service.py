@@ -114,6 +114,32 @@ class TestApplicationStartUp:
             call(mock_connector, "acct-1", "nonkyc")
         ] * 2
 
+    @pytest.mark.asyncio
+    async def test_lifespan_stops_before_any_service_when_the_core_lacks_a_requirement(self, monkeypatch):
+        """The image was built with the wrong engine: the real check, called by the real
+        main.lifespan, ends the start before the login, the database or a service exists."""
+        import main
+        from utils import core_compatibility
+
+        monkeypatch.setattr(core_compatibility, "REQUIRED_CORE_SURFACE", [
+            ("hummingbot.strategy_v2.models.executors_info:ExecutorInfo", "not_a_field", "a field this core lacks"),
+        ])
+        created = MagicMock()  # records every call of the stand-ins below
+        for name in ("BackendAPISecurity", "ETHKeyFileSecretManger", "GatewayConfigMap", "GatewayHttpClient",
+                     "AsyncDatabaseManager", "UnifiedConnectorService", "MarketDataService", "TradingService",
+                     "AccountsService", "TradingHistoryService", "GatewayAMMService", "GatewayCLMMService",
+                     "GatewaySwapService", "ExecutorService", "BotsOrchestrator", "BacktestingService",
+                     "DockerService", "GatewayService", "SelfUpgradeService", "BotArchiver", "WebSocketManager",
+                     "ExecutorWebSocketManager"):
+            monkeypatch.setattr(main, name, getattr(created, name))
+        monkeypatch.setattr(main.settings.gateway, "url", "http://localhost:15888")  # no certificates to prepare
+
+        with pytest.raises(RuntimeError, match="ExecutorInfo.not_a_field"):
+            async with main.lifespan(SimpleNamespace(state=SimpleNamespace())):
+                pytest.fail("the application started on a core that lacks a requirement")
+
+        assert created.mock_calls == []
+
 
 class TestStartConnectorNetwork:
     """A connector's five tasks are started, and its orders are polled by the API."""

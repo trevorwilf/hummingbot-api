@@ -747,6 +747,21 @@ class TestBaselineComparison:
         assert output.out == ""
         assert "table position_holds" in output.err
 
+    def test_the_command_compares_the_database_of_the_file_it_is_given(self, tmp_path, monkeypatch, capsys):
+        """The script names one file for the check, the stamp and the upgrade. Were the
+        name ignored here, the settings' database (empty: "no") would be compared."""
+        import config
+
+        url = legacy_database(tmp_path)
+        named = tmp_path / "alembic.ini"
+        named.write_text(f"[alembic]\nsqlalchemy.url = {url}\n", encoding="utf-8")
+        (tmp_path / "settings").mkdir()
+        monkeypatch.setattr(config.settings.database, "url", db_url(tmp_path / "settings"))
+        monkeypatch.setenv("DATABASE_URL", db_url(tmp_path / "settings"))
+
+        assert baseline_adoption.main(str(named)) == 0
+        assert capsys.readouterr().out == "yes\n"
+
 
 @pytest.mark.skipif(_BASH is None,
                     reason="a working bash is required to exercise the migrate shell script")
@@ -780,8 +795,8 @@ class TestMigrateScriptBehavior:
         # Stub alembic: record each invocation, one per line.
         self._write_exec(bindir / "alembic",
                          '#!/usr/bin/env bash\necho "alembic $*" >> "$ALEMBIC_LOG"\n')
-        # Stub python: drain stdin, then emit the probe's answer (or fail).
-        py = '#!/usr/bin/env bash\ncat > /dev/null\n'
+        # Stub python: name the call on stderr, drain stdin, then emit the probe's answer (or fail).
+        py = '#!/usr/bin/env bash\necho "python $*" >&2\ncat > /dev/null\n'
         py += 'echo "boom" >&2\nexit 1\n' if probe_fail else f'echo "{probe_out}"\n'
         self._write_exec(bindir / "python", py)
 
@@ -799,17 +814,18 @@ class TestMigrateScriptBehavior:
     def test_legacy_db_is_stamped_then_upgraded(self, tmp_path):
         """Probe says the schema exists but is untracked -> adopt: stamp the
         baseline, THEN upgrade to head. Order matters (a stamp after upgrade is
-        meaningless)."""
+        meaningless). All three commands are given the same configuration file."""
         proc, calls = self._run(tmp_path, probe_out="yes")
         assert proc.returncode == 0, proc.stderr
-        assert calls == [f"alembic stamp {BASELINE_REVISION}", "alembic upgrade head"]
+        assert "python -m database.baseline_adoption alembic.ini" in proc.stderr.splitlines()
+        assert calls == [f"alembic -c alembic.ini stamp {BASELINE_REVISION}", "alembic -c alembic.ini upgrade head"]
 
     def test_fresh_or_tracked_db_upgrades_without_a_stamp(self, tmp_path):
         """Probe says no adoption needed (empty DB, or already tracked) ->
         plain `upgrade head`, never a stamp."""
         proc, calls = self._run(tmp_path, probe_out="no")
         assert proc.returncode == 0, proc.stderr
-        assert calls == ["alembic upgrade head"]
+        assert calls == ["alembic -c alembic.ini upgrade head"]
 
     def test_probe_failure_aborts_before_touching_the_database(self, tmp_path):
         """If the state probe fails (DB unreachable / DATABASE_URL wrong), the
@@ -899,6 +915,27 @@ class TestMigrateScriptBehavior:
         with create_engine(target).connect() as conn:
             assert get_current_revision(conn) == get_head_revision()
         assert (other_file.read_bytes() if other_file.exists() else None) == before
+
+    def test_an_inherited_alembic_config_does_not_send_the_change_elsewhere(self, tmp_path):
+        """ALEMBIC_CONFIG names a complete configuration for another database, and alembic
+        follows it when it is given no file. The legacy database that was checked is the
+        one that has to be stamped and upgraded; the other one is never opened."""
+        url = legacy_database(tmp_path)
+        (tmp_path / "other").mkdir()
+        inherited = tmp_path / "other" / "alembic.ini"
+        inherited.write_text(
+            (REPO_ROOT / "alembic.ini").read_text(encoding="utf-8")
+            .replace("%(here)s", REPO_ROOT.as_posix())
+            .replace("sqlalchemy.url =", f"sqlalchemy.url = {db_url(tmp_path / 'other')}"),
+            encoding="utf-8")
+
+        proc = self._run_real(tmp_path, url, ALEMBIC_CONFIG=str(inherited))
+
+        assert proc.returncode == 0, proc.stderr
+        assert "stamping" in proc.stdout
+        with create_engine(url).connect() as conn:
+            assert get_current_revision(conn) == get_head_revision()
+        assert not (tmp_path / "other" / "api.db").exists()
 
 
 # ===========================================================================
