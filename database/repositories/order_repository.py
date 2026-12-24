@@ -12,6 +12,21 @@ from database.order_status import ACTIVE_ORDER_STATUSES
 logger = logging.getLogger(__name__)
 
 
+def stored_quantity(value) -> Decimal:
+    """The number that a stored quantity stands for.
+
+    Quantities are written as Decimals. Older builds wrote them as floats, and SQLite has no
+    other way: 0.1 then comes back as 0.100000000000000006, more than a fill of 0.1. A value
+    that is exactly what a float leaves in the column is read as the number the float stood
+    for. Every other value is returned as it is, so no difference is rounded away.
+    """
+    quantity = Decimal(str(value or 0))
+    as_float = float(quantity)
+    if format(as_float, ".18f") == format(quantity, ".18f"):
+        return Decimal(str(as_float))
+    return quantity
+
+
 class OrderRepository:
     # Client order ids are batched into `IN (...)` clauses of at most this size so a
     # connector with a very large book does not build an unbounded bind-parameter list.
@@ -31,11 +46,17 @@ class OrderRepository:
         await self.session.flush()  # Get the ID
         return order
 
-    async def get_order_by_client_id(self, client_order_id: str) -> Optional[Order]:
-        """Get an order by its client order ID."""
-        result = await self.session.execute(
-            select(Order).where(Order.client_order_id == client_order_id)
-        )
+    async def get_order_by_client_id(self, client_order_id: str, for_update: bool = False) -> Optional[Order]:
+        """Get an order by its client order ID.
+
+        ``for_update`` locks the row until the end of the transaction and reads it as it is
+        under the lock. Without populate_existing an order that the session has loaded before
+        would keep its old values, although another process changed the row in between.
+        """
+        query = select(Order).where(Order.client_order_id == client_order_id)
+        if for_update:
+            query = query.with_for_update().execution_options(populate_existing=True)
+        result = await self.session.execute(query)
         return result.scalar_one_or_none()
 
     async def get_orders_by_client_ids(self, client_order_ids: List[str]) -> List[Order]:
@@ -89,24 +110,22 @@ class OrderRepository:
         the lock; sqlite renders nothing — there the in-process per-order
         lock in OrdersRecorder plus sqlite's single-writer model cover it.
         """
-        result = await self.session.execute(
-            select(Order).where(Order.client_order_id == client_order_id).with_for_update()
-        )
-        order = result.scalar_one_or_none()
+        order = await self.get_order_by_client_id(client_order_id, for_update=True)
         if order:
-            prev_filled = Decimal(str(order.filled_amount or 0))
+            prev_filled = stored_quantity(order.filled_amount)
             prev_avg = (
                 Decimal(str(order.average_fill_price))
                 if order.average_fill_price is not None else Decimal(0)
             )
+            # Stays a Decimal: a float would drop a small fill of a large order.
             new_filled = prev_filled + filled_amount
-            order.filled_amount = float(new_filled)
+            order.filled_amount = new_filled
 
             # Incremental VWAP in Decimal: weight the previous average by the
             # previously filled amount and this fill by its own amount.
             if new_filled > 0:
                 new_avg = (prev_avg * prev_filled + fill_price * filled_amount) / new_filled
-                order.average_fill_price = float(new_avg)
+                order.average_fill_price = new_avg
 
             # Add to existing fees. Once the fee of one fill is unknown the total is
             # unknown too, and stays NULL: the sum of the other fills would pass for
@@ -115,14 +134,14 @@ class OrderRepository:
                 order.fee_paid = None
             elif order.fee_paid is not None or prev_filled == 0:
                 previous_fee = Decimal(str(order.fee_paid or 0))
-                order.fee_paid = float(previous_fee + fee_paid)
+                order.fee_paid = previous_fee + fee_paid
             if fee_currency:
                 order.fee_currency = fee_currency
             if exchange_order_id:
                 order.exchange_order_id = exchange_order_id
 
             # Status derives from post-fill aggregates
-            if new_filled >= Decimal(str(order.amount)):
+            if new_filled >= stored_quantity(order.amount):
                 order.status = "FILLED"
             elif new_filled > 0:
                 order.status = "PARTIALLY_FILLED"

@@ -70,6 +70,11 @@ engine. The docstring of that function quoted the line and was reworded, so that
 - The lock of the downgrade. Before it looks for rows it takes `LOCK TABLE ... IN ACCESS EXCLUSIVE MODE` on the four tables and on
   `gateway_clmm_positions`. Here only the statement and its place before the checks are tested. To be run once with a second session
   that has an uncommitted row in `request_idempotency`: the downgrade waits, and refuses after the commit.
+- The lock of a fill. `OrdersRecorder` reads the order with `FOR UPDATE` before it inserts the trade, whose foreign key takes a
+  `KEY SHARE` lock on the same row. Here only the statement and its place before the insert are tested. To be run once with two
+  processes that record two different fills of one order at the same time: the second waits, and both fills are in the total.
+- Quantities in full. SQLite stores a `Numeric` as a float, so only the Decimal that is handed over is tested here. To be read back
+  once from PostgreSQL: a fill of 0.00000001 after one of 1000000000.
 
 The nine tests of the last group depend on process control, timing or a Gateway service. They stay in the list until the
 rehearsal in the Linux image has run them.
@@ -88,10 +93,12 @@ rehearsal in the Linux image has run them.
   database tells them apart, the answer of the API does not.
 - An order that completed after a lost fill keeps its status until something asks the exchange again.
   `UnifiedConnectorService._sync_orders_to_database` only looks at the orders the connector still tracks; for one that it has let go,
-  that is the reconciliation at the next start. It settles the status, not the missing fill. Until then the order counts as active,
-  so a retirement of its account is not confirmed.
+  that is the reconciliation at the next start, also when the first status poll of that start retires the order again. It settles the
+  status, not the missing fill. Until then the order counts as active, so a retirement of its account is not confirmed. A connector
+  that is created later, for example after a change of its keys, is not reconciled before the next start.
 - `OrderRepository.update_order_fill` derives the status from the amounts. A partial fill that is recorded after the cancellation of
   its order (`OrdersRecorder._handle_order_cancelled` does not wait for fills) turns CANCELLED into PARTIALLY_FILLED. The amounts are
   right, but the order counts as active until the reconciliation at the next start.
-- `OrdersRecorder` knows a fill without an exchange trade id by order, time and amount. Two such fills of one order with the same time
-  and the same amount are taken for one. A fill with an exchange trade id, as NonKYC gives, is not affected.
+- `OrdersRecorder` knows a fill without an exchange trade id by order, time, amount and price. Two such fills of one order that agree
+  in all four cannot be told from one that is delivered twice, and are taken for one. A fill with an exchange trade id, as NonKYC
+  gives, is not affected.

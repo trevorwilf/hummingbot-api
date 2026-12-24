@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager
 
 from database import AsyncDatabaseManager, OrderRepository, TradeRepository
 from database.order_status import ORDER_SUBMITTED
+from database.repositories.order_repository import stored_quantity
 from utils.trading_pair import split_trading_pair
 
 # Initialize logger
@@ -23,8 +24,8 @@ logger = logging.getLogger(__name__)
 # asyncio tasks, so two DISTINCT fills for one order can interleave their
 # read-modify-write of the order aggregates — both read the same pre-fill
 # state and the last writer erases the other fill. Serialize per order id
-# in-process; OrderRepository.update_order_fill additionally takes a
-# SELECT ... FOR UPDATE row lock for cross-process safety on postgres.
+# in-process; the fill additionally takes a SELECT ... FOR UPDATE lock on the
+# order row for cross-process safety on postgres, before it inserts the trade.
 # The creation and the completion of an order take the same lock. It is granted
 # in the order of the events, so a fill finds the row that the creation before it
 # writes, and a completion sees the fills that were delivered before it.
@@ -147,7 +148,10 @@ class OrdersRecorder:
     def _did_fill_order(self, event_tag: int, market: ConnectorBase, event: OrderFilledEvent):
         """Handle order fill events - called by SourceInfoEventForwarder"""
         try:
-            self._create_tracked_task(self._handle_order_filled(event))
+            # Read now what the connector knows about the order: it stops tracking an
+            # order that this fill completes, possibly before the task has run.
+            order_details = self._get_order_details_from_connector(event.order_id)
+            self._create_tracked_task(self._handle_order_filled(event, order_details))
         except Exception as e:
             logger.error(f"Error in _did_fill_order: {e}")
 
@@ -208,8 +212,8 @@ class OrdersRecorder:
                     "trading_pair": event.trading_pair,
                     "trade_type": trade_type.name,
                     "order_type": event.type.name if hasattr(event, 'type') else 'UNKNOWN',
-                    "amount": float(event.amount),
-                    "price": float(event.price) if event.price else None,
+                    "amount": Decimal(str(event.amount)),
+                    "price": Decimal(str(event.price)) if event.price else None,
                     "status": "OPEN",
                     "exchange_order_id": getattr(event, 'exchange_order_id', None)
                 }
@@ -219,12 +223,15 @@ class OrdersRecorder:
         except Exception as e:
             logger.error(f"OrdersRecorder: Error recording order created: {e}")
 
-    async def _handle_order_filled(self, event: OrderFilledEvent):
-        """Handle order fill events, serialized per order id (CDX-R01)."""
-        async with _order_fill_lock(event.order_id):
-            await self._handle_order_filled_locked(event)
+    async def _handle_order_filled(self, event: OrderFilledEvent, order_details: Optional[dict] = None):
+        """Handle order fill events, serialized per order id (CDX-R01).
 
-    async def _handle_order_filled_locked(self, event: OrderFilledEvent):
+        ``order_details`` is what the connector knew about the order when it delivered the fill.
+        """
+        async with _order_fill_lock(event.order_id):
+            await self._handle_order_filled_locked(event, order_details)
+
+    async def _handle_order_filled_locked(self, event: OrderFilledEvent, order_details: Optional[dict]):
         """Record one fill: insert-first dedup, then aggregate update.
 
         Must only run under the per-order lock taken by _handle_order_filled.
@@ -285,12 +292,14 @@ class OrdersRecorder:
                     logger.error(f"Error processing order fill for {event.order_id}: {e}, skipping update")
                     return
 
-                order = await order_repo.get_order_by_client_id(event.order_id)
+                # Lock the row before the trade is inserted. The foreign key of a trade
+                # takes a weaker lock on it: two processes that both hold that one and
+                # then ask for this one would block each other.
+                order = await order_repo.get_order_by_client_id(event.order_id, for_update=True)
                 if order is None:
                     # A fill can be delivered before the creation event that normally
-                    # writes the row. The connector tracks the order already, so write
+                    # writes the row. The connector tracked the order already, so write
                     # the row from there; the creation event then finds it.
-                    order_details = self._get_order_details_from_connector(event.order_id)
                     if order_details is None:
                         logger.warning(f"Fill event for unknown order {event.order_id}; nothing recorded")
                         return
@@ -310,7 +319,7 @@ class OrdersRecorder:
                     event.timestamp) else time.time()
                 # trades.fee_paid is NOT NULL, so a trade cannot say that its fee is
                 # unknown: it gets 0 without a currency. orders.fee_paid can.
-                validated_fee = trade_fee_paid if trade_fee_paid is not None else 0
+                validated_fee = fee_paid_decimal if fee_paid_decimal is not None else 0
 
                 # Empty/whitespace exchange_trade_id maps to None so the scoped
                 # unique constraint never collides unrelated id-less fills
@@ -322,8 +331,14 @@ class OrdersRecorder:
                 if exchange_trade_id:
                     trade_id = f"{event.order_id}_{exchange_trade_id}"
                 else:
-                    # Fallback: include amount to differentiate partial fills at same timestamp
+                    # Fallback: include amount and price to differentiate partial fills at
+                    # same timestamp. Older builds left the price out: a fill that one of
+                    # them recorded keeps its id, so that a replay of it is still a duplicate.
+                    # Their price went through a float into a column with 18 decimals.
                     trade_id = f"{event.order_id}_{validated_timestamp}_{float(filled_amount)}"
+                    recorded = await trade_repo.get_trade_by_id(trade_id)
+                    if recorded is None or format(recorded.price, ".18f") != format(float(fill_price), ".18f"):
+                        trade_id = f"{trade_id}_{float(fill_price)}"
 
                 trade_data = {
                     "order_id": order.id,
@@ -334,8 +349,8 @@ class OrdersRecorder:
                     "timestamp": datetime.fromtimestamp(validated_timestamp),
                     "trading_pair": event.trading_pair,
                     "trade_type": event.trade_type.name,
-                    "amount": float(filled_amount),  # Use validated amount
-                    "price": float(fill_price),  # Use validated price
+                    "amount": filled_amount,  # Use validated amount
+                    "price": fill_price,  # Use validated price
                     "fee_paid": validated_fee,
                     "fee_currency": trade_fee_currency
                 }
@@ -391,8 +406,9 @@ class OrdersRecorder:
                         "trading_pair": in_flight_order.trading_pair,
                         "trade_type": in_flight_order.trade_type.name,
                         "order_type": in_flight_order.order_type.name,
-                        "amount": float(in_flight_order.amount),
-                        "price": float(in_flight_order.price) if in_flight_order.price else None
+                        "amount": Decimal(str(in_flight_order.amount)),
+                        "price": Decimal(str(in_flight_order.price)) if in_flight_order.price else None,
+                        "exchange_order_id": in_flight_order.exchange_order_id
                     }
         except Exception as e:
             logger.error(f"Error getting order details from connector: {e}")
@@ -536,13 +552,10 @@ class OrdersRecorder:
         """Whether the fills recorded for the order add up to its amount.
 
         filled_amount changes only together with the insert of a trade, so it is the sum
-        of the recorded fills. The amounts are stored through floats: a remainder of their
-        rounding is not a missing fill. The tolerance is the default of math.isclose, 1e-9
-        of the amount.
+        of the recorded fills. There is no tolerance: a small difference is a missing fill
+        as well. stored_quantity takes care of what floats left in rows of older builds.
         """
-        filled = Decimal(str(order.filled_amount or 0))
-        amount = Decimal(str(order.amount))
-        return filled >= amount or math.isclose(filled, amount)
+        return stored_quantity(order.filled_amount) >= stored_quantity(order.amount)
 
     async def _handle_order_completed(self, event: Any):
         """Handle order completion events.

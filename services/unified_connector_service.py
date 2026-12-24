@@ -27,7 +27,13 @@ from hummingbot.core.data_type.common import OrderType, PositionAction, TradeTyp
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 from hummingbot.core.utils.async_utils import safe_ensure_future
 
-from database.order_status import ORDER_OPEN, ORDER_PARTIALLY_FILLED, ORDER_PENDING_CANCEL, ORDER_SUBMITTED
+from database.order_status import (
+    ACTIVE_ORDER_STATUSES,
+    ORDER_OPEN,
+    ORDER_PARTIALLY_FILLED,
+    ORDER_PENDING_CANCEL,
+    ORDER_SUBMITTED,
+)
 from services.perpetual_trading_service import sync_position_mode
 from utils.file_system import fs_util
 from utils.hummingbot_api_config_adapter import HummingbotAPIConfigAdapter
@@ -85,6 +91,10 @@ class UnifiedConnectorService:
         self._orders_recorders: Dict[str, Any] = {}
         self._funding_recorders: Dict[str, Any] = {}
         self._metrics_collectors: Dict[str, TradeVolumeMetricCollector] = {}
+
+        # Orders that were loaded from the database into a new trading connector, for the
+        # reconciliation at startup: account_name:connector_name -> client_order_id -> order
+        self._loaded_orders: Dict[str, Dict[str, InFlightOrder]] = {}
 
         # Locks to prevent race conditions in connector creation
         self._connector_locks: Dict[str, asyncio.Lock] = {}
@@ -703,12 +713,14 @@ class UnifiedConnectorService:
             await sync_position_mode(connector)
             await connector._update_positions()
 
+        cache_key = f"{account_name}:{connector_name}"
+
         # Load existing orders from database
         if self.db_manager:
             await self._load_existing_orders(connector, account_name, connector_name)
+            self._loaded_orders[cache_key] = dict(connector.in_flight_orders)
 
         # Setup order and funding recorders
-        cache_key = f"{account_name}:{connector_name}"
         if self.db_manager and cache_key not in self._orders_recorders:
             from services.orders_recorder import OrdersRecorder
             orders_recorder = OrdersRecorder(self.db_manager, account_name, connector_name)
@@ -1083,7 +1095,9 @@ class UnifiedConnectorService:
 
         Must be called AFTER ``initialize_all_trading_connectors`` so that each
         connector's persisted active orders have been reloaded into
-        ``in_flight_orders``. For every tracked order we ask the exchange for its
+        ``in_flight_orders``. The connector's first status poll may have let go of such an
+        order again. If its row is still active, because a fill of it is missing, it is
+        reconciled like the tracked ones. For every order we ask the exchange for its
         real state (``_request_order_status``) and:
 
         - **Confirmed terminal** (filled/cancelled/failed) -> update the DB to the
@@ -1112,11 +1126,19 @@ class UnifiedConnectorService:
 
         for account_name, connectors in self._trading_connectors.items():
             for connector_name, connector in connectors.items():
-                if not self._supports_order_status_query(connector) or not connector.in_flight_orders:
+                if not self._supports_order_status_query(connector):
                     continue
 
+                loaded_orders = self._loaded_orders.pop(f"{account_name}:{connector_name}", {})
+                dropped_orders = {
+                    client_order_id: order for client_order_id, order in loaded_orders.items()
+                    if client_order_id not in connector.in_flight_orders
+                }
                 # Snapshot tracked orders (the set was loaded from the DB at init).
-                tracked_orders = list(connector.in_flight_orders.values())
+                tracked_orders = list(connector.in_flight_orders.values()) + list(dropped_orders.values())
+                if not tracked_orders:
+                    continue
+
                 # Orders whose real state the exchange confirmed, as (client_order_id, state).
                 # Tracking is only updated once the transaction has committed.
                 resolved_orders = []
@@ -1137,6 +1159,12 @@ class UnifiedConnectorService:
                         status_changed = False
                         for order in tracked_orders:
                             client_order_id = order.client_order_id
+                            # Orders tracked in memory but absent from the DB have no row to
+                            # correct; they are still reconciled against the exchange.
+                            db_order = db_orders_by_client_id.get(client_order_id)
+                            if client_order_id in dropped_orders and (
+                                    db_order is None or db_order.status not in ACTIVE_ORDER_STATUSES):
+                                continue  # settled by the event that ended its tracking
                             note = None
                             try:
                                 order_update = await connector._request_order_status(order)
@@ -1156,9 +1184,6 @@ class UnifiedConnectorService:
                                     continue
 
                             db_status = self._map_order_state_to_status(new_state)
-                            # Orders tracked in memory but absent from the DB have no row to
-                            # correct; they are still reconciled against the exchange.
-                            db_order = db_orders_by_client_id.get(client_order_id)
                             if db_order is not None:
                                 if db_order.status != db_status:
                                     db_order.status = db_status
@@ -1188,6 +1213,10 @@ class UnifiedConnectorService:
                         summary["reconciled_terminal"] += 1
                     else:
                         # Keep tracking so it stays cancelable via the trading endpoints.
+                        if client_order_id in dropped_orders:
+                            order = dropped_orders[client_order_id]
+                            order.current_state = new_state
+                            connector.in_flight_orders[client_order_id] = order
                         summary["still_open"] += 1
 
         logger.info(
@@ -1270,7 +1299,8 @@ class UnifiedConnectorService:
 
         return in_flight_order
 
-    def _map_order_state_to_status(self, order_state: OrderState) -> str:
+    @staticmethod
+    def _map_order_state_to_status(order_state: OrderState) -> str:
         """Map OrderState to database status string."""
         mapping = {
             OrderState.PENDING_CREATE: ORDER_SUBMITTED,

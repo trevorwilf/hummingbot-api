@@ -11,6 +11,7 @@ from starlette import status
 from starlette.responses import JSONResponse
 
 from database import AsyncDatabaseManager
+from database.order_status import ACTIVE_ORDER_STATUSES
 from database.repositories import IdempotencyRepository
 from deps import get_accounts_service, get_connector_service, get_database_manager, get_trading_history_service
 from models import (
@@ -305,6 +306,9 @@ async def get_active_orders(
 
                                 # Convert to standardized format to match orders search response
                                 standardized_order = _standardize_in_flight_order_response(order, account_name, connector_name)
+                                # A finished order stays with the connector until it is cleaned up
+                                if standardized_order["status"] not in ACTIVE_ORDER_STATUSES:
+                                    continue
                                 standardized_order["_cursor_id"] = client_order_id  # Use client_order_id as cursor
                                 all_active_orders.append(standardized_order)
 
@@ -672,25 +676,8 @@ def _standardize_in_flight_order_response(order, account_name: str, connector_na
     Returns:
         Dictionary with standardized order format
     """
-    # Map OrderState to status strings
-    from hummingbot.core.data_type.in_flight_order import OrderState
-
-    status_mapping = {
-        OrderState.PENDING_CREATE: "SUBMITTED",
-        OrderState.OPEN: "OPEN",
-        OrderState.PENDING_CANCEL: "PENDING_CANCEL",  # Cancellation in progress
-        OrderState.CANCELED: "CANCELLED",
-        OrderState.PARTIALLY_FILLED: "PARTIALLY_FILLED",
-        OrderState.FILLED: "FILLED",
-        OrderState.FAILED: "FAILED",
-        OrderState.PENDING_APPROVAL: "SUBMITTED",
-        OrderState.APPROVED: "SUBMITTED",
-        OrderState.CREATED: "SUBMITTED",
-        OrderState.COMPLETED: "FILLED",
-    }
-
-    # Get status string
-    status = status_mapping.get(order.current_state, "SUBMITTED")
+    # The same status that the synchronisation writes to the database
+    status = UnifiedConnectorService._map_order_state_to_status(order.current_state)
 
     # Convert timestamps to ISO format
     from datetime import datetime, timezone

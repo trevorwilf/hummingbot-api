@@ -62,6 +62,7 @@ def _service_with_session(session, connector, account_name="master", connector_n
     service.db_manager = MagicMock()
     service.db_manager.get_session_context = get_session_context
     service._trading_connectors = {account_name: {connector_name: connector}}
+    service._loaded_orders = {}
     return service
 
 
