@@ -65,6 +65,7 @@ from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from database import OrderRepository
 from database.models import Base, BotRun, Order
 from database.repositories.bot_run_repository import (
     REQUIRED_RETIREMENT_EVIDENCE,
@@ -514,13 +515,16 @@ class StubArchiver:
         self.archive_locally(name, instance_dir)
 
 
-def docker_container(name, image="hummingbot/hummingbot:latest", project=None):
-    """A container as docker-py shows it. Without ``image`` its image has lost its tag."""
+def docker_container(name, image="hummingbot/hummingbot:latest", project=None, by_api=True):
+    """A container as docker-py shows it. Without ``image`` its image has lost its tag. One that
+    this API created has the folders of its instance mounted, under their path on the host."""
+    mounts = [{"Type": "bind", "Source": f"/volume1/hb/bots/instances/{name}/{folder}"} for folder in ("data", "conf")]
     return SimpleNamespace(
         name=name,
         status="running",
         image=SimpleNamespace(tags=[image] if image else []),
         labels={} if project is None else {"com.docker.compose.project": project},
+        attrs={"Mounts": mounts if by_api else []},
     )
 
 
@@ -579,7 +583,7 @@ def bots_dir(tmp_path, monkeypatch):
 
 @pytest.fixture
 def bot1_folder(bots_dir):
-    """The instance folder that marks the container "bot1" as one of this API."""
+    """The instance folder that the container "bot1" runs on."""
     (bots_dir / "instances" / "bot1").mkdir()
 
 
@@ -921,14 +925,21 @@ class TestOneName:
         ("bot1", ["another"], ["another"], "manages no container"),
         ("hummingbot-bot1", ["bot1", "hummingbot-hummingbot-bot1"], ["bot1", "hummingbot-hummingbot-bot1"],
          "Several containers match"),
-        ("postgres", [docker_container("hummingbot-postgres", image="postgres:16")], [], "manages no container"),
+        ("postgres", [docker_container("hummingbot-postgres", image="postgres:16", by_api=False)], [],
+         "manages no container"),
         # Somebody started it by hand. It is in the active list, but this API did not create it.
-        ("bot1", ["bot1"], [], "manages no container"),
+        ("bot1", [docker_container("bot1", by_api=False)], [], "manages no container"),
+        # The folder of a bot that is gone stays, and something else can get its name.
+        ("bot1", [docker_container("bot1", image="postgres:16", by_api=False)], ["bot1"], "manages no container"),
+        ("bot1", [docker_container("bot1", image=None, by_api=False)], ["bot1"], "manages no container"),
+        # The removal failed after the archive. The other bot is not what this name means.
+        ("bot1", ["bot1", "hummingbot-bot1"], ["hummingbot-bot1"], "'bot1' has no folder"),
         # The label of another stack counts, whatever folder has the same name here.
         ("bot1", [docker_container("hummingbot-bot1", project="other_stack")], ["hummingbot-bot1"],
          "manages no container"),
         ("bot1", [docker_container("bot1", image=None, project="other_stack")], ["bot1"], "manages no container"),
-    ], ids=["none", "several", "not_a_bot", "no_folder", "other_stack", "other_stack_without_tag"])
+    ], ids=["none", "several", "not_a_bot", "no_folder", "old_folder_of_another_image", "old_folder_without_tag",
+            "folder_already_archived", "other_stack", "other_stack_without_tag"])
     async def test_an_unclear_name_touches_nothing(self, db, bots_dir, requested, containers, folders, reason):
         for folder in folders:
             (bots_dir / "instances" / folder).mkdir()
@@ -1005,9 +1016,89 @@ class TestOneName:
         assert "socket details" not in str(exc.value)
 
     @pytest.mark.asyncio
-    async def test_an_instance_folder_marks_a_bot_whose_image_lost_its_tag(self, db, bots_dir):
-        """That is every running bot after its image was built again under the same tag."""
-        orch = make_orchestrator(db, StubMQTT(), containers=[docker_container("bot1", image=None)])
+    async def test_a_folder_that_cannot_be_read_is_not_a_missing_one(self, db, bots_dir, monkeypatch):
+        """One error of the disk must not turn "bot1" into a request for the other bot."""
+        for name in ("bot1", "hummingbot-bot1"):
+            (bots_dir / "instances" / name).mkdir()
+        await seed_bot_run(db, bot_name="hummingbot-bot1", run_status="RUNNING")
+        mqtt, dockermgr = StubMQTT(), StubDockerManager()
+        orch = make_orchestrator(db, mqtt, containers=["bot1", "hummingbot-bot1"])
+        real_stat = os.stat
+
+        def failing_stat(path, *args, **kwargs):
+            if os.path.basename(str(path)) == "bot1":
+                raise PermissionError("private detail")
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "stat", failing_stat)
+
+        with pytest.raises(BotNameError, match="'bot1' could not be checked") as exc:
+            await orch.resolve_bot_name("bot1")
+        assert "private detail" not in str(exc.value)
+        await run_fsm(orch, dockermgr, StubArchiver())
+
+        assert (mqtt.commands, dockermgr.stop_calls, dockermgr.remove_calls) == ([], [], [])
+        assert (await fetch_run(db, "hummingbot-bot1")).retirement_evidence is None
+
+    @pytest.mark.asyncio
+    async def test_a_second_request_does_not_move_on_to_another_bot(self, db, bots_dir, monkeypatch):
+        """The archive takes the folder of "bot1" away and the removal its container, and the
+        retirement still has something to write after each. A request that comes then finds only
+        "hummingbot-bot1", which nobody asked to stop."""
+        for name in ("bot1", "hummingbot-bot1"):
+            (bots_dir / "instances" / name).mkdir()
+            await seed_bot_run(db, bot_name=name, run_status="RUNNING")
+        await seed_order(db, status="FILLED")
+        mqtt = StubMQTT()
+        orch = make_orchestrator(db, mqtt, containers=["bot1", "hummingbot-bot1"])
+
+        class RemovingDocker(StubDockerManager):
+            def remove_container(self, name, force=True):
+                del orch.docker_client.by_key[name]
+                return super().remove_container(name, force)
+
+        dockermgr = RemovingDocker()
+        seen = {}
+
+        def with_a_second_request(real_write):
+            async def write(repo_self, *args, **kwargs):
+                left = ((bots_dir / "instances" / "bot1").is_dir(), "bot1" in orch.docker_client.by_key)
+                tasks = BackgroundTasks()
+                answer = await stop_and_archive_endpoint(
+                    bot_name="bot1", background_tasks=tasks, skip_order_cancellation=True, archive_locally=True,
+                    s3_bucket=None, bots_manager=orch, docker_manager=dockermgr, bot_archiver=BotArchiver())
+                seen[left] = (answer["status"], answer["message"], len(tasks.tasks))
+                return await real_write(repo_self, *args, **kwargs)
+            return write
+
+        for method in ("update_bot_run_retirement_evidence", "finalize_bot_run_retirement"):
+            monkeypatch.setattr(BotRunRepository, method, with_a_second_request(getattr(BotRunRepository, method)))
+
+        await run_fsm(orch, dockermgr, BotArchiver())
+
+        refused = ("error", "Bot 'bot1' is already being stopped and archived.", 0)
+        assert seen == {(True, True): refused, (False, True): refused, (False, False): refused}
+        assert {bot_id for bot_id, _, _ in mqtt.commands} == {"bot1"}
+        assert (dockermgr.stop_calls, dockermgr.remove_calls) == (["bot1"], [("bot1", False)])
+        assert list(orch.active_bots) == ["hummingbot-bot1"]
+        assert (await fetch_run(db, "bot1")).retirement_status == RETIREMENT_VERIFIED
+        assert (await fetch_run(db, "hummingbot-bot1")).run_status == "RUNNING"
+
+    @pytest.mark.asyncio
+    async def test_a_bot_that_is_being_retired_still_counts_as_a_match(self, db, bots_dir):
+        """Its container is already gone. Without it the other bot would be the only match."""
+        (bots_dir / "instances" / "hummingbot-hummingbot-bot1").mkdir()
+        orch = make_orchestrator(db, StubMQTT(), containers=["hummingbot-hummingbot-bot1"])
+        orch.set_bot_stopping("bot1")
+        with pytest.raises(BotNameError, match="Several containers match"):
+            await orch.resolve_bot_name("hummingbot-bot1")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("image", [None, "registry.example/ladder:1"], ids=["no_tag", "own_name"])
+    async def test_an_instance_folder_marks_a_bot_whose_image_lost_its_tag(self, db, bots_dir, image):
+        """That is every running bot after its image was built again under the same tag. A deployment
+        may also name any other image."""
+        orch = make_orchestrator(db, StubMQTT(), containers=[docker_container("bot1", image=image)])
         with pytest.raises(BotNameError):
             await orch.resolve_bot_name("bot1")
 
@@ -1156,6 +1247,70 @@ class TestOnlyWhatIsKnown:
         assert "private detail" not in run.retirement_evidence
 
     @pytest.mark.asyncio
+    async def test_a_failed_read_of_the_orders_leaves_the_run_unverified(self, db, monkeypatch):
+        """Only the first look at the orders fails. The next one confirms that none is open, so the
+        evidence is complete, but an exception anywhere ends unverified."""
+        await seed_bot_run(db, run_status="RUNNING")
+        await seed_order(db, status="FILLED")
+        real_summary = OrderRepository.get_orders_summary
+        errors = [RuntimeError("private detail")]
+
+        async def summary(repo_self, *args, **kwargs):
+            if errors:
+                raise errors.pop()
+            return await real_summary(repo_self, *args, **kwargs)
+
+        monkeypatch.setattr(OrderRepository, "get_orders_summary", summary)
+
+        await run_fsm(make_orchestrator(db, StubMQTT()), StubDockerManager(), StubArchiver())
+
+        run = await fetch_run(db)
+        assert (run.run_status, run.deployment_status) == ("STOPPED", "ARCHIVED")
+        assert run.retirement_status == RETIREMENT_UNVERIFIED
+        ev = evidence_of(run)
+        assert ev["zero_open_orders_confirmed_at"] is not None
+        assert "missing_evidence" not in ev  # the failed read is the only reason
+        assert [failed["error"] for failed in ev["failed_reads"]] == ["RuntimeError"]
+        assert "private detail" not in run.retirement_evidence
+
+    @pytest.mark.asyncio
+    async def test_a_final_commit_without_an_answer_leaves_the_run_unverified(self, db, monkeypatch):
+        """The database commits the final write, but the answer is lost. The run is then archived, and
+        the second write has to find it all the same."""
+        run_id = await seed_bot_run(db, run_status="RUNNING")
+        await seed_order(db, status="FILLED")
+        real_context, real_finalize = db.get_session_context, BotRunRepository.finalize_bot_run_retirement
+        finalized, committed = [], []
+
+        async def finalize(repo_self, *args, **kwargs):
+            finalized.append(kwargs)
+            return await real_finalize(repo_self, *args, **kwargs)
+
+        @asynccontextmanager
+        async def context():
+            before = len(finalized)
+            async with real_context() as session:
+                yield session
+            if (before, len(finalized)) == (0, 1):
+                run = await fetch_run(db)
+                committed.append((run.deployment_status, run.retirement_status))
+                raise ConnectionError("private detail")
+
+        monkeypatch.setattr(BotRunRepository, "finalize_bot_run_retirement", finalize)
+        monkeypatch.setattr(db, "get_session_context", context)
+
+        await run_fsm(make_orchestrator(db, StubMQTT()), StubDockerManager(), StubArchiver())
+
+        assert committed == [("ARCHIVED", RETIREMENT_VERIFIED)]
+        assert len(finalized) == 2
+        run = await fetch_run(db)
+        assert (run.id, run.run_status, run.deployment_status) == (run_id, "STOPPED", "ARCHIVED")
+        assert run.retirement_status == RETIREMENT_UNVERIFIED
+        ev = evidence_of(run)
+        assert [failed["error"] for failed in ev["failed_writes"]] == ["ConnectionError"]
+        assert "private detail" not in run.retirement_evidence
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("failures, statuses", [
         (1, ("STOPPED", "ARCHIVED")),
         (2, ("RUNNING", "DEPLOYED")),
@@ -1221,7 +1376,7 @@ class TestDuringARetirement:
     @pytest.mark.asyncio
     async def test_a_failed_stop_keeps_a_running_bot_whose_image_lost_its_tag(self, db):
         """The broker is down: the stop cannot be sent, and no bot is heard on MQTT. Only Docker
-        still knows the bot, and there only its folder marks it."""
+        still knows the bot, and there only its mounts mark it."""
         await seed_bot_run(db, run_status="RUNNING")
         mqtt = StubMQTT(published=False)
         orch = make_orchestrator(db, mqtt, containers=[docker_container("bot1", image=None)])

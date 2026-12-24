@@ -108,7 +108,7 @@ class _StubOrchestrator(BotsOrchestrator):
     def _get_container(name):
         if name != BOT_NAME:
             raise NotFound(f"No such container: {name}")
-        return SimpleNamespace(name=name, labels={}, image=SimpleNamespace(tags=["hummingbot/hummingbot:latest"]))
+        return SimpleNamespace(name=name, labels={}, attrs={"Mounts": [{"Source": f"/hb/bots/instances/{name}/conf"}]})
 
     def get_bot_status(self, bot_name):
         return {"performance": {}}
@@ -154,7 +154,7 @@ def no_sleep(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def instance_folder(tmp_path, monkeypatch):
-    """What marks the container as one of this API, in the working directory."""
+    """What the container runs on, in the working directory."""
     monkeypatch.chdir(tmp_path)
     (tmp_path / "bots" / "instances" / BOT_NAME).mkdir(parents=True)
 

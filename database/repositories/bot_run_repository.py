@@ -206,6 +206,7 @@ class BotRunRepository:
         final_status: Optional[Dict[str, Any]] = None,
         error_message: Optional[str] = None,
         archived: bool = False,
+        run_id: Optional[int] = None,
     ) -> Optional[BotRun]:
         """Terminal write of the retirement state machine (CDX-005).
 
@@ -215,17 +216,25 @@ class BotRunRepository:
         (exchange-confirmed zero open orders included) carries evidence.
         Missing evidence or an error → UNVERIFIED, with the missing keys
         recorded in the persisted evidence for the operator. The same holds for
-        ``failed_writes`` in the evidence: a write of this retirement that failed.
+        ``failed_writes`` and ``failed_reads`` in the evidence: an access of this
+        retirement to the database that failed.
 
         ``archived`` sets the deployment status in the same write: the data is
         archived and the container is gone.
+
+        ``run_id`` repeats a write of which it is not known whether it was
+        committed. If it was, the run is no longer among the open ones.
         """
-        bot_run = await self._latest_open_run(bot_name)
+        if run_id is None:
+            bot_run = await self._latest_open_run(bot_name)
+        else:
+            bot_run = await self.get_bot_run_by_id(run_id)
         if not bot_run:
             return None
 
         missing = missing_retirement_evidence(evidence)
-        verified = not missing and error_message is None and not evidence.get("failed_writes")
+        failed_access = evidence.get("failed_writes") or evidence.get("failed_reads")
+        verified = not missing and error_message is None and not failed_access
 
         persisted = dict(evidence)
         if missing:

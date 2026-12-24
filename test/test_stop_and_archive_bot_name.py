@@ -57,7 +57,7 @@ class _StubOrchestrator(BotsOrchestrator):
     """Real stop_and_archive_bot and real name resolution, but no Docker/MQTT/database side effects."""
 
     def __init__(self, containers=(BOT_NAME,)):  # noqa: D107 - deliberately skips BotsOrchestrator.__init__
-        for name in containers:  # what marks a container as one of this API
+        for name in containers:  # what a container of this API runs on
             os.makedirs(os.path.join("bots", "instances", name))
         self.active_bots = {name: {"status": "running"} for name in containers}
         self.stopping_bots = set()
@@ -78,7 +78,7 @@ class _StubOrchestrator(BotsOrchestrator):
     def _get_container(self, name):
         if name not in self._containers:
             raise NotFound(f"No such container: {name}")
-        return SimpleNamespace(name=name, labels={}, image=SimpleNamespace(tags=["hummingbot/hummingbot:latest"]))
+        return SimpleNamespace(name=name, labels={}, attrs={"Mounts": [{"Source": f"/hb/bots/instances/{name}/conf"}]})
 
     def get_bot_status(self, bot_name):
         self.calls["get_bot_status"].append(bot_name)
@@ -150,11 +150,11 @@ def run_writes(monkeypatch):
             seen.append(("evidence", bot_name))
 
         async def finalize_bot_run_retirement(self, bot_name, evidence, final_status=None, error_message=None,
-                                              archived=False):
+                                              archived=False, run_id=None):
             seen.append(("finalized" if error_message is None else "finalized as an error", bot_name))
             if archived:
                 seen.append(("archived", bot_name))
-            return SimpleNamespace(run_status="STOPPED", retirement_status="VERIFIED")
+            return SimpleNamespace(id=1, run_status="STOPPED", retirement_status="VERIFIED")
 
     class _StubOrderRepo:
         def __init__(self, session):

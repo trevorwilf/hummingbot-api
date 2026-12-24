@@ -58,7 +58,7 @@ API-2.1 cleared its 24 entries. Every test keeps its name:
 
 - The 19 tests of the fork (`test_retirement_fsm`, `test_purse_harvest_honesty`, `test_purse_readmodel`) failed on two arguments
   that no longer exist. The shared helper `run_fsm` passes the one name, the stand-in for Docker answers for a container of
-  that name, and the tests give it the instance folder that marks it as one of this API, so that the real name resolution runs
+  that name, and the tests give it the instance folder that such a container has mounted, so that the real name resolution runs
   in each of them. Their assertions are unchanged.
 - The two tests of `test_stop_and_archive_bot_name.py` have stand-ins for the fork's MQTT replies, order check and evidence. They
   look at the MQTT commands where they looked at `stop_bot`, and at the final write of the retirement where they looked at
@@ -127,7 +127,18 @@ rehearsal in the Linux image has run them.
 - A retirement whose last write fails keeps the evidence of the write before it. When that write was to name the failure (the stop
   could not be sent, the container did not exit), the reason is only in the log. The run stays UNVERIFIED with its old status, and
   the bot stays in the active list. After a finished retirement the final write is tried twice; when both fail, the container is
-  gone and archived, but the run still says RUNNING or CREATED (`BotsOrchestrator._finalize_retirement`).
+  gone and archived, but the run still says RUNNING or CREATED (`BotsOrchestrator._finalize_retirement`). If the database had
+  committed the first of the two and only its answer was lost, the run says what that write said, also VERIFIED.
+- When the container cannot be removed after its archive, or the API restarts between the two, the exited container stays without an
+  instance folder. No route of the API removes it then: the retirement and the routes in `routers/docker.py` all ask for the
+  folder. The retirement names the reason. The data is in the archive; the container has to be removed with Docker itself.
+- Two bots of this API whose names differ only by the prefix `hummingbot-`: once "X" is retired and its container is gone, a request
+  for "X" means "hummingbot-X", because that is then the only match (rule of API-2.1, `BotsOrchestrator.resolve_bot_name`). A
+  request that is repeated after the end of the first retirement therefore retires the other bot. During the retirement it is refused.
+- `clean_exited_containers` in `services/docker_service.py` and the routes in `routers/docker.py` that stop, start and remove take every
+  container for one of this API whose name has a folder under `bots/instances`. The folder of a bot whose container was cleaned up
+  stays, so another container that gets the same name is taken for that bot. The active list and the retirement ask for more: the
+  container must have that folder mounted.
 - `POST /docker/remove-container` (`routers/docker.py`, `remove_container`) removes the container before it archives. When the archive
   fails, the instance folder stays, but the container's own log is gone. The retirement keeps the container in that case; its
   bot has exited and left the active list, so the retirement cannot be repeated by its route, and this route is what is left.

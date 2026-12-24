@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -145,23 +146,27 @@ class BotsOrchestrator:
         return bool(project) and project != self._compose_project
 
     @staticmethod
-    def _owns_instance_folder(container) -> bool:
-        """Whether bots/instances has a folder of the container's name: the mark of a container that
-        this API created, as for the Docker routes."""
-        try:
-            return os.path.isdir(DockerService.resolve_instance_dir(container.name))
-        except ValueError:
-            return False
+    def _runs_on_its_instance_folder(container) -> bool:
+        """Whether the conf folder of the instance of the container's own name is mounted in it: the
+        mark of a container that this API created (DockerService._run_instance_container).
+
+        A folder of that name on the disk is no such mark. It stays behind when an exited container
+        is cleaned up, and any other container can get the name later. The source of a mount is a
+        path of the host, so only its end is known here.
+        """
+        conf_folder = f"/bots/instances/{container.name}/conf"
+        mounts = container.attrs.get("Mounts") or []
+        return any((mount.get("Source") or "").replace("\\", "/").endswith(conf_folder) for mount in mounts)
 
     def _is_our_container(self, container) -> bool:
-        """True for the bot containers that belong to THIS stack, by their image or by their folder.
+        """True for the bot containers that belong to THIS stack, by their image or by their mounts.
 
-        The folder has to count as well: an image that is built again under the same tag leaves
+        The mounts have to count as well: an image that is built again under the same tag leaves
         the bots that run on the old one without a tag, and a bot that runs stays in the list.
         """
         if self._is_of_another_stack(container):
             return False
-        return self.hummingbot_containers_filter(container) or self._owns_instance_folder(container)
+        return self.hummingbot_containers_filter(container) or self._runs_on_its_instance_folder(container)
 
     async def get_active_containers(self):
         loop = asyncio.get_event_loop()
@@ -178,8 +183,12 @@ class BotsOrchestrator:
         """Whether there is a container of exactly this name, running or not, that a retirement may
         stop and remove.
 
-        That takes more than being shown in the active list: the container must own an instance
+        That takes more than being shown in the active list: the container must run on its instance
         folder. A bot that somebody started by hand has the image too, but it is not this API's.
+
+        Raises:
+            BotNameError: the container is one of this API, but its folder is gone or cannot be looked
+                at. That is not the same as no container: the name would then lead to another bot.
         """
         try:
             container = self.docker_client.containers.get(name)
@@ -187,7 +196,19 @@ class BotsOrchestrator:
             return False
         if container.name != name:
             return False  # the daemon also finds a container by its id
-        return self._owns_instance_folder(container) and not self._is_of_another_stack(container)
+        if self._is_of_another_stack(container) or not self._runs_on_its_instance_folder(container):
+            return False
+        try:
+            has_folder = stat.S_ISDIR(os.stat(DockerService.resolve_instance_dir(name)).st_mode)
+        except FileNotFoundError:
+            has_folder = False
+        except (OSError, ValueError) as e:
+            logger.error(f"Could not look at the instance folder of container '{name}': {e}")
+            raise BotNameError(f"The instance folder of container '{name}' could not be checked") from e
+        if not has_folder:
+            raise BotNameError(
+                f"Container '{name}' has no folder under bots/instances any more, its data may be archived already")
+        return True
 
     async def resolve_bot_name(self, requested_name: str) -> str:
         """The name of the bot that a caller means: the one name of its container, its folder under
@@ -198,12 +219,18 @@ class BotsOrchestrator:
         known from MQTT is not a match and does not stand in the way of one: such an entry stays in
         active_bots for a while after its bot is gone.
 
+        A bot that is being retired is returned as well. The caller has to refuse it.
+
         Raises:
-            BotNameError: none or several match, or Docker cannot be asked.
+            BotNameError: none or several match, or that cannot be told for certain.
         """
         loop = asyncio.get_running_loop()
 
         async def is_managed(name: str) -> bool:
+            # The archive takes the folder of a bot away and the removal its container, both before
+            # its retirement has ended. Until then it matches, or its name would lead to another bot.
+            if self.is_bot_stopping(name):
+                return True
             return await loop.run_in_executor(None, self._is_managed_container, name)
 
         try:
@@ -214,6 +241,8 @@ class BotsOrchestrator:
             if without_prefix and without_prefix != requested_name:
                 alternatives.append(without_prefix)
             matches = [name for name in alternatives if await is_managed(name)]
+        except BotNameError:
+            raise
         except Exception as e:
             logger.error(f"Could not look up the container of bot '{requested_name}': {e}")
             raise BotNameError(f"Docker could not be asked for the container of bot '{requested_name}'") from e
@@ -861,12 +890,13 @@ class BotsOrchestrator:
                 await BotRunRepository(session).update_bot_run_retirement_evidence(bot_name, evidence)
         except Exception as e:
             logger.error(f"Failed to persist retirement evidence for {bot_name}: {e}")
-            self._note_failed_write(evidence, e)
+            self._note_database_failure(evidence, "failed_writes", e)
 
-    def _note_failed_write(self, evidence: Dict[str, Any], error: Exception):
-        """Keep a failed write in the evidence, so that the next write stores it and the repository
-        does not verify the run. Only the type of the error: its text can contain an address."""
-        evidence.setdefault("failed_writes", []).append({"at": self._utc_iso(), "error": type(error).__name__})
+    def _note_database_failure(self, evidence: Dict[str, Any], key: str, error: Exception):
+        """Keep a failed read or write (``key``: failed_reads, failed_writes) in the evidence, so that
+        the next write stores it and the repository does not verify the run. Only the type of the
+        error: its text can contain an address."""
+        evidence.setdefault(key, []).append({"at": self._utc_iso(), "error": type(error).__name__})
 
     async def _harvest_purses(
         self, instance_dir: str, source_instance_name: str, bot_name: str,
@@ -906,17 +936,23 @@ class BotsOrchestrator:
 
         All statuses change in one transaction, with ``archived`` also the deployment
         status. A failed write is repeated once; the evidence then names the failure, so
-        the run ends UNVERIFIED. If that fails too, the row keeps its statuses."""
+        the run ends UNVERIFIED. If that fails too, the row keeps what the database has.
+
+        The second attempt goes to the same row by its id. The database may have committed
+        the first one although its answer was lost, and then the run is not open any more."""
+        run_id = None
         for _ in range(2):
             try:
                 async with self.db_manager.get_session_context() as session:
                     row = await BotRunRepository(session).finalize_bot_run_retirement(
                         bot_name, evidence, final_status=final_status, error_message=error_message,
-                        archived=archived,
+                        archived=archived, run_id=run_id,
                     )
+                    if row is not None:
+                        run_id = row.id  # before the commit, which can fail
             except Exception as e:
                 logger.error(f"Failed to finalize retirement for {bot_name}: {e}")
-                self._note_failed_write(evidence, e)
+                self._note_database_failure(evidence, "failed_writes", e)
                 continue
             if row is not None:
                 logger.info(
@@ -990,7 +1026,8 @@ class BotsOrchestrator:
         with no recorded orders at all proves nothing about the exchange
         (a disconnected recorder looks identical), so silence is never read
         as zero (fail-closed). On timeout the remaining count is recorded and
-        the stage stays unconfirmed.
+        the stage stays unconfirmed. A poll that fails is repeated like any other,
+        but it stays in the evidence, and the run is then not verified.
         """
         if not account_name:
             evidence["zero_open_orders_basis"] = "no_bot_run_row"
@@ -1004,6 +1041,7 @@ class BotsOrchestrator:
                     summary = await OrderRepository(session).get_orders_summary(account_name=account_name)
             except Exception as e:
                 logger.warning(f"Order summary poll failed for account {account_name}: {e}")
+                self._note_database_failure(evidence, "failed_reads", e)
                 summary = None
 
             if summary is not None:

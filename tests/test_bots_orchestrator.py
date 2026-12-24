@@ -122,21 +122,35 @@ class TestCrossStackScoping:
         orch = self._orchestrator("hummingbot", containers)
         assert orch._sync_get_active_containers() == ["OUR_BOT"]
 
-    def test_a_bot_whose_image_lost_its_tag_is_known_by_its_folder(self, tmp_path, monkeypatch):
-        """Every running bot loses its tag when its image is built again. The label of another
-        stack still excludes it, and a container without a folder is no bot."""
-        monkeypatch.chdir(tmp_path)
+    @pytest.mark.parametrize("host_path", ["/volume1/hb/bots/instances/{}/conf", r"E:\hb\bots\instances\{}\conf"],
+                             ids=["linux", "windows"])
+    def test_a_bot_whose_image_lost_its_tag_is_known_by_its_folder(self, host_path):
+        """Every running bot loses its tag when its image is built again. The folder of its own
+        instance is mounted in it. The label of another stack still excludes it."""
         containers = [
             self._make_container("OUR_BOT", project="hummingbot"),
             self._make_container("KRAKEN_LADDER_V1", project="hummingbot_us"),
             self._make_container("some-database", project="hummingbot"),
+            self._make_container("BOT", project="hummingbot"),
         ]
-        for container in containers:
+        for container, folder in zip(containers, ("OUR_BOT", "KRAKEN_LADDER_V1", None, "OUR_BOT")):
             container.image.tags = []
-        for name in ("OUR_BOT", "KRAKEN_LADDER_V1"):
-            (tmp_path / "bots" / "instances" / name).mkdir(parents=True)
+            container.attrs = {"Mounts": [{"Type": "volume", "Destination": "/data"}]}
+            if folder:
+                container.attrs["Mounts"].append({"Type": "bind", "Source": host_path.format(folder)})
         orch = self._orchestrator("hummingbot", containers)
         assert orch._sync_get_active_containers() == ["OUR_BOT"]
+
+    @pytest.mark.parametrize("tags", [["postgres:16"], []], ids=["another_image", "no_tag"])
+    def test_an_old_folder_does_not_make_a_bot_of_another_container(self, tmp_path, monkeypatch, tags):
+        """The cleanup of exited containers leaves their folders, and the name is free again."""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "bots" / "instances" / "OLD_BOT").mkdir(parents=True)
+        container = self._make_container("OLD_BOT")
+        container.image.tags = tags
+        container.attrs = {"Mounts": [{"Type": "bind", "Source": "/volume1/db", "Destination": "/data"}]}
+        orch = self._orchestrator("hummingbot", [container])
+        assert orch._sync_get_active_containers() == []
 
     def test_labels_access_failure_is_not_fatal(self):
         broken = self._make_container("WEIRD_BOT", project="hummingbot")
