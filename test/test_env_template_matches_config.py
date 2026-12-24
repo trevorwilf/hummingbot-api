@@ -129,9 +129,13 @@ class TestEnvTemplateMatchesConfig:
         """doctor.sh takes the login out of the same .env."""
         doctor = (REPO_ROOT / "doctor.sh").read_text(encoding="utf-8")
         active, _ = _assignments()
-        read = set(re.findall(r"\$\(env_get (\w*(?:USERNAME|PASSWORD))\)", doctor))
-        assert {"HBOT_API_USERNAME", "HBOT_API_PASSWORD", "HBOT_API_CONFIG_PASSWORD"} <= read
+        read = set(re.findall(r"\$\((?:env_get|env_or_default) (\w*(?:USERNAME|PASSWORD))\b", doctor))
+        login = {"HBOT_API_USERNAME", "HBOT_API_PASSWORD", "HBOT_API_CONFIG_PASSWORD"}
+        assert login <= read
         assert read <= set(active)
+        # A name that .env leaves out has config.py's default. tests/test_doctor.py runs the script.
+        known = _defaults_by_env_name()
+        assert dict(re.findall(r"\$\(env_or_default (\w+) (\w+)\)", doctor)) == {name: known[name] for name in login}
 
     @pytest.mark.parametrize("prefix", COMMENTED_ONLY_PREFIXES)
     def test_optional_groups_are_documented_but_not_set(self, prefix):

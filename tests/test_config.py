@@ -1,4 +1,5 @@
 """Tests for Fix 3: SecuritySettings env_prefix safety, and for the refusal of an unsafe start on the NAS."""
+import json
 import logging
 import os
 import pytest
@@ -152,6 +153,24 @@ class TestRefuseUnsafeDeployment:
         check()
         check(HBOT_API_DEBUG_MODE="true")
         check(HBOT_API_DEPLOYMENT="", HBOT_API_DEBUG_MODE="true")
+
+    @pytest.mark.parametrize("nested", ["", "elsewhere"])
+    def test_a_nested_setting_does_not_switch_the_checks_off(self, check, monkeypatch, nested):
+        """HBOT_SECURITY fills the application's settings too, and wins over the single names. Not over the NAS."""
+        from config import Settings, refuse_unsafe_deployment
+        check(**self.OWN, HBOT_API_DEPLOYMENT="nas")
+        monkeypatch.setenv("HBOT_SECURITY", json.dumps({"deployment": nested, "debug_mode": True}))
+        security = Settings(_env_file=None).security
+        assert (security.deployment, security.debug_mode) == (nested, True)
+        with pytest.raises(RuntimeError, match="HBOT_API_DEBUG_MODE"):
+            refuse_unsafe_deployment(security)
+
+    def test_a_nested_setting_can_name_the_nas(self, check, monkeypatch):
+        from config import Settings, refuse_unsafe_deployment
+        check(**self.OWN)
+        monkeypatch.setenv("HBOT_SECURITY", json.dumps({"deployment": "nas", "debug_mode": True}))
+        with pytest.raises(RuntimeError, match="HBOT_API_DEBUG_MODE"):
+            refuse_unsafe_deployment(Settings(_env_file=None).security)
 
     def test_an_unknown_deployment_is_reported(self, check, caplog):
         """A misspelt value must not look like a checked start."""

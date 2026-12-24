@@ -46,8 +46,11 @@ def client():
 
 
 @pytest.fixture
-def credentials():
-    return settings.security.username, settings.security.password
+def credentials(monkeypatch):
+    """A throwaway login, whatever login this machine has configured."""
+    monkeypatch.setattr(settings.security, "username", "own-user")
+    monkeypatch.setattr(settings.security, "password", "own-login-word")
+    return "own-user", "own-login-word"
 
 
 def _basic_header(user: str, password: str) -> dict:

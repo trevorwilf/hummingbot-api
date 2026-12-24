@@ -65,6 +65,8 @@ def _authenticate_websocket(websocket: WebSocket) -> Tuple[bool, Optional[str]]:
     Returns ``(authenticated, subprotocol)``. When credentials arrived over the subprotocol
     channel the selected subprotocol must be echoed back in ``websocket.accept()``, otherwise
     the browser fails the connection itself.
+
+    Debug mode switches the login off, here as for the HTTP routes (main.auth_user).
     """
     credentials: Optional[Tuple[str, str]] = None
     subprotocol: Optional[str] = None
@@ -81,6 +83,10 @@ def _authenticate_websocket(websocket: WebSocket) -> Tuple[bool, Optional[str]]:
         if len(offered) >= 2 and offered[0] == AUTH_SUBPROTOCOL:
             credentials = _decode_basic_credentials(offered[1])
             subprotocol = AUTH_SUBPROTOCOL
+
+    if settings.security.debug_mode:
+        logger.warning("DEBUG MODE: bypassing authentication for a websocket")
+        return True, subprotocol
 
     if credentials is None:
         return False, None

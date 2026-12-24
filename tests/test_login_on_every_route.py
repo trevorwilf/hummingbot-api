@@ -4,6 +4,7 @@ The routes are not listed here. They are walked, so a route that is added later 
 """
 import base64
 import importlib.util
+import logging
 import re
 from unittest.mock import MagicMock
 
@@ -16,8 +17,8 @@ from route_walk import WEBSOCKET, FoundRoute, answers, describe, walk_routes
 
 
 @pytest.fixture(autouse=True)
-def real_login(monkeypatch):
-    """No other test's replaced login, and empty counters before and after."""
+def real_login(monkeypatch, own_login):
+    """The real check with a throwaway login, no other test's replacement of it, and empty counters before and after."""
     monkeypatch.setattr(main.app, "dependency_overrides", {})
     main._rate_limiter._requests.clear()
     yield
@@ -28,14 +29,21 @@ def _basic(username, password):
     return {"Authorization": "Basic " + base64.b64encode(f"{username}:{password}".encode()).decode()}
 
 
+def _give_websocket_managers(app, monkeypatch):
+    for manager in ("websocket_manager", "executor_ws_manager"):
+        monkeypatch.setattr(app.state, manager, MagicMock(), raising=False)
+    app.state.websocket_manager.generate_connection_id.return_value = "conn-1"
+
+
 class TestEveryRouteNeedsTheLogin:
 
     @pytest.mark.parametrize("login", ["none", "wrong password", "wrong user", "not a login"])
-    def test_every_route_answers_401(self, login):
+    def test_every_route_answers_401(self, login, own_login):
+        username, password = own_login
         headers = {
             "none": None,
-            "wrong password": _basic(main.username, main.password + "x"),
-            "wrong user": _basic("x" + main.username, main.password),
+            "wrong password": _basic(username, "not-the-password"),
+            "wrong user": _basic("somebody-else", password),
             "not a login": {"Authorization": "Bearer 1"},
         }[login]
 
@@ -94,42 +102,63 @@ class TestEveryRouteNeedsTheLogin:
 
 class TestWithTheLogin:
 
-    def test_the_root_page_answers(self):
-        response = TestClient(main.app).get("/", auth=(main.username, main.password))
+    def test_the_root_page_answers(self, own_login):
+        response = TestClient(main.app).get("/", auth=own_login)
         assert response.status_code == 200
         assert response.json() == {"name": "Hummingbot API", "version": main.VERSION, "status": "running"}
 
     @pytest.mark.parametrize("path", ["/ws/market-data", "/ws/executors"])
-    def test_a_websocket_opens(self, path, monkeypatch):
-        for manager in ("websocket_manager", "executor_ws_manager"):
-            monkeypatch.setattr(main.app.state, manager, MagicMock(), raising=False)
-        main.app.state.websocket_manager.generate_connection_id.return_value = "conn-1"
-        with TestClient(main.app).websocket_connect(path, headers=_basic(main.username, main.password)) as websocket:
+    def test_a_websocket_opens(self, path, monkeypatch, own_login):
+        _give_websocket_managers(main.app, monkeypatch)
+        with TestClient(main.app).websocket_connect(path, headers=_basic(*own_login)) as websocket:
             assert websocket.receive_json()["type"] == "connected"
+
+
+@pytest.fixture
+def debug_app(monkeypatch):
+    """The application of main.py itself, run a second time under the setting."""
+    monkeypatch.setattr(main.settings.security, "debug_mode", True)
+    spec = importlib.util.spec_from_file_location("main_in_debug_mode", main.__file__)
+    debug_main = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(debug_main)
+    return debug_main.app
 
 
 class TestDocumentation:
     PAGES = ("/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json")
 
     @pytest.mark.parametrize("path", PAGES)
-    def test_it_is_off(self, path):
+    def test_it_is_off(self, path, own_login):
         assert main.debug_mode is False
         assert path not in {route.path for route in walk_routes(main.app)}
-        assert TestClient(main.app).get(path, auth=(main.username, main.password)).status_code == 404
+        assert TestClient(main.app).get(path, auth=own_login).status_code == 404
 
-    def test_it_is_on_in_debug_mode(self, monkeypatch):
-        """main.py itself, run a second time under the setting."""
-        monkeypatch.setattr(main.settings.security, "debug_mode", True)
-        spec = importlib.util.spec_from_file_location("main_in_debug_mode", main.__file__)
-        debug_main = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(debug_main)
-        client = TestClient(debug_main.app)
-
+    def test_it_is_on_in_debug_mode(self, debug_app):
+        client = TestClient(debug_app)
         for path in self.PAGES:
             assert client.get(path).status_code == 200, path
         assert "/trading/orders" in client.get("/openapi.json").json()["paths"]
-        # The login is off there: a wrong one opens the page.
-        assert client.get("/", auth=("nobody", "wrong")).status_code == 200
+
+
+class TestDebugMode:
+    """The login is off, for the pages and for the websockets alike."""
+
+    LOGINS = {"none": {}, "a wrong one": _basic("nobody", "wrong"), "not readable": {"Authorization": "Basic !!!not-base64"}}
+
+    @pytest.mark.parametrize("login", LOGINS)
+    def test_a_page_opens(self, debug_app, login, caplog):
+        with caplog.at_level(logging.WARNING):
+            assert TestClient(debug_app).get("/", headers=self.LOGINS[login]).status_code == 200
+        assert "bypassing authentication" in caplog.text
+
+    @pytest.mark.parametrize("path", ["/ws/market-data", "/ws/executors"])
+    @pytest.mark.parametrize("login", LOGINS)
+    def test_a_websocket_opens(self, debug_app, login, path, monkeypatch, caplog):
+        _give_websocket_managers(debug_app, monkeypatch)
+        with caplog.at_level(logging.WARNING):
+            with TestClient(debug_app).websocket_connect(path, headers=dict(self.LOGINS[login])) as websocket:
+                assert websocket.receive_json()["type"] == "connected"
+        assert "bypassing authentication" in caplog.text
 
 
 class TestStartOnTheNas:
@@ -137,17 +166,25 @@ class TestStartOnTheNas:
 
     @pytest.fixture
     def start(self, monkeypatch):
-        """Start with these settings; the step after the check ends the start."""
+        """Start with these settings. The step after the check and the warning, the look at the password file, ends it."""
         async def _start(**values):
             safe = {"deployment": "nas", "debug_mode": False, "username": "admin", "password": "own-login-word",
                     "config_password": "own-config-word"}
             for name, value in {**safe, **values}.items():
                 monkeypatch.setattr(main.settings.security, name, value)
-            monkeypatch.setattr(main, "require_core_surface", MagicMock(side_effect=RuntimeError("went on")))
+            monkeypatch.delenv("HBOT_API_DEPLOYMENT", raising=False)
+            monkeypatch.setattr(main, "require_core_surface", MagicMock())
+            monkeypatch.setattr(
+                main.BackendAPISecurity, "new_password_required", MagicMock(side_effect=RuntimeError("went on")))
             async with main.app.router.lifespan_context(main.app):
                 pytest.fail("the application started")
 
         return _start
+
+    @staticmethod
+    def _security_warnings(caplog):
+        return [(record.levelno, record.getMessage()) for record in caplog.records
+                if "SECURITY WARNING" in record.getMessage()]
 
     @pytest.mark.parametrize("values, name", [
         ({"debug_mode": True}, "HBOT_API_DEBUG_MODE"),
@@ -161,11 +198,18 @@ class TestStartOnTheNas:
         main.require_core_surface.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_a_safe_start_goes_on_with_the_default_user_name(self, start):
-        with pytest.raises(RuntimeError, match="went on"):
+    async def test_a_safe_start_goes_on_with_the_default_user_name(self, start, caplog):
+        with caplog.at_level(logging.WARNING), pytest.raises(RuntimeError, match="went on"):
             await start()
+        main.require_core_surface.assert_called_once_with()
+        (level, message), = self._security_warnings(caplog)
+        assert level == logging.WARNING
+        assert "HBOT_API_USERNAME" in message
 
     @pytest.mark.asyncio
-    async def test_elsewhere_the_defaults_only_warn(self, start):
-        with pytest.raises(RuntimeError, match="went on"):
-            await start(deployment="", debug_mode=True, password="admin", config_password="a")
+    async def test_elsewhere_the_defaults_only_warn(self, start, caplog):
+        with caplog.at_level(logging.WARNING), pytest.raises(RuntimeError, match="went on"):
+            await start(deployment="", debug_mode=True, username="own-user", password="admin", config_password="a")
+        (level, message), = self._security_warnings(caplog)
+        assert level == logging.CRITICAL
+        assert "in use for: HBOT_API_PASSWORD, HBOT_API_CONFIG_PASSWORD." in message

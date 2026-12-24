@@ -172,10 +172,10 @@ class TestFix6CorsRestricted(unittest.TestCase):
     def test_cors_not_wildcard(self):
         """allow_origins should not be just ['*']."""
         # Find the CORS middleware section
-        idx = self.source.find("CORSMiddleware")
-        if idx == -1:
-            self.skipTest("CORSMiddleware not found")
-        section = self.source[idx:idx+500]
+        idx = self.source.find("app.add_middleware(\n    CORSMiddleware,")  # not the import further up
+        self.assertNotEqual(idx, -1, "CORSMiddleware is not registered")
+        section = self.source[idx:self.source.index("\n)\n", idx)]
+        self.assertIn("allow_origins=", section)
         # Check it doesn't have allow_origins=["*"] as the only origin
         if 'allow_origins=["*"]' in section or "allow_origins=['*']" in section:
             self.fail("CORS should not use wildcard origins in production")

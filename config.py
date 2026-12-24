@@ -177,9 +177,10 @@ def refuse_unsafe_deployment(security: SecuritySettings) -> None:
     A default user name does not stop the start; warn_if_insecure_security_defaults reports it. The message names
     the settings and never their values.
     """
-    deployment = security.deployment.strip().lower()
-    if deployment != "nas":
-        if deployment:
+    # HBOT_API_DEPLOYMENT counts as it stands in the environment, also when a nested HBOT_SECURITY gave another value.
+    deployments = {value.strip().lower() for value in (security.deployment, SecuritySettings().deployment)}
+    if "nas" not in deployments:
+        if any(deployments):
             logging.warning("HBOT_API_DEPLOYMENT has an unknown value, so the checks for the NAS are off. Known: nas")
         return
 

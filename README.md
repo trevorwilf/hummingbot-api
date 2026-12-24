@@ -286,7 +286,8 @@ http://localhost:8000/docs and the schema exist only while `HBOT_API_DEBUG_MODE=
 the login off, so use it on your own machine only.
 
 Requests are limited for each address and minute: 120 for each route, whatever ids its path names, 30 for placing
-orders and 30 for cancelling them. Beyond that the answer is `429`.
+orders (`POST /trading/orders` and `POST /executors/` together) and 30 for cancelling them. Beyond that the answer
+is `429`.
 
 ### Idempotent order placement
 

@@ -107,8 +107,21 @@ if debug_mode:
     logging.warning("  DO NOT run this in production!")
     logging.warning("=" * 60)
 
+
 # Security setup
-security = HTTPBasic()
+class _Login(HTTPBasic):
+    """FastAPI's Basic login. Debug mode switches the login off, so there a request without a readable one goes on too."""
+
+    async def __call__(self, request: Request) -> HTTPBasicCredentials:
+        try:
+            return await super().__call__(request)
+        except HTTPException:
+            if not debug_mode:
+                raise
+            return HTTPBasicCredentials(username="", password="")  # auth_user lets it pass, with its warning
+
+
+security = _Login(scheme_name="HTTPBasic")
 
 
 @asynccontextmanager
@@ -483,8 +496,10 @@ class SimpleRateLimiter:
 _rate_limiter = SimpleRateLimiter(default_rpm=120, trading_rpm=30)
 
 # All placing of orders counts together, and so does all cancelling, whichever account, connector or order it names.
+# A new executor places its orders from this process, so it is counted with them.
 _ORDER_COUNTERS = {
     ("POST", "/trading/orders"): "place orders",
+    ("POST", "/executors/"): "place orders",
     ("POST", "/trading/{account_name}/{connector_name}/orders/{client_order_id}/cancel"): "cancel orders",
 }
 

@@ -97,6 +97,16 @@ env_get() {
     printf '%s' "$line"
 }
 
+# A setting as the API works with it: KEY from .env, or the DEFAULT of config.py
+# when .env does not name the key at all. An empty value stays empty.
+env_or_default() {
+    if grep -qE "^[[:space:]]*(export[[:space:]]+)?${1}[[:space:]]*=" .env 2>/dev/null; then
+        env_get "$1"
+    else
+        printf '%s' "$2"
+    fi
+}
+
 has_cmd() { command -v "$1" >/dev/null 2>&1; }
 
 container_running() {
@@ -190,9 +200,9 @@ else
     ENV_OK=true
     row ok ".env" "present"
 
-    HB_USERNAME="$(env_get HBOT_API_USERNAME)"
-    HB_PASSWORD="$(env_get HBOT_API_PASSWORD)"
-    HB_CONFIG_PASSWORD="$(env_get HBOT_API_CONFIG_PASSWORD)"
+    HB_USERNAME="$(env_or_default HBOT_API_USERNAME admin)"
+    HB_PASSWORD="$(env_or_default HBOT_API_PASSWORD admin)"
+    HB_CONFIG_PASSWORD="$(env_or_default HBOT_API_CONFIG_PASSWORD a)"
     TS_ENABLED="$(env_get TAILSCALE_ENABLED)"
     TS_HOSTNAME="$(env_get TAILSCALE_HOSTNAME)"
     BIND_HOST="$(env_get API_BIND)"
@@ -201,9 +211,10 @@ else
 
     # Credentials that used to be shipped as defaults. This API can place
     # orders and read balances; a guessable password is the whole attack.
+    # "a" is config.py's default for the config password.
     weak_credential() {
         case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
-            ""|admin|password|changeme|hummingbot|test|admin123) return 0 ;;
+            ""|a|admin|password|changeme|hummingbot|test|admin123) return 0 ;;
             *) return 1 ;;
         esac
     }
@@ -216,7 +227,7 @@ else
         if [ -z "$value" ]; then
             row fail "$key" "empty — set it in .env, then \`make deploy\` to apply"
         elif weak_credential "$value"; then
-            row "$weak_state" "$key" "set to a well-known default — anyone scanning for this API will try it first. Change it in .env, then \`make deploy\`"
+            row "$weak_state" "$key" "has a well-known default value (set in .env, or not named there at all) — anyone scanning for this API will try it first. Change it in .env, then \`make deploy\`"
         elif [ "${#value}" -lt 12 ] && [ "$key" != "HBOT_API_USERNAME" ]; then
             row warn "$key" "shorter than 12 characters — fine on a laptop, weak on anything with a public IP"
         else

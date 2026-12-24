@@ -89,6 +89,11 @@ API-2.3 cleared its 5 entries:
   an API set up with it would have run with the default passwords. `doctor.sh` read the same names and is corrected with it.
 - Not in the list, but changed with the rule: `test_health_no_auth_required` is now `test_health_requires_the_login`, and
   `test_health_returns_components` logs in.
+- `test_cors_not_wildcard` looked at the import of the CORS middleware and could not fail. It looks at its registration, and
+  `tests/test_cors_of_the_application.py` asks the application itself.
+- The tests of the login set a throwaway one (`own_login` in `tests/conftest.py`), and those of `test_websocket_auth_channels.py` do
+  the same. They used the login that the machine has configured.
+- `tests/test_doctor.py` runs `doctor.sh` and needs a working bash, like the tests of the migration script.
 - The four purse endpoints of `test_purse_readmodel` were never broken. They failed with the application that `tests/test_auth.py` had
   loaded under replaced settings (above).
 
@@ -119,11 +124,10 @@ rehearsal in the Linux image has run them.
 
 ## Known weaknesses, written down and not fixed
 
-- Debug mode (`main.py`, `auth_user`) accepts any user name and password, but a request without any is still answered with 401 by
-  FastAPI's `HTTPBasic`, and the websockets (`routers/websocket.py`) ask for the real login in debug mode too. API-2.3 left both as they
-  were. The log line at the start says that no login is needed, which is more than is true.
-- An executor (`POST /executors/`) places and cancels orders of its own. Its routes count as ordinary ones, 120 a minute each
-  (`main.py`, `_ORDER_COUNTERS`); only the two order routes of `routers/trading.py` have the lower limit.
+- The rate limiter (`main.py`, `_ORDER_COUNTERS`) counts a new executor as placing an order, but the stop of one
+  (`POST /executors/{executor_id}/stop`) as an ordinary request, 120 a minute, although it cancels what the executor has open. It also
+  ends the executor, and a stop that is refused leaves it trading. The swaps of the Gateway (`routers/gateway_swap.py`) count as
+  ordinary requests too; the Gateway is retired in the owner's stack.
 
 - API-2.1, two operations on one bot at the same time (last review of the phase, findings R3-001, R3-003 and R3-004). A request to remove a
   container that overlaps with the start of its retirement can pass the check and remove it before it is archived; and a retirement
