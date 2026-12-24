@@ -86,6 +86,9 @@ API-2.1 cleared its 24 entries. Every test keeps its name:
 - The lock of a fill. `OrdersRecorder` reads the order with `FOR UPDATE` before it inserts the trade, whose foreign key takes a
   `KEY SHARE` lock on the same row. Here only the statement and its place before the insert are tested. To be run once with two
   processes that record two different fills of one order at the same time: the second waits, and both fills are in the total.
+- The second attempt of a retirement's final write (`BotRunRepository.finalize_bot_run_retirement`) while the first is still being
+  committed. Its update waits for the lock of the first and then wins, because it writes the retirement status in any case. Here the
+  first is put between the read and the write of the second on one connection. To be run once with two sessions.
 - Quantities in full. SQLite stores a `Numeric` as a float, so only the Decimal that is handed over is tested here. To be read back
   once from PostgreSQL: a fill of 0.00000001 after one of 1000000000.
 
@@ -137,8 +140,12 @@ rehearsal in the Linux image has run them.
   request that is repeated after the end of the first retirement therefore retires the other bot. During the retirement it is refused.
 - `clean_exited_containers` in `services/docker_service.py` and the routes in `routers/docker.py` that stop, start and remove take every
   container for one of this API whose name has a folder under `bots/instances`. The folder of a bot whose container was cleaned up
-  stays, so another container that gets the same name is taken for that bot. The active list and the retirement ask for more: the
-  container must have that folder mounted.
+  stays, so another container that gets the same name is taken for that bot. The retirement asks for more: the container must have
+  that folder mounted from the host path that `BOTS_PATH` gives. So a bot that was deployed with another `BOTS_PATH` cannot be
+  retired by its route, nor can one on Docker Desktop when that reports the host path in another form. The refusal touches nothing.
+- A container that is started again with Docker itself between the bot's confirmation of the stop and its exit: the exit of the new
+  process is taken for that of the confirmed one (`BotsOrchestrator.stop_and_archive_bot`, steps 3 to 5). The API refuses such a start
+  while the retirement runs, and a start after the exit is noticed. The rest belongs to the confirmation of the stop (API-3).
 - `POST /docker/remove-container` (`routers/docker.py`, `remove_container`) removes the container before it archives. When the archive
   fails, the instance folder stays, but the container's own log is gone. The retirement keeps the container in that case; its
   bot has exited and left the active list, so the retirement cannot be repeated by its route, and this route is what is left.

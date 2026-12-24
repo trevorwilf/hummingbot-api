@@ -78,7 +78,9 @@ class _StubOrchestrator(BotsOrchestrator):
     def _get_container(self, name):
         if name not in self._containers:
             raise NotFound(f"No such container: {name}")
-        return SimpleNamespace(name=name, labels={}, attrs={"Mounts": [{"Source": f"/hb/bots/instances/{name}/conf"}]})
+        conf = {"Source": os.path.abspath(os.path.join("bots", "instances", name, "conf")),
+                "Destination": "/home/hummingbot/conf"}
+        return SimpleNamespace(name=name, labels={}, attrs={"Mounts": [conf]})
 
     def get_bot_status(self, bot_name):
         self.calls["get_bot_status"].append(bot_name)
@@ -120,8 +122,9 @@ class _StubArchiver:
 
 @pytest.fixture(autouse=True)
 def own_working_directory(tmp_path, monkeypatch):
-    """The API finds bots/instances in its working directory."""
+    """The API finds bots/instances in its working directory, and here so does Docker."""
     monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("BOTS_PATH", raising=False)
 
 
 @pytest.fixture
@@ -189,7 +192,7 @@ async def test_every_step_uses_the_bot_name_verbatim(no_sleep, run_writes):
     assert orch.mqtt_manager.commands == [(BOT_NAME, "stop"), (BOT_NAME, "status")]
     # Steps 5 and 7: container identity
     assert docker_manager.stopped == [BOT_NAME]
-    assert docker_manager.status_checked == [BOT_NAME]
+    assert docker_manager.status_checked == [BOT_NAME, BOT_NAME]  # it exited, and it is still stopped at the archive
     assert docker_manager.removed == [(BOT_NAME, False)]
     # Step 5.5: the purse journal is read from the instance directory, before the archive
     assert orch.calls["harvest_purses"] == [(instance_dir, BOT_NAME, BOT_NAME)]

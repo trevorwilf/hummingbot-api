@@ -1,9 +1,10 @@
 import os
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 
-from deps import get_bot_archiver, get_docker_service
+from deps import get_bot_archiver, get_bots_orchestrator, get_docker_service
 from models import DockerImage
+from services.bots_orchestrator import BotsOrchestrator
 from services.docker_service import DockerService
 from utils.bot_archiver import BotArchiver
 
@@ -35,6 +36,30 @@ def _require_api_managed_container(container_name: str) -> str:
                    f"'{container_name}' has no instance directory at '{instance_dir}'."
         )
     return instance_dir
+
+
+async def refuse_during_retirement(
+    request: Request, bots_manager: BotsOrchestrator = Depends(get_bots_orchestrator)
+) -> None:
+    """Pre-flight guard for routes that would undo a stop-and-archive that is still running.
+
+    A start brings the bot back after the retirement saw it exit, and the retirement would then
+    archive the folder of a bot that trades. A removal takes the container and its own log away
+    before the archive has succeeded. The cleanup names no container but removes every exited
+    one, so it is refused while any bot is being retired.
+
+    The stop route stays open: it is the owner's way to end a bot at once.
+    """
+    container_name = request.path_params.get("container_name")
+    if container_name is None:
+        retiring = sorted(bots_manager.stopping_bots)
+    else:
+        retiring = [container_name] if bots_manager.is_bot_stopping(container_name) else []
+    if retiring:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Being stopped and archived: {', '.join(retiring)}. Try again when that has ended.",
+        )
 
 
 def _or_http_error(result):
@@ -126,7 +151,7 @@ async def exited_containers(name_filter: str = None, docker_service: DockerServi
     return _or_http_error(docker_service.get_exited_containers(name_filter))
 
 
-@router.post("/clean-exited-containers")
+@router.post("/clean-exited-containers", dependencies=[Depends(refuse_during_retirement)])
 async def clean_exited_containers(docker_service: DockerService = Depends(get_docker_service)):
     """
     Remove this API's own exited bot containers to free up space.
@@ -141,12 +166,13 @@ async def clean_exited_containers(docker_service: DockerService = Depends(get_do
         {"success": true, "message": ...} once this API's exited bot containers are removed
 
     Raises:
+        HTTPException: 409 while a bot is being stopped and archived
         HTTPException: 502 if the Docker daemon refused or could not be reached
     """
     return _or_http_error(docker_service.clean_exited_containers())
 
 
-@router.post("/remove-container/{container_name}")
+@router.post("/remove-container/{container_name}", dependencies=[Depends(refuse_during_retirement)])
 async def remove_container(
     container_name: str,
     archive_locally: bool = True,
@@ -173,6 +199,7 @@ async def remove_container(
 
     Raises:
         HTTPException: 400 if the container is not a bot managed by this API
+        HTTPException: 409 while its bot is being stopped and archived
         HTTPException: 500 if archiving fails
     """
     instance_dir = _require_api_managed_container(container_name)
@@ -220,7 +247,7 @@ async def stop_container(container_name: str, docker_service: DockerService = De
     return _or_http_error(docker_service.stop_container(container_name))
 
 
-@router.post("/start-container/{container_name}")
+@router.post("/start-container/{container_name}", dependencies=[Depends(refuse_during_retirement)])
 async def start_container(container_name: str, docker_service: DockerService = Depends(get_docker_service)):
     """
     Start a stopped Docker container created by this API.
@@ -238,6 +265,7 @@ async def start_container(container_name: str, docker_service: DockerService = D
     Raises:
         HTTPException: 400 if the container is not a bot managed by this API
         HTTPException: 404 if no container by that name exists
+        HTTPException: 409 while its bot is being stopped and archived
         HTTPException: 502 if the Docker daemon refused or could not be reached
     """
     _require_api_managed_container(container_name)

@@ -16,6 +16,7 @@ an error any more. They read the row from a real database.
 Run with: pytest test/test_stop_and_archive_failure_paths.py -v
 """
 import json
+import os
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
@@ -108,7 +109,9 @@ class _StubOrchestrator(BotsOrchestrator):
     def _get_container(name):
         if name != BOT_NAME:
             raise NotFound(f"No such container: {name}")
-        return SimpleNamespace(name=name, labels={}, attrs={"Mounts": [{"Source": f"/hb/bots/instances/{name}/conf"}]})
+        conf = {"Source": os.path.abspath(os.path.join("bots", "instances", name, "conf")),
+                "Destination": "/home/hummingbot/conf"}
+        return SimpleNamespace(name=name, labels={}, attrs={"Mounts": [conf]})
 
     def get_bot_status(self, bot_name):
         return {"performance": {}}
@@ -156,6 +159,7 @@ def no_sleep(monkeypatch):
 def instance_folder(tmp_path, monkeypatch):
     """What the container runs on, in the working directory."""
     monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("BOTS_PATH", raising=False)
     (tmp_path / "bots" / "instances" / BOT_NAME).mkdir(parents=True)
 
 

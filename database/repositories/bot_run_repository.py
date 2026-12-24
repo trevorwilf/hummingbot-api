@@ -4,6 +4,7 @@ from typing import Any, Dict, List, Optional
 
 from sqlalchemy import and_, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 
 from database.models import BotRun
 
@@ -68,6 +69,11 @@ REQUIRED_RETIREMENT_EVIDENCE = (
     "process_exited_at",
     "archived_at",
 )
+
+# Evidence keys that list what failed during the retirement: a write to or a read from the
+# database, a call to Docker. A later attempt may have succeeded and completed the evidence
+# above, but an exception anywhere ends the retirement UNVERIFIED.
+RETIREMENT_FAILURES = ("failed_writes", "failed_reads", "failed_docker_calls")
 
 
 def missing_retirement_evidence(evidence: Dict[str, Any]) -> List[str]:
@@ -216,8 +222,7 @@ class BotRunRepository:
         (exchange-confirmed zero open orders included) carries evidence.
         Missing evidence or an error → UNVERIFIED, with the missing keys
         recorded in the persisted evidence for the operator. The same holds for
-        ``failed_writes`` and ``failed_reads`` in the evidence: an access of this
-        retirement to the database that failed.
+        evidence with one of the RETIREMENT_FAILURES.
 
         ``archived`` sets the deployment status in the same write: the data is
         archived and the container is gone.
@@ -233,8 +238,8 @@ class BotRunRepository:
             return None
 
         missing = missing_retirement_evidence(evidence)
-        failed_access = evidence.get("failed_writes") or evidence.get("failed_reads")
-        verified = not missing and error_message is None and not failed_access
+        failed = any(evidence.get(key) for key in RETIREMENT_FAILURES)
+        verified = not missing and error_message is None and not failed
 
         persisted = dict(evidence)
         if missing:
@@ -249,6 +254,9 @@ class BotRunRepository:
         bot_run.error_message = error_message
         bot_run.retirement_evidence = json.dumps(persisted)
         bot_run.retirement_status = RETIREMENT_VERIFIED if verified else RETIREMENT_UNVERIFIED
+        # Write the status also when it is the one that was read above. The write that ``run_id``
+        # repeats may be committed after that read, and its VERIFIED would stay next to this evidence.
+        flag_modified(bot_run, "retirement_status")
         await self.session.flush()
         await self.session.refresh(bot_run)
         return bot_run

@@ -66,10 +66,11 @@ from database.repositories.bot_run_repository import (
     RETIREMENT_UNVERIFIED,
     RETIREMENT_VERIFIED,
 )
-from test_retirement_fsm import (
+from test_retirement_fsm import (  # noqa: F401
     FAST,
     StubMQTT,
     fetch_run,
+    host_bots_path,
     make_orchestrator,
     run_fsm,
     seed_bot_run,

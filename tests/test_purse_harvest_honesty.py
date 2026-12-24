@@ -68,9 +68,10 @@ from test_purse_readmodel import (  # noqa: F401
     db,
     history,
 )
-from test_retirement_fsm import (
+from test_retirement_fsm import (  # noqa: F401
     StubDockerManager,
     StubMQTT,
+    host_bots_path,
     make_orchestrator,
     run_fsm,
     seed_bot_run,

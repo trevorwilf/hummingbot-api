@@ -36,6 +36,12 @@ _NO_STRATEGY_RUNNING = "no strategy is currently running"
 # The prefix by which the container name of an older deployment can differ from the name a caller gives.
 LEGACY_CONTAINER_PREFIX = "hummingbot-"
 
+# Where a bot finds the conf folder of its instance (DockerService._run_instance_container mounts it there).
+BOT_CONF_FOLDER = "/home/hummingbot/conf"
+
+# What Docker says of a container in which no bot runs. "not_found" is the answer of DockerService.
+_NOT_RUNNING = ("exited", "dead", "removing", "not_found")
+
 
 class BotNameError(Exception):
     """A name does not lead to exactly one bot container of this API. The message says why."""
@@ -147,16 +153,21 @@ class BotsOrchestrator:
 
     @staticmethod
     def _runs_on_its_instance_folder(container) -> bool:
-        """Whether the conf folder of the instance of the container's own name is mounted in it: the
-        mark of a container that this API created (DockerService._run_instance_container).
+        """Whether the bot in the container runs on the conf folder that this installation has for the
+        instance of the container's own name: the mark of a container that this API created.
 
         A folder of that name on the disk is no such mark. It stays behind when an exited container
-        is cleaned up, and any other container can get the name later. The source of a mount is a
-        path of the host, so only its end is known here.
+        is cleaned up, and any other container can get the name later. The daemon is shared, and
+        another installation can have an instance of the same name in its own bots folder. So the
+        whole path on the host counts, built as DockerService._run_instance_container builds it.
         """
-        conf_folder = f"/bots/instances/{container.name}/conf"
-        mounts = container.attrs.get("Mounts") or []
-        return any((mount.get("Source") or "").replace("\\", "/").endswith(conf_folder) for mount in mounts)
+        bots_path = os.environ.get("BOTS_PATH", os.getcwd())
+        conf_folder = os.path.abspath(os.path.join(bots_path, "bots", "instances", container.name, "conf"))
+        return any(
+            mount.get("Destination") == BOT_CONF_FOLDER
+            and os.path.normcase(os.path.normpath(mount.get("Source") or "")) == os.path.normcase(conf_folder)
+            for mount in container.attrs.get("Mounts") or []
+        )
 
     def _is_our_container(self, container) -> bool:
         """True for the bot containers that belong to THIS stack, by their image or by their mounts.
@@ -898,6 +909,50 @@ class BotsOrchestrator:
         error: its text can contain an address."""
         evidence.setdefault(key, []).append({"at": self._utc_iso(), "error": type(error).__name__})
 
+    def _note_docker_failure(self, evidence: Dict[str, Any], call: str, result: Any):
+        """The same for a call to Docker. DockerService does not raise: it catches the exception of the
+        daemon and answers with the kind of the failure."""
+        if isinstance(result, dict) and result.get("success") is False:
+            evidence.setdefault("failed_docker_calls", []).append(
+                {"at": self._utc_iso(), "call": call, "error": result.get("error")})
+
+    def _look_at_container(
+        self, docker_manager: DockerService, bot_name: str, evidence: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """The state of the bot's container. When the look fails, the status is the kind of the failure."""
+        result = docker_manager.get_container_status(bot_name)
+        if result.get("success"):
+            return result.get("state", {})
+        self._note_docker_failure(evidence, "get_container_status", result)
+        return {"status": result.get("error")}
+
+    async def _exit_no_longer_holds(
+        self, docker_manager: DockerService, bot_name: str, evidence: Dict[str, Any], next_step: str
+    ) -> bool:
+        """Look at the container once more before a step that takes something away from it for good.
+
+        This API starts no container whose bot is being retired (routers/docker.py), but Docker itself
+        does when it is asked. The exit that was seen is then the end of an earlier process and says
+        nothing about the bot that may trade now. So the retirement ends like one whose container never
+        exited: nothing more is touched, the run keeps its status, and the bot stays in active_bots.
+
+        Nothing is awaited between a look that finds the container stopped and the return."""
+        status = self._look_at_container(docker_manager, bot_name, evidence).get("status")
+        if status in _NOT_RUNNING:
+            return False
+        logger.error(f"Container {bot_name} is not known to be stopped any more ({status}), it is kept")
+        evidence["earlier_exit"] = {
+            key: evidence.pop(key)
+            for key in ("process_exited_at", "container_exit_code", "state_flushed_at", "state_flush_basis")
+            if key in evidence
+        }
+        evidence["container_kept"] = True
+        evidence["failure"] = (
+            f"container was not known to be stopped any more before {next_step} (status: {status}), it was kept"
+        )
+        await self._persist_retirement_evidence(bot_name, evidence)
+        return True
+
     async def _harvest_purses(
         self, instance_dir: str, source_instance_name: str, bot_name: str,
         final_status: Optional[Dict] = None,
@@ -1103,7 +1158,8 @@ class BotsOrchestrator:
         or ERROR only after the container has actually exited — never before
         the stop is even requested (the old code wrote STOPPED first). Until
         then a failure is stored in the evidence, the run status stays, and the
-        bot stays in active_bots: it may still trade.
+        bot stays in active_bots: it may still trade. The same holds when the
+        container does not stay stopped until it is archived and removed.
 
         The name is resolved once (see resolve_bot_name), and every step below
         uses the result. The route has done that to answer its caller: it passes
@@ -1248,11 +1304,10 @@ class BotsOrchestrator:
 
             for i in range(max_retries):
                 logger.info(f"Attempting to stop container {bot_name} (attempt {i+1}/{max_retries})")
-                docker_manager.stop_container(bot_name)
+                self._note_docker_failure(evidence, "stop_container", docker_manager.stop_container(bot_name))
 
                 # Check if container is already stopped
-                container_status = docker_manager.get_container_status(bot_name)
-                state = container_status.get("state", {}) if container_status.get("success") else {}
+                state = self._look_at_container(docker_manager, bot_name, evidence)
                 if state.get("status") == "exited":
                     container_stopped = True
                     exit_code = state.get("exit_code")
@@ -1308,7 +1363,10 @@ class BotsOrchestrator:
                 evidence["purse_snapshots"] = purse_outcomes
                 await self._persist_retirement_evidence(bot_name, evidence)
 
-            # Step 6: Archive the bot data
+            # Step 6: Archive the bot data, unless the container was started again since
+            # its exit: the archive would take the folder away from a bot that runs.
+            if await self._exit_no_longer_holds(docker_manager, bot_name, evidence, "the archive"):
+                return
             logger.info(f"Archiving bot data from {instance_dir}")
 
             try:
@@ -1340,6 +1398,10 @@ class BotsOrchestrator:
             remove_response = docker_manager.remove_container(bot_name, force=False)
 
             if not remove_response.get("success"):
+                self._note_docker_failure(evidence, "remove_container", remove_response)
+                # Docker refuses this for a container that runs, and force would kill the bot in it.
+                if await self._exit_no_longer_holds(docker_manager, bot_name, evidence, "its removal"):
+                    return
                 # If graceful remove fails, try force remove
                 logging.warning("Graceful container removal failed, attempting force removal")
                 remove_response = docker_manager.remove_container(bot_name, force=True)

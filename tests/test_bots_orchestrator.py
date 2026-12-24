@@ -1,4 +1,6 @@
 """Tests for Fix 5: BotsOrchestrator container filter."""
+import os
+
 import pytest
 from unittest.mock import MagicMock
 from services.bots_orchestrator import BotsOrchestrator
@@ -122,22 +124,33 @@ class TestCrossStackScoping:
         orch = self._orchestrator("hummingbot", containers)
         assert orch._sync_get_active_containers() == ["OUR_BOT"]
 
-    @pytest.mark.parametrize("host_path", ["/volume1/hb/bots/instances/{}/conf", r"E:\hb\bots\instances\{}\conf"],
-                             ids=["linux", "windows"])
-    def test_a_bot_whose_image_lost_its_tag_is_known_by_its_folder(self, host_path):
-        """Every running bot loses its tag when its image is built again. The folder of its own
-        instance is mounted in it. The label of another stack still excludes it."""
+    @pytest.mark.parametrize("bots_path_is_set", [True, False], ids=["bots_path", "working_directory"])
+    def test_a_bot_whose_image_lost_its_tag_is_known_by_its_folder(self, tmp_path, monkeypatch, bots_path_is_set):
+        """Every running bot loses its tag when its image is built again. The folder that this API has
+        for its own instance is mounted in it. The label of another stack still excludes it, and so
+        does the folder of an instance of the same name in another installation."""
+        host = os.path.abspath("/volume1/hb") if bots_path_is_set else str(tmp_path)
+        monkeypatch.chdir(tmp_path)
+        if bots_path_is_set:
+            monkeypatch.setenv("BOTS_PATH", host)
+        else:
+            monkeypatch.delenv("BOTS_PATH", raising=False)
         containers = [
             self._make_container("OUR_BOT", project="hummingbot"),
             self._make_container("KRAKEN_LADDER_V1", project="hummingbot_us"),
             self._make_container("some-database", project="hummingbot"),
             self._make_container("BOT", project="hummingbot"),
+            self._make_container("THEIR_BOT"),
         ]
-        for container, folder in zip(containers, ("OUR_BOT", "KRAKEN_LADDER_V1", None, "OUR_BOT")):
+        folders = [(host, "OUR_BOT"), (host, "KRAKEN_LADDER_V1"), None, (host, "OUR_BOT"),
+                   (os.path.abspath("/volume2/hb"), "THEIR_BOT")]
+        for container, folder in zip(containers, folders):
             container.image.tags = []
             container.attrs = {"Mounts": [{"Type": "volume", "Destination": "/data"}]}
             if folder:
-                container.attrs["Mounts"].append({"Type": "bind", "Source": host_path.format(folder)})
+                container.attrs["Mounts"].append({
+                    "Type": "bind", "Destination": "/home/hummingbot/conf",
+                    "Source": os.path.join(folder[0], "bots", "instances", folder[1], "conf")})
         orch = self._orchestrator("hummingbot", containers)
         assert orch._sync_get_active_containers() == ["OUR_BOT"]
 
