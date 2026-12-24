@@ -4,6 +4,7 @@ from .models import (
     Base,
     BotRun,
     ControllerPerformanceSnapshot,
+    ExecutorPerformanceSnapshot,
     FundingPayment,
     GatewayCLMMEvent,
     GatewayCLMMPosition,
@@ -11,6 +12,7 @@ from .models import (
     Order,
     PositionSnapshot,
     PurseSnapshot,
+    RequestIdempotency,
     TokenState,
     Trade,
 )
@@ -18,10 +20,12 @@ from .repositories import (
     AccountRepository,
     BotRunRepository,
     ControllerPerformanceRepository,
+    ExecutorPerformanceRepository,
     ExecutorRepository,
     FundingRepository,
     GatewayCLMMRepository,
     GatewaySwapRepository,
+    IdempotencyRepository,
     OrderRepository,
     PurseSnapshotRepository,
     TradeRepository,
@@ -29,11 +33,11 @@ from .repositories import (
 
 __all__ = [
     "AccountState", "TokenState", "Order", "Trade", "PositionSnapshot", "FundingPayment", "BotRun",
-    "GatewaySwap", "GatewayCLMMPosition", "GatewayCLMMEvent",
-    "ControllerPerformanceSnapshot", "PurseSnapshot",
+    "GatewaySwap", "GatewayCLMMPosition", "GatewayCLMMEvent", "RequestIdempotency",
+    "ControllerPerformanceSnapshot", "ExecutorPerformanceSnapshot", "PurseSnapshot",
     "Base", "AsyncDatabaseManager",
     "AccountRepository", "BotRunRepository", "ControllerPerformanceRepository",
-    "ExecutorRepository",
-    "OrderRepository", "TradeRepository", "FundingRepository",
+    "ExecutorPerformanceRepository", "ExecutorRepository",
+    "OrderRepository", "TradeRepository", "FundingRepository", "IdempotencyRepository",
     "GatewaySwapRepository", "GatewayCLMMRepository", "PurseSnapshotRepository"
 ]

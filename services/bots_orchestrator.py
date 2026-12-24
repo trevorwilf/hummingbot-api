@@ -572,6 +572,20 @@ class BotsOrchestrator:
             await bot_run_repo.update_bot_run_stopped(bot_name, final_status=final_status)
             logger.info(f"Updated bot run status to STOPPED for {bot_name}")
 
+    async def mark_bot_run_errored(self, bot_name: str, error_message: str):
+        """Close out a bot run with an error state and message.
+
+        Best-effort: a failure to record the error must never mask the original
+        one, so database problems are logged and swallowed.
+        """
+        try:
+            async with self.db_manager.get_session_context() as session:
+                bot_run_repo = BotRunRepository(session)
+                await bot_run_repo.update_bot_run_stopped(bot_name, error_message=error_message)
+                logger.info(f"Updated bot run with error status for {bot_name}: {error_message}")
+        except Exception as e:
+            logger.error(f"Failed to update bot run with error: {e}")
+
     async def get_bot_runs(
         self,
         bot_name: Optional[str] = None,
@@ -582,8 +596,13 @@ class BotsOrchestrator:
         deployment_status: Optional[str] = None,
         limit: int = 100,
         offset: int = 0,
+        include_final_status: bool = False,
     ) -> List[Dict]:
-        """Get bot runs with optional filtering, serialized as dictionaries."""
+        """Get bot runs with optional filtering, serialized as dictionaries.
+
+        ``final_status`` is omitted by default: the blob is ~99% of a run record's
+        bytes (up to ~89 KB each) and is only meaningful on the detail endpoint.
+        """
         async with self.db_manager.get_session_context() as session:
             bot_run_repo = BotRunRepository(session)
             bot_runs = await bot_run_repo.get_bot_runs(
@@ -596,7 +615,10 @@ class BotsOrchestrator:
                 limit=limit,
                 offset=offset,
             )
-            return [self._serialize_bot_run(run) for run in bot_runs]
+            return [
+                self._serialize_bot_run(run, include_final_status=include_final_status)
+                for run in bot_runs
+            ]
 
     async def get_bot_run_stats(self) -> Dict[str, Any]:
         """Get statistics about bot runs."""
@@ -612,6 +634,23 @@ class BotsOrchestrator:
             if not bot_run:
                 return None
             return self._serialize_bot_run(bot_run)
+
+    async def delete_bot_runs_for_bot(self, bot_name: str) -> int:
+        """Delete every bot run recorded under a bot name, returning how many went.
+
+        Best-effort: the caller has already deleted the archived bot's files by the time
+        this runs, so a database problem must not report that deletion as a failure.
+        """
+        try:
+            async with self.db_manager.get_session_context() as session:
+                bot_run_repo = BotRunRepository(session)
+                deleted = await bot_run_repo.delete_bot_runs_by_bot_name(bot_name)
+                if deleted > 0:
+                    logger.info(f"Deleted {deleted} bot run record(s) for '{bot_name}'")
+                return deleted
+        except Exception as e:
+            logger.warning(f"Failed to clean bot run records for '{bot_name}': {e}")
+            return 0
 
     async def delete_bot_run(self, bot_run_id: int) -> Optional[Dict]:
         """Delete a bot run record and its archived folder.
@@ -660,9 +699,13 @@ class BotsOrchestrator:
             # Don't fail the deployment if bot run creation fails
 
     @staticmethod
-    def _serialize_bot_run(run) -> Dict:
-        """Serialize a BotRun ORM object into a JSON-friendly dictionary."""
-        return {
+    def _serialize_bot_run(run, include_final_status: bool = True) -> Dict:
+        """Serialize a BotRun ORM object into a JSON-friendly dictionary.
+
+        Set ``include_final_status=False`` to drop the (large) final status blob,
+        e.g. for list responses.
+        """
+        serialized = {
             "id": run.id,
             "bot_name": run.bot_name,
             "instance_name": run.instance_name,
@@ -676,13 +719,15 @@ class BotsOrchestrator:
             "deployment_status": run.deployment_status,
             "run_status": run.run_status,
             "deployment_config": run.deployment_config,
-            "final_status": run.final_status,
             "error_message": run.error_message,
             "retirement_status": getattr(run, "retirement_status", None),
             "retirement_evidence": BotsOrchestrator._safe_json_loads(
                 getattr(run, "retirement_evidence", None)
             ),
         }
+        if include_final_status:
+            serialized["final_status"] = run.final_status
+        return serialized
 
     @staticmethod
     def _safe_json_loads(raw: Optional[str]):
@@ -882,8 +927,6 @@ class BotsOrchestrator:
     async def stop_and_archive_bot(
         self,
         bot_name: str,
-        container_name: str,
-        bot_name_for_orchestrator: str,
         skip_order_cancellation: bool,
         archive_locally: bool,
         s3_bucket: Optional[str],
@@ -918,29 +961,29 @@ class BotsOrchestrator:
             logger.info(f"Starting background stop-and-archive for {bot_name}")
 
             # Step 1: Capture bot final status before stopping (while bot is still running)
-            logger.info(f"Capturing final status for {bot_name_for_orchestrator}")
+            logger.info(f"Capturing final status for {bot_name}")
             final_status = None
             try:
-                final_status = self.get_bot_status(bot_name_for_orchestrator)
-                logger.info(f"Captured final status for {bot_name_for_orchestrator}: {final_status}")
+                final_status = self.get_bot_status(bot_name)
+                logger.info(f"Captured final status for {bot_name}: {final_status}")
             except Exception as e:
-                logger.warning(f"Failed to capture final status for {bot_name_for_orchestrator}: {e}")
+                logger.warning(f"Failed to capture final status for {bot_name}: {e}")
 
             account_name = await self._bot_run_account(bot_name)
             await self._persist_retirement_evidence(bot_name, evidence)
 
             # Step 2: Mark the bot as stopping and request the stop, waiting for
             # the bot's OWN response — publish success is not an acknowledgement.
-            if bot_name_for_orchestrator not in self.active_bots:
+            if bot_name not in self.active_bots:
                 logger.error(
-                    f"Bot {bot_name_for_orchestrator} not found in active bots — cannot request stop"
+                    f"Bot {bot_name} not found in active bots — cannot request stop"
                 )
                 evidence["failure"] = "bot not in active bots at stop time"
                 await self._persist_retirement_evidence(bot_name, evidence)
                 return
 
-            self.set_bot_stopping(bot_name_for_orchestrator)
-            logger.info(f"Stopping bot trading process for {bot_name_for_orchestrator}")
+            self.set_bot_stopping(bot_name)
+            logger.info(f"Stopping bot trading process for {bot_name}")
 
             async def _on_stop_published():
                 # Persist "stop requested" at the TRUE stage boundary — the
@@ -953,7 +996,7 @@ class BotsOrchestrator:
                 await self._persist_retirement_evidence(bot_name, evidence)
 
             stop_result = await self.mqtt_manager.publish_command_with_ack(
-                bot_name_for_orchestrator,
+                bot_name,
                 "stop",
                 {"skip_order_cancellation": skip_order_cancellation, "async_backend": True},
                 timeout=timeouts.stop_ack_timeout,
@@ -964,7 +1007,7 @@ class BotsOrchestrator:
                 # The stop request never reached the broker: the bot may still be
                 # trading. Leave the run row untouched (fail-closed) and do NOT
                 # touch the container.
-                logger.error(f"Failed to publish stop command for {bot_name_for_orchestrator}")
+                logger.error(f"Failed to publish stop command for {bot_name}")
                 evidence["failure"] = "stop command could not be published to the broker"
                 await self._persist_retirement_evidence(bot_name, evidence)
                 return
@@ -976,7 +1019,7 @@ class BotsOrchestrator:
                 if not skip_order_cancellation:
                     evidence["cancellation_requested_at"] = evidence["stop_requested_at"]
             # Clear performance data after the stop request so status reflects it.
-            self.mqtt_manager.clear_bot_controller_reports(bot_name_for_orchestrator)
+            self.mqtt_manager.clear_bot_controller_reports(bot_name)
 
             stop_data = self._rpc_response_data(stop_result.get("response"))
             if stop_data is not None and stop_data.get("status") == MQTT_RPC_SUCCESS:
@@ -988,7 +1031,7 @@ class BotsOrchestrator:
                 evidence["stop_ack"] = str(stop_result["response"])[:500]
             else:
                 logger.warning(
-                    f"No valid stop acknowledgement from {bot_name_for_orchestrator} "
+                    f"No valid stop acknowledgement from {bot_name} "
                     f"(reply: {str(stop_result.get('response'))[:200]!r}) — "
                     f"retirement cannot be verified"
                 )
@@ -997,7 +1040,7 @@ class BotsOrchestrator:
             # Step 3: Strategy quiescence — the bot itself must report that no
             # strategy is running (the engine sets that only at the END of its
             # graceful stop sequence). Everything downstream keys off this.
-            await self._await_strategy_quiescence(bot_name_for_orchestrator, evidence, timeouts)
+            await self._await_strategy_quiescence(bot_name, evidence, timeouts)
             await self._persist_retirement_evidence(bot_name, evidence)
 
             # Step 4: Zero open orders + final-fill drain (bounded polling
@@ -1028,16 +1071,16 @@ class BotsOrchestrator:
             exit_code = None
 
             for i in range(max_retries):
-                logger.info(f"Attempting to stop container {container_name} (attempt {i+1}/{max_retries})")
-                docker_manager.stop_container(container_name)
+                logger.info(f"Attempting to stop container {bot_name} (attempt {i+1}/{max_retries})")
+                docker_manager.stop_container(bot_name)
 
                 # Check if container is already stopped
-                container_status = docker_manager.get_container_status(container_name)
+                container_status = docker_manager.get_container_status(bot_name)
                 state = container_status.get("state", {}) if container_status.get("success") else {}
                 if state.get("status") == "exited":
                     container_stopped = True
                     exit_code = state.get("exit_code")
-                    logger.info(f"Container {container_name} is already stopped (exit code {exit_code!r})")
+                    logger.info(f"Container {bot_name} is already stopped (exit code {exit_code!r})")
                     break
 
                 await asyncio.sleep(retry_interval)
@@ -1045,7 +1088,7 @@ class BotsOrchestrator:
             if not container_stopped:
                 # The bot process may still be alive; leave the run row untouched
                 # (fail-closed) rather than recording a stop that did not happen.
-                logger.error(f"Failed to stop container {container_name} after {max_retries} attempts")
+                logger.error(f"Failed to stop container {bot_name} after {max_retries} attempts")
                 evidence["failure"] = f"container did not exit after {max_retries} stop attempts"
                 await self._persist_retirement_evidence(bot_name, evidence)
                 return
@@ -1064,7 +1107,7 @@ class BotsOrchestrator:
                 evidence["state_flush_basis"] = "quiescence_confirmed+clean_exit"
             else:
                 logger.warning(
-                    f"Container {container_name} exited with code {exit_code!r} "
+                    f"Container {bot_name} exited with code {exit_code!r} "
                     f"(quiescence confirmed: {bool(evidence.get('quiescence_confirmed_at'))}) — "
                     f"state flush unconfirmed, retirement cannot be verified"
                 )
@@ -1080,9 +1123,9 @@ class BotsOrchestrator:
             # archive runs regardless, so the inception history must be captured
             # regardless). instance_dir is computed here and REUSED by Step 6 so the
             # harvest and the archive see the exact same directory.
-            instance_dir = os.path.join('bots', 'instances', container_name)
+            instance_dir = os.path.join('bots', 'instances', bot_name)
             purse_outcomes = await self._harvest_purses(
-                instance_dir, source_instance_name=container_name, bot_name=bot_name,
+                instance_dir, source_instance_name=bot_name, bot_name=bot_name,
                 final_status=final_status,
             )
             if purse_outcomes:
@@ -1094,11 +1137,11 @@ class BotsOrchestrator:
 
             try:
                 if archive_locally:
-                    bot_archiver.archive_locally(container_name, instance_dir)
+                    bot_archiver.archive_locally(bot_name, instance_dir)
                 else:
-                    bot_archiver.archive_and_upload(container_name, instance_dir, bucket_name=s3_bucket)
+                    bot_archiver.archive_and_upload(bot_name, instance_dir, bucket_name=s3_bucket)
                 evidence["archived_at"] = self._utc_iso()
-                logger.info(f"Successfully archived bot data for {container_name}")
+                logger.info(f"Successfully archived bot data for {bot_name}")
             except Exception as e:
                 logger.error(f"Archive failed: {str(e)}")
                 evidence["archive_error"] = str(e)[:500]
@@ -1108,13 +1151,13 @@ class BotsOrchestrator:
             await self._persist_retirement_evidence(bot_name, evidence)
 
             # Step 7: Remove the container
-            logging.info(f"Removing container {container_name}")
-            remove_response = docker_manager.remove_container(container_name, force=False)
+            logging.info(f"Removing container {bot_name}")
+            remove_response = docker_manager.remove_container(bot_name, force=False)
 
             if not remove_response.get("success"):
                 # If graceful remove fails, try force remove
                 logging.warning("Graceful container removal failed, attempting force removal")
-                remove_response = docker_manager.remove_container(container_name, force=True)
+                remove_response = docker_manager.remove_container(bot_name, force=True)
 
             if remove_response.get("success"):
                 logging.info(f"Successfully completed stop-and-archive for bot {bot_name}")
@@ -1130,7 +1173,7 @@ class BotsOrchestrator:
                 except Exception as e:
                     logger.error(f"Failed to update bot run to archived: {e}")
             else:
-                logging.error(f"Failed to remove container {container_name}")
+                logging.error(f"Failed to remove container {bot_name}")
                 await self._finalize_retirement(
                     bot_name,
                     evidence,
@@ -1145,11 +1188,11 @@ class BotsOrchestrator:
             await self._finalize_retirement(bot_name, evidence, error_message=str(e))
         finally:
             # Always clear the stopping status when the background task completes
-            self.clear_bot_stopping(bot_name_for_orchestrator)
+            self.clear_bot_stopping(bot_name)
             logger.info(f"Cleared stopping status for bot {bot_name}")
 
             # Remove bot from active_bots and clear all MQTT data
-            if bot_name_for_orchestrator in self.active_bots:
-                self.mqtt_manager.clear_bot_data(bot_name_for_orchestrator)
-                del self.active_bots[bot_name_for_orchestrator]
-                logger.info(f"Removed bot {bot_name_for_orchestrator} from active_bots and cleared MQTT data")
+            if bot_name in self.active_bots:
+                self.mqtt_manager.clear_bot_data(bot_name)
+                del self.active_bots[bot_name]
+                logger.info(f"Removed bot {bot_name} from active_bots and cleared MQTT data")

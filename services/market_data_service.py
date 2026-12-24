@@ -18,10 +18,22 @@ from hummingbot.connector.utils import combine_to_hb_trading_pair
 from hummingbot.data_feed.candles_feed.candles_factory import CandlesFactory, UnsupportedConnectorException
 from hummingbot.data_feed.candles_feed.data_types import CandlesConfig
 
-from services.ticker_sources import Ticker, fetch_tickers
+from services.ticker_sources import Ticker, TickerFetchError, TickerUnsupportedError, fetch_tickers
+from services.unified_connector_service import UnknownConnectorError
 from utils.rate_finder import find_rate
 
 logger = logging.getLogger(__name__)
+
+# Connector name fragments that must never contribute market data. Paper-trade connectors
+# simulate fills, and test networks trade worthless assets at arbitrary prices, so letting
+# either into the ticker pool would corrupt cross-rate resolution and portfolio valuation.
+_NON_MARKET_CONNECTOR_MARKERS = ("paper_trade", "testnet", "sandbox")
+
+
+def is_market_data_connector(connector_name: str) -> bool:
+    """False for paper-trade and test-network connectors, whose prices are not real markets."""
+    lowered = connector_name.lower()
+    return not any(marker in lowered for marker in _NON_MARKET_CONNECTOR_MARKERS)
 
 
 class FeedType(Enum):
@@ -50,6 +62,9 @@ class MarketDataService:
             cleanup_interval: int = 300,
             feed_timeout: int = 600,
             ticker_update_interval: int = 30,
+            ticker_max_age: int = 60,
+            ticker_subscription_ttl: int = 600,
+            external_price_max_age: int = 300,
     ):
         """
         Initialize the MarketDataService.
@@ -60,24 +75,45 @@ class MarketDataService:
             cleanup_interval: How often to run feed cleanup (seconds, default: 5 minutes)
             feed_timeout: How long to keep unused feeds alive (seconds, default: 10 minutes)
             ticker_update_interval: How often to refresh tickers from connected exchanges (seconds)
+            ticker_max_age: Max age of cached tickers before an on-demand request refetches them
+            ticker_subscription_ttl: How long a ticker-only connector stays in the background
+                refresh cycle after its last on-demand request (seconds)
+            external_price_max_age: Max age of an externally pushed price (e.g. Gateway DEX
+                quotes) before it is dropped from the price pool (seconds)
         """
         self._connector_service = connector_service
         self._quote_token = quote_token
         self._cleanup_interval = cleanup_interval
         self._feed_timeout = feed_timeout
         self._ticker_update_interval = ticker_update_interval
+        self._ticker_max_age = ticker_max_age
+        self._ticker_subscription_ttl = ticker_subscription_ttl
+        self._external_price_max_age = external_price_max_age
 
-        # Candle feeds management
+        # Candle feeds management. Creating a feed validates the pair over the network before
+        # the feed lands in _candle_feeds, so a per-key lock collapses concurrent first-touch
+        # callers into a single creation; without it the losers of the race stay running with
+        # no reference in _candle_feeds and no teardown path can ever stop them.
         self._candle_feeds: Dict[str, Any] = {}
+        self._candle_feed_locks: Dict[str, asyncio.Lock] = {}
         self._last_access_times: Dict[str, float] = {}
         self._feed_configs: Dict[str, Tuple[FeedType, Any]] = {}
 
         # Ticker pool: per-connector tickers gathered from connected exchanges, plus a merged
         # price dict used by the cross-rate finder. External (e.g. blockchain/Gateway) prices
-        # are kept separately so the periodic ticker rebuild never wipes them.
+        # are kept separately so the periodic ticker rebuild never wipes them, but they expire
+        # the same way tickers do: _external_updated_at mirrors _ticker_updated_at.
         self._tickers: Dict[str, Dict[str, Ticker]] = {}
         self._prices: Dict[str, Decimal] = {}
         self._external_prices: Dict[str, Decimal] = {}
+        self._external_updated_at: Dict[str, float] = {}
+
+        # On-demand ticker fetching: last successful fetch per connector, a per-connector lock
+        # that collapses concurrent requests into a single upstream call, and the last time each
+        # connector was explicitly requested (drives the background subscription TTL).
+        self._ticker_updated_at: Dict[str, float] = {}
+        self._ticker_locks: Dict[str, asyncio.Lock] = {}
+        self._ticker_requests: Dict[str, float] = {}
 
         # Background tasks
         self._cleanup_task: Optional[asyncio.Task] = None
@@ -130,10 +166,16 @@ class MarketDataService:
                 logger.error(f"Error stopping candle feed {feed_key}: {e}")
 
         self._candle_feeds.clear()
+        self._candle_feed_locks.clear()
         self._last_access_times.clear()
         self._feed_configs.clear()
         self._tickers.clear()
         self._prices.clear()
+        self._ticker_updated_at.clear()
+        self._ticker_requests.clear()
+        self._ticker_locks.clear()
+        self._external_prices.clear()
+        self._external_updated_at.clear()
 
         logger.info("MarketDataService stopped")
 
@@ -458,13 +500,18 @@ class MarketDataService:
         )
 
         if feed_key not in self._candle_feeds:
-            self.validate_connector(config.connector)
-            feed = CandlesFactory.get_candle(config)
-            await self._validate_pair(feed, config.connector, config.trading_pair)
-            feed.start()
-            self._candle_feeds[feed_key] = feed
-            self._feed_configs[feed_key] = (FeedType.CANDLES, config)
-            logger.info(f"Created candle feed: {feed_key}")
+            lock = self._candle_feed_locks.setdefault(feed_key, asyncio.Lock())
+            async with lock:
+                # Validation is a couple of network round trips, so a concurrent caller may
+                # have created and registered the feed while we waited on the lock.
+                if feed_key not in self._candle_feeds:
+                    self.validate_connector(config.connector)
+                    feed = CandlesFactory.get_candle(config)
+                    await self._validate_pair(feed, config.connector, config.trading_pair)
+                    feed.start()
+                    self._candle_feeds[feed_key] = feed
+                    self._feed_configs[feed_key] = (FeedType.CANDLES, config)
+                    logger.info(f"Created candle feed: {feed_key}")
 
         self._last_access_times[feed_key] = time.time()
         return self._candle_feeds[feed_key]
@@ -498,6 +545,17 @@ class MarketDataService:
         feed = await self.get_candles_feed(config)
         return feed.candles_df
 
+    def _discard_candle_feed_lock(self, feed_key: str) -> None:
+        """
+        Drop the per-feed creation lock so the dict does not grow for the process lifetime.
+
+        A held lock is kept: its holder is mid-creation and will register the feed, and
+        handing the next caller a fresh lock would reopen the very race the lock closes.
+        """
+        lock = self._candle_feed_locks.get(feed_key)
+        if lock is not None and not lock.locked():
+            del self._candle_feed_locks[feed_key]
+
     def stop_candle_feed(self, config: CandlesConfig):
         """Stop a specific candle feed."""
         feed_key = self._generate_feed_key(
@@ -508,6 +566,7 @@ class MarketDataService:
             try:
                 self._candle_feeds[feed_key].stop()
                 del self._candle_feeds[feed_key]
+                self._discard_candle_feed_lock(feed_key)
                 logger.info(f"Stopped candle feed: {feed_key}")
             except Exception as e:
                 logger.error(f"Error stopping candle feed {feed_key}: {e}")
@@ -580,12 +639,15 @@ class MarketDataService:
     def set_price(self, trading_pair: str, price: Decimal):
         """
         Push an external price into the pool (e.g. blockchain/Gateway DEX prices that are
-        not covered by CEX tickers). External prices persist across ticker refreshes and
-        take precedence over collected ticker prices for the same pair.
+        not covered by CEX tickers). A fresh external price persists across ticker refreshes
+        and takes precedence over a collected ticker price for the same pair, but only for
+        external_price_max_age: past that it is dropped on the next rebuild rather than served
+        stale.
         """
         try:
             self._external_prices[trading_pair] = Decimal(str(price))
-            self._prices[trading_pair] = self._external_prices[trading_pair]
+            self._external_updated_at[trading_pair] = time.time()
+            self._rebuild_price_pool()
         except Exception as e:
             logger.debug(f"Failed to set price for {trading_pair}: {e}")
 
@@ -594,20 +656,8 @@ class MarketDataService:
         """The merged price pool (ticker prices plus external prices)."""
         return self._prices
 
-    def get_ticker(self, connector_name: str, trading_pair: str) -> Optional[Ticker]:
-        """Get a single collected ticker for a connector/pair, or None."""
-        return self._tickers.get(connector_name, {}).get(trading_pair)
-
-    def get_tickers(self, connector_name: Optional[str] = None) -> Dict[str, Dict[str, Ticker]]:
-        """
-        Get collected tickers.
-
-        Args:
-            connector_name: If provided, return only that connector's tickers (wrapped in a
-                single-key dict); otherwise return tickers for all connectors.
-        """
-        if connector_name is not None:
-            return {connector_name: self._tickers.get(connector_name, {})}
+    def get_tickers(self) -> Dict[str, Dict[str, Ticker]]:
+        """Get the collected ticker pool, as ``{connector: {trading_pair: Ticker}}``."""
         return self._tickers
 
     def get_rate_for_connector(
@@ -623,22 +673,165 @@ class MarketDataService:
 
     # ==================== Ticker Collection ====================
 
-    def _connected_connector_names(self) -> List[str]:
-        """Unique connector names currently connected (trading connectors + started data connectors).
+    async def fetch_connector_tickers(
+            self,
+            connector_name: str,
+            *,
+            max_age: Optional[float] = None,
+            force: bool = False
+    ) -> Dict[str, Ticker]:
+        """
+        Get one connector's tickers, fetching on demand when the cache is missing or stale.
 
-        Every connected exchange is collected: dedicated adapters provide price+volume, and the
-        generic adapter provides price for the rest. Paper-trade connectors are skipped.
+        This works without API keys: ``get_best_connector_for_market`` falls back to a keyless
+        public data connector, which is then also picked up by the background refresh cycle.
+
+        Args:
+            connector_name: Exchange connector name
+            max_age: Accept cached tickers up to this age in seconds (defaults to ticker_max_age)
+            force: Ignore the cache and always fetch
+
+        Returns:
+            Mapping of trading pair to Ticker
+
+        Raises:
+            UnknownConnectorError: the name is not a known Hummingbot connector
+            TickerUnsupportedError: the connector cannot serve public tickers without credentials
+            TickerFetchError: the fetch or parse failed
+        """
+        if not self._connector_service.is_known_connector(connector_name):
+            raise UnknownConnectorError(f"Connector {connector_name} not found")
+
+        # Refused rather than merely skipped during collection: serving them here would cache
+        # the result and pull it into the price pool through _rebuild_price_pool.
+        if not is_market_data_connector(connector_name):
+            raise TickerUnsupportedError(
+                f"'{connector_name}' is a paper-trade or test-network connector; its prices are "
+                f"not real market data and are excluded from the ticker pool"
+            )
+
+        # Mark the connector as actively requested so the background loop keeps it warm.
+        self._ticker_requests[connector_name] = time.time()
+        max_age = self._ticker_max_age if max_age is None else max_age
+
+        if not force and self._is_ticker_fresh(connector_name, max_age):
+            return self._tickers[connector_name]
+
+        lock = self._ticker_locks.setdefault(connector_name, asyncio.Lock())
+        async with lock:
+            # A concurrent request may have refreshed the cache while we waited on the lock.
+            if not force and self._is_ticker_fresh(connector_name, max_age):
+                return self._tickers[connector_name]
+
+            try:
+                connector = self._connector_service.get_best_connector_for_market(connector_name)
+            except UnknownConnectorError:
+                raise
+            except Exception as e:
+                # Building a keyless connector can fail before any request is made: an optional
+                # dependency is missing (dydx_v4 needs v4_proto, vertex needs eip712_structs) or
+                # the connector demands credentials in its constructor. Retrying never helps.
+                raise TickerUnsupportedError(
+                    f"'{connector_name}' cannot be instantiated for public market data: "
+                    f"{type(e).__name__}: {e}"
+                ) from e
+            if connector is None:
+                raise TickerFetchError(f"No connector available for '{connector_name}'")
+
+            tickers = await fetch_tickers(connector, connector_name, raise_on_error=True)
+            self._tickers[connector_name] = tickers
+            self._ticker_updated_at[connector_name] = time.time()
+            self._rebuild_price_pool()
+            logger.info(f"On-demand ticker fetch for '{connector_name}': {len(tickers)} pairs")
+            return tickers
+
+    async def fetch_tickers_for(
+            self,
+            connector_names: List[str],
+            *,
+            max_age: Optional[float] = None,
+            force: bool = False
+    ) -> Tuple[Dict[str, Dict[str, Ticker]], Dict[str, BaseException]]:
+        """
+        Fetch several connectors' tickers concurrently.
+
+        Returns ``(tickers_by_connector, errors_by_connector)``. One exchange failing never
+        removes another's data from the result, so failures are reported per connector rather
+        than raised: the caller decides whether a partial result is still useful, and maps the
+        returned exceptions to a status code.
+
+        Raises:
+            UnknownConnectorError: if any requested name is not a known connector. Unlike a
+                fetch failure this is a caller mistake, so it fails fast before any request.
+        """
+        unknown = [n for n in connector_names if not self._connector_service.is_known_connector(n)]
+        if unknown:
+            raise UnknownConnectorError(f"Connectors not found: {', '.join(sorted(unknown))}")
+
+        async def _fetch(name: str):
+            return name, await self.fetch_connector_tickers(name, max_age=max_age, force=force)
+
+        results = await asyncio.gather(
+            *[_fetch(name) for name in connector_names], return_exceptions=True
+        )
+
+        tickers: Dict[str, Dict[str, Ticker]] = {}
+        errors: Dict[str, BaseException] = {}
+        for name, result in zip(connector_names, results):
+            if isinstance(result, BaseException):
+                errors[name] = result
+            else:
+                tickers[name] = result[1]
+        return tickers, errors
+
+    def collected_connector_names(self) -> List[str]:
+        """Connector names currently in the background ticker collection cycle."""
+        return self._connected_connector_names()
+
+    def _is_ticker_fresh(self, connector_name: str, max_age: float) -> bool:
+        """True if there are cached tickers for the connector and they are younger than max_age."""
+        if not self._tickers.get(connector_name):
+            return False
+        return time.time() - self._ticker_updated_at.get(connector_name, 0.0) <= max_age
+
+    def ticker_updated_at(self, connector_name: str) -> Optional[float]:
+        """Timestamp of the last successful ticker fetch for a connector, or None."""
+        return self._ticker_updated_at.get(connector_name)
+
+    def _connected_connector_names(self) -> List[str]:
+        """Unique connector names to collect tickers for.
+
+        Trading connectors are always collected. Data connectors are too, except ticker-only
+        ones whose last on-demand request is older than the subscription TTL: without that
+        expiry, one request per exchange would permanently add every venue to each cycle.
+        Paper-trade and test-network connectors are always skipped, even when an account has
+        one configured for trading.
         """
         names = set()
         for account_connectors in self._connector_service.get_all_trading_connectors().values():
             names.update(account_connectors.keys())
-        names.update(self._connector_service._data_connectors.keys())
-        return [n for n in names if "paper_trade" not in n]
+
+        now = time.time()
+        for name in self._connector_service._data_connectors:
+            last_request = self._ticker_requests.get(name)
+            # Data connectors created for other purposes (order books, trading rules) were never
+            # requested for tickers and are always collected.
+            if last_request is None or now - last_request <= self._ticker_subscription_ttl:
+                names.add(name)
+
+        return [n for n in names if is_market_data_connector(n)]
 
     async def _collect_all_tickers(self):
         """Fetch tickers from every connected exchange concurrently and rebuild the price pool."""
         connector_names = self._connected_connector_names()
+
+        # Drop connectors that fell out of the collection set so no one is served stale data.
+        for stale in [n for n in self._tickers if n not in connector_names]:
+            self._tickers.pop(stale, None)
+            self._ticker_updated_at.pop(stale, None)
+
         if not connector_names:
+            self._rebuild_price_pool()
             return
 
         async def _fetch(name: str) -> Tuple[str, Dict[str, Ticker]]:
@@ -651,6 +844,7 @@ class MarketDataService:
             *[_fetch(name) for name in connector_names], return_exceptions=True
         )
 
+        now = time.time()
         for result in results:
             if isinstance(result, Exception):
                 logger.warning(f"Ticker collection task failed: {result}")
@@ -658,6 +852,7 @@ class MarketDataService:
             name, tickers = result
             if tickers:
                 self._tickers[name] = tickers
+                self._ticker_updated_at[name] = now
 
         self._rebuild_price_pool()
 
@@ -666,8 +861,10 @@ class MarketDataService:
         Rebuild the merged ``trading_pair -> price`` pool from all connectors' tickers.
 
         On duplicate pairs across exchanges, the entry with the higher 24h volume wins
-        (more liquid market). Externally pushed prices are layered on top last so they are
-        never overwritten by ticker data.
+        (more liquid market). Externally pushed prices are layered on top last, so a fresh
+        one still wins over ticker data for the same pair — but an entry older than
+        external_price_max_age is dropped here instead of being served stale, so the pool
+        falls back to the ticker (or to nothing) once it expires.
         """
         best: Dict[str, Ticker] = {}
         for tickers in self._tickers.values():
@@ -676,13 +873,36 @@ class MarketDataService:
                 if current is None or self._is_more_liquid(ticker, current):
                     best[pair] = ticker
         merged = {pair: ticker.price for pair, ticker in best.items()}
+
+        now = time.time()
+        expired = [
+            pair for pair, updated_at in self._external_updated_at.items()
+            if now - updated_at > self._external_price_max_age
+        ]
+        for pair in expired:
+            self._external_prices.pop(pair, None)
+            self._external_updated_at.pop(pair, None)
+
         merged.update(self._external_prices)
         self._prices = merged
 
     @staticmethod
     def _is_more_liquid(candidate: Ticker, current: Ticker) -> bool:
-        """True if candidate should replace current (higher volume, treating None as 0)."""
-        return (candidate.volume or Decimal("0")) > (current.volume or Decimal("0"))
+        """True if candidate should replace current as the price source for a pair.
+
+        Quote volume is the only cross-exchange comparable measure (the same pair implies the
+        same quote token), and it is populated whenever the exchange reported any volume at
+        all, so exchanges that only report base volume still take part in the comparison
+        instead of always ranking as zero.
+        """
+        candidate_volume, current_volume = candidate.quote_volume, current.quote_volume
+        if candidate_volume is not None and current_volume is not None:
+            return candidate_volume > current_volume
+        if candidate_volume is not None:
+            return True  # a known volume beats an unknown one
+        if current_volume is not None:
+            return False
+        return candidate.timestamp > current.timestamp  # both unknown: prefer the fresher one
 
     async def _ticker_collection_loop(self):
         """Background task that periodically refreshes tickers from connected exchanges."""
@@ -838,6 +1058,7 @@ class MarketDataService:
                 if feed_type == FeedType.CANDLES and feed_key in self._candle_feeds:
                     self._candle_feeds[feed_key].stop()
                     del self._candle_feeds[feed_key]
+                    self._discard_candle_feed_lock(feed_key)
 
                 del self._last_access_times[feed_key]
                 del self._feed_configs[feed_key]
@@ -877,6 +1098,7 @@ class MarketDataService:
                 if feed_type == FeedType.CANDLES and feed_key in self._candle_feeds:
                     self._candle_feeds[feed_key].stop()
                     del self._candle_feeds[feed_key]
+                    self._discard_candle_feed_lock(feed_key)
 
                 del self._last_access_times[feed_key]
                 del self._feed_configs[feed_key]
@@ -907,6 +1129,10 @@ class MarketDataService:
     def quote_token(self) -> str:
         """The global quote token everything is valued in."""
         return self._quote_token
+
+    @quote_token.setter
+    def quote_token(self, value: str) -> None:
+        self._quote_token = value
 
     @property
     def connector_service(self) -> "UnifiedConnectorService":

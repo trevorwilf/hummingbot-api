@@ -70,6 +70,8 @@ from .executors import (
     ExecutorFilterRequest,
     ExecutorResponse,
     ExecutorsSummaryResponse,
+    OrphanedPositionRecord,
+    OrphanedPositionsResponse,
     StopExecutorRequest,
     StopExecutorResponse,
 )
@@ -87,30 +89,41 @@ from .gateway import (
     UpdateApiKeysRequest,
 )
 
-# Gateway Trading models (Swap + CLMM only, AMM removed)
-from .gateway_trading import (  # Swap models; CLMM models; Pool info models; Pool listing models
+# Gateway Trading models (Swap + CLMM + AMM)
+from .gateway_trading import (  # Swap models; CLMM models; AMM models; Pool info models; Pool listing models
+    AMMAddLiquidityRequest,
+    AMMCreatePoolRequest,
+    AMMCreatePoolResponse,
+    AMMPoolInfoResponse,
+    AMMPositionDetail,
+    AMMPositionInfoResponse,
+    AMMPositionsOwnedRequest,
+    AMMQuoteLiquidityRequest,
+    AMMQuoteLiquidityResponse,
+    AMMRemoveLiquidityRequest,
+    AMMTransactionResponse,
     CLMMAddLiquidityRequest,
     CLMMClosePositionRequest,
+    CLMMClosePositionResponse,
     CLMMCollectFeesRequest,
     CLMMCollectFeesResponse,
-    CLMMGetPositionInfoRequest,
+    CLMMCreatePoolRequest,
     CLMMOpenPositionRequest,
     CLMMOpenPositionResponse,
     CLMMPoolBin,
-    CLMMPoolInfoRequest,
     CLMMPoolInfoResponse,
     CLMMPoolListItem,
     CLMMPoolListResponse,
     CLMMPositionInfo,
     CLMMPositionsOwnedRequest,
+    CLMMQuotePositionRequest,
+    CLMMQuotePositionResponse,
     CLMMRemoveLiquidityRequest,
-    GetPoolInfoRequest,
-    PoolInfo,
+    SwapExecuteQuoteRequest,
     SwapExecuteRequest,
     SwapExecuteResponse,
     SwapQuoteRequest,
     SwapQuoteResponse,
-    TimeBasedMetrics,
 )
 
 # Market data models
@@ -118,10 +131,8 @@ from .market_data import (  # New enhanced market data models; Ticker & rate mod
     ActiveFeedInfo,
     ActiveFeedsResponse,
     AddTradingPairRequest,
-    AllTickersResponse,
     CandleData,
     CandlesResponse,
-    ConnectorTickersResponse,
     FundingInfoRequest,
     FundingInfoResponse,
     MarketDataSettings,
@@ -143,6 +154,7 @@ from .market_data import (  # New enhanced market data models; Ticker & rate mod
     SingleRateResponse,
     SupportedOrderTypesResponse,
     TickerInfo,
+    TickersResponse,
     TradingPairResponse,
     TradingRulesResponse,
     VolumeForPriceRequest,
@@ -178,6 +190,9 @@ from .purse import (
 
 # Script models
 from .scripts import Script, ScriptConfig, ScriptConfigResponse, ScriptResponse
+
+# System models
+from .system import SelfUpgradeRequest
 
 # Trading models
 from .trading import (
@@ -283,8 +298,7 @@ __all__ = [
     "TradingPairResponse",
     # Ticker & rate models
     "TickerInfo",
-    "ConnectorTickersResponse",
-    "AllTickersResponse",
+    "TickersResponse",
     "RateRequest",
     "RatesResponse",
     "SingleRateResponse",
@@ -321,6 +335,19 @@ __all__ = [
     # Gateway Trading models
     "SwapQuoteRequest",
     "SwapQuoteResponse",
+    # AMM models
+    "AMMPoolInfoResponse",
+    "AMMPositionDetail",
+    "AMMPositionInfoResponse",
+    "AMMTransactionResponse",
+    "AMMQuoteLiquidityRequest",
+    "AMMQuoteLiquidityResponse",
+    "AMMAddLiquidityRequest",
+    "AMMRemoveLiquidityRequest",
+    "AMMCreatePoolRequest",
+    "AMMCreatePoolResponse",
+    "AMMPositionsOwnedRequest",
+    "SwapExecuteQuoteRequest",
     "SwapExecuteRequest",
     "SwapExecuteResponse",
     "CLMMOpenPositionRequest",
@@ -329,16 +356,15 @@ __all__ = [
     "CLMMRemoveLiquidityRequest",
     "CLMMClosePositionRequest",
     "CLMMCollectFeesRequest",
+    "CLMMClosePositionResponse",
+    "CLMMCreatePoolRequest",
     "CLMMCollectFeesResponse",
     "CLMMPositionsOwnedRequest",
+    "CLMMQuotePositionRequest",
+    "CLMMQuotePositionResponse",
     "CLMMPositionInfo",
-    "CLMMGetPositionInfoRequest",
-    "CLMMPoolInfoRequest",
     "CLMMPoolBin",
     "CLMMPoolInfoResponse",
-    "GetPoolInfoRequest",
-    "PoolInfo",
-    "TimeBasedMetrics",
     "CLMMPoolListItem",
     "CLMMPoolListResponse",
     # Portfolio models
@@ -374,4 +400,8 @@ __all__ = [
     "ExecutorResponse",
     "ExecutorDetailResponse",
     "ExecutorsSummaryResponse",
+    "OrphanedPositionRecord",
+    "OrphanedPositionsResponse",
+    # System models
+    "SelfUpgradeRequest",
 ]

@@ -23,10 +23,11 @@ from hummingbot.connector.connector_base import ConnectorBase
 from hummingbot.connector.connector_metrics_collector import TradeVolumeMetricCollector
 from hummingbot.connector.exchange_py_base import ExchangePyBase
 from hummingbot.connector.perpetual_derivative_py_base import PerpetualDerivativePyBase
-from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, TradeType
+from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 from hummingbot.core.utils.async_utils import safe_ensure_future
 
+from services.perpetual_trading_service import sync_position_mode
 from utils.file_system import fs_util
 from utils.hummingbot_api_config_adapter import HummingbotAPIConfigAdapter
 from utils.security import BackendAPISecurity
@@ -43,6 +44,13 @@ except ImportError:
     Gateway = None
 
 logger = logging.getLogger(__name__)
+
+
+class UnknownConnectorError(ValueError):
+    """Raised when a connector name is not a known Hummingbot connector.
+
+    Subclasses ValueError so existing ``except ValueError`` handlers keep working.
+    """
 
 
 class UnifiedConnectorService:
@@ -101,6 +109,17 @@ class UnifiedConnectorService:
             True if perpetual connector, False otherwise
         """
         return isinstance(connector, PerpetualDerivativePyBase)
+
+    def is_gateway_connector(self, connector: ConnectorBase) -> bool:
+        """Check if connector is a unified Gateway (on-chain) connector.
+
+        Args:
+            connector: The connector instance to check
+
+        Returns:
+            True if Gateway connector, False otherwise
+        """
+        return isinstance(connector, Gateway)
 
     # =========================================================================
     # Trading Connector Management (authenticated, per-account)
@@ -183,6 +202,14 @@ class UnifiedConnectorService:
     # Data Connector Management (non-authenticated, shared)
     # =========================================================================
 
+    def is_known_connector(self, connector_name: str) -> bool:
+        """True if the name is a known Hummingbot exchange connector.
+
+        Gateway network connectors (e.g. 'solana-mainnet-beta') are not in AllConnectorSettings
+        and therefore return False.
+        """
+        return connector_name in self._conn_settings
+
     def get_data_connector(self, connector_name: str) -> ConnectorBase:
         """
         Get or create a non-authenticated data connector for public market data.
@@ -252,7 +279,53 @@ class UnifiedConnectorService:
 
         except Exception as e:
             logger.error(f"Error starting data connector {connector_name}: {e}")
+            self._purge_trading_pair_registration(connector, trading_pair)
             return False
+
+    async def _is_trading_pair_supported(
+        self,
+        connector: ConnectorBase,
+        trading_pair: str
+    ) -> bool:
+        """Check that a trading pair exists in the connector's symbol map.
+
+        Registering an unknown pair poisons the order book WebSocket loop for every
+        other pair: the data source iterates over all registered pairs when
+        subscribing, so a single unknown pair raises and aborts the whole
+        subscription, which then retries and fails forever.
+        """
+        if not hasattr(connector, "exchange_symbol_associated_to_pair"):
+            return True
+        try:
+            await connector.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
+            return True
+        except KeyError:
+            return False
+        except Exception as e:
+            # Symbol map unavailable (network error, etc.) - don't block on it
+            logger.warning(f"Could not validate {trading_pair} against symbol map: {e}")
+            return True
+
+    def _purge_trading_pair_registration(
+        self,
+        connector: ConnectorBase,
+        trading_pair: str
+    ):
+        """Unregister a trading pair from the connector and its order book tracker.
+
+        Used to roll back a failed registration so a pair that never got an order
+        book cannot break the shared WebSocket subscription.
+        """
+        targets = [getattr(connector, "_trading_pairs", None)]
+        tracker = getattr(connector, "order_book_tracker", None)
+        if tracker is not None:
+            targets.append(getattr(tracker, "_trading_pairs", None))
+
+        for pairs in targets:
+            # Connector and tracker often share the same list object
+            if pairs is not None and trading_pair in pairs:
+                pairs.remove(trading_pair)
+                logger.info(f"Unregistered {trading_pair} after failed order book initialization")
 
     # =========================================================================
     # Best Connector Selection (THE KEY FIX)
@@ -356,6 +429,14 @@ class UnifiedConnectorService:
                     return True
             except Exception:
                 pass
+
+        # Reject pairs the exchange doesn't list before registering them anywhere
+        if not await self._is_trading_pair_supported(connector, trading_pair):
+            logger.error(
+                f"Trading pair {trading_pair} is not listed on {connector_name} - "
+                f"refusing to register it (check the quote asset)"
+            )
+            return False
 
         # For data connectors, ensure network is started
         if connector_name in self._data_connectors:
@@ -464,10 +545,12 @@ class UnifiedConnectorService:
                 logger.error(f"Fallback order book initialization failed: {e}")
 
             logger.error(f"Failed to add {trading_pair} to order book tracker")
+            self._purge_trading_pair_registration(connector, trading_pair)
             return False
 
         except Exception as e:
             logger.error(f"Error adding trading pair {trading_pair}: {e}", exc_info=True)
+            self._purge_trading_pair_registration(connector, trading_pair)
             return False
 
     async def remove_trading_pair(
@@ -524,9 +607,16 @@ class UnifiedConnectorService:
             tracker = connector.order_book_tracker
             if trading_pair in tracker.order_books:
                 del tracker.order_books[trading_pair]
-                if trading_pair in tracker._trading_pairs:
-                    tracker._trading_pairs.remove(trading_pair)
+                self._purge_trading_pair_registration(connector, trading_pair)
                 logger.info(f"Removed trading pair {trading_pair} via manual fallback")
+                return True
+
+            # No order book, but the pair may still be registered - a pair stuck in
+            # the subscription list with no order book is exactly what breaks the
+            # WebSocket loop, so unregister it anyway.
+            if trading_pair in getattr(tracker, "_trading_pairs", []):
+                self._purge_trading_pair_registration(connector, trading_pair)
+                logger.info(f"Unregistered untracked trading pair {trading_pair}")
                 return True
 
             logger.warning(f"Trading pair {trading_pair} not found")
@@ -605,8 +695,11 @@ class UnifiedConnectorService:
 
         # Perpetual-specific setup
         if self._is_perpetual_connector(connector):
-            if PositionMode.HEDGE in connector.supported_position_modes():
-                connector.set_position_mode(PositionMode.HEDGE)
+            # Adopt the exchange's current mode rather than forcing one: with no pairs
+            # registered yet a switch cannot reach the exchange, and bybit/bitget would
+            # only flip the local mode to HEDGE. start_network() does the same, but the API
+            # runs the polling tasks itself and never calls it for CEX connectors.
+            await sync_position_mode(connector)
             await connector._update_positions()
 
         # Load existing orders from database
@@ -695,7 +788,7 @@ class UnifiedConnectorService:
         """Create a non-authenticated data connector."""
         conn_setting = self._conn_settings.get(connector_name)
         if not conn_setting:
-            raise ValueError(f"Connector {connector_name} not found")
+            raise UnknownConnectorError(f"Connector {connector_name} not found")
 
         # Get config keys but don't use real API keys
         connector_config = AllConnectorSettings.get_connector_config_keys(connector_name)
@@ -893,9 +986,12 @@ class UnifiedConnectorService:
 
             async with self.db_manager.get_session_context() as session:
                 order_repo = OrderRepository(session)
+                # The connector needs the complete in-flight book: any cap here would
+                # leave live exchange orders invisible to sync and reconciliation.
                 active_orders = await order_repo.get_active_orders(
                     account_name=account_name,
-                    connector_name=connector_name
+                    connector_name=connector_name,
+                    limit=None
                 )
 
                 for order_record in active_orders:
@@ -932,25 +1028,39 @@ class UnifiedConnectorService:
         orders_to_remove = []
 
         try:
-            # Single session/transaction per connector: one SELECT per order and one commit on context exit.
+            # Single session/transaction per connector: one batched SELECT for the whole book,
+            # one flush for the statuses that actually moved, and one commit on context exit.
             async with self.db_manager.get_session_context() as session:
                 order_repo = OrderRepository(session)
 
-                for client_order_id, order in list(connector.in_flight_orders.items()):
+                in_flight_orders = list(connector.in_flight_orders.items())
+                db_orders = await order_repo.get_orders_by_client_ids(
+                    [client_order_id for client_order_id, _ in in_flight_orders]
+                )
+                db_orders_by_client_id = {
+                    db_order.client_order_id: db_order for db_order in db_orders
+                }
+
+                status_changed = False
+                for client_order_id, order in in_flight_orders:
                     try:
-                        db_order = await order_repo.get_order_by_client_id(client_order_id)
+                        # Orders held in memory but absent from the DB are simply skipped.
+                        db_order = db_orders_by_client_id.get(client_order_id)
 
                         if db_order:
                             new_status = self._map_order_state_to_status(order.current_state)
                             if db_order.status != new_status:
                                 db_order.status = new_status
-                                await session.flush()
+                                status_changed = True
 
                         if order.current_state in terminal_states:
                             orders_to_remove.append(client_order_id)
 
                     except Exception as e:
                         logger.error(f"Error syncing order {client_order_id}: {e}")
+
+                if status_changed:
+                    await session.flush()
 
         except Exception as e:
             logger.error(f"Error syncing orders for {account_name}/{connector_name}: {e}")
@@ -1006,53 +1116,78 @@ class UnifiedConnectorService:
 
                 # Snapshot tracked orders (the set was loaded from the DB at init).
                 tracked_orders = list(connector.in_flight_orders.values())
-                # Single session/transaction per connector: every reconciled status update is
-                # flushed into one shared session and committed once on context exit. Each
-                # order's write runs inside its own savepoint so a SQLAlchemy error on one
-                # order is rolled back in isolation and does not poison the rest.
-                async with self.db_manager.get_session_context() as session:
-                    order_repo = OrderRepository(session)
-                    for order in tracked_orders:
-                        client_order_id = order.client_order_id
-                        note = None
-                        try:
-                            order_update = await connector._request_order_status(order)
-                            new_state = order_update.new_state
-                        except Exception as exc:
-                            if connector._is_order_not_found_during_status_update_error(exc):
-                                # The exchange does not know this order -> it is gone.
-                                new_state = OrderState.CANCELED
-                                note = "Reconciled on startup: order not found on exchange"
-                            else:
-                                # Transient/unknown error - do not touch the order.
-                                logger.warning(
-                                    f"Could not verify order {client_order_id} on "
-                                    f"{account_name}/{connector_name}: {exc}"
-                                )
-                                summary["unverified"] += 1
-                                continue
+                # Orders whose real state the exchange confirmed, as (client_order_id, state).
+                # Tracking is only updated once the transaction has committed.
+                resolved_orders = []
+                unverified = 0
+                try:
+                    # Single session/transaction per connector: one batched SELECT for the whole
+                    # tracked book, one flush for the statuses that actually moved, and one
+                    # commit on context exit.
+                    async with self.db_manager.get_session_context() as session:
+                        order_repo = OrderRepository(session)
+                        db_orders = await order_repo.get_orders_by_client_ids(
+                            [order.client_order_id for order in tracked_orders]
+                        )
+                        db_orders_by_client_id = {
+                            db_order.client_order_id: db_order for db_order in db_orders
+                        }
 
-                        db_status = self._map_order_state_to_status(new_state)
-                        try:
-                            async with session.begin_nested():
-                                await order_repo.update_order_status(
-                                    client_order_id=client_order_id,
-                                    status=db_status,
-                                    error_message=note,
-                                )
-                        except Exception as exc:
-                            # Savepoint rolled back: this order failed to persist but the
-                            # session stays usable for the remaining orders.
-                            logger.error(f"Failed to persist reconciled order {client_order_id}: {exc}")
-                            summary["unverified"] += 1
-                            continue
+                        status_changed = False
+                        for order in tracked_orders:
+                            client_order_id = order.client_order_id
+                            note = None
+                            try:
+                                order_update = await connector._request_order_status(order)
+                                new_state = order_update.new_state
+                            except Exception as exc:
+                                if connector._is_order_not_found_during_status_update_error(exc):
+                                    # The exchange does not know this order -> it is gone.
+                                    new_state = OrderState.CANCELED
+                                    note = "Reconciled on startup: order not found on exchange"
+                                else:
+                                    # Transient/unknown error - do not touch the order.
+                                    logger.warning(
+                                        f"Could not verify order {client_order_id} on "
+                                        f"{account_name}/{connector_name}: {exc}"
+                                    )
+                                    unverified += 1
+                                    continue
 
-                        if new_state in terminal_states:
-                            connector.in_flight_orders.pop(client_order_id, None)
-                            summary["reconciled_terminal"] += 1
-                        else:
-                            # Keep tracking so it stays cancelable via the trading endpoints.
-                            summary["still_open"] += 1
+                            db_status = self._map_order_state_to_status(new_state)
+                            # Orders tracked in memory but absent from the DB have no row to
+                            # correct; they are still reconciled against the exchange.
+                            db_order = db_orders_by_client_id.get(client_order_id)
+                            if db_order is not None:
+                                if db_order.status != db_status:
+                                    db_order.status = db_status
+                                    status_changed = True
+                                if note and db_order.error_message != note:
+                                    db_order.error_message = note
+                                    status_changed = True
+
+                            resolved_orders.append((client_order_id, new_state))
+
+                        if status_changed:
+                            await session.flush()
+                except Exception as exc:
+                    # The whole batch failed to persist: nothing is untracked and every order
+                    # stays as it was, to be reconciled again on the next startup.
+                    logger.error(
+                        f"Failed to persist reconciled orders for "
+                        f"{account_name}/{connector_name}: {exc}"
+                    )
+                    summary["unverified"] += len(tracked_orders)
+                    continue
+
+                summary["unverified"] += unverified
+                for client_order_id, new_state in resolved_orders:
+                    if new_state in terminal_states:
+                        connector.in_flight_orders.pop(client_order_id, None)
+                        summary["reconciled_terminal"] += 1
+                    else:
+                        # Keep tracking so it stays cancelable via the trading endpoints.
+                        summary["still_open"] += 1
 
         logger.info(
             "Order reconciliation complete: "
@@ -1289,9 +1424,40 @@ class UnifiedConnectorService:
             field_info = {"type": type_name, "required": field.is_required()}
             if allowed_values is not None:
                 field_info["allowed_values"] = allowed_values
+
+            prompt = UnifiedConnectorService._resolve_field_prompt(
+                field, connector_config.hb_config
+            )
+            if prompt is not None:
+                field_info["prompt"] = prompt
+
             fields_info[key] = field_info
 
         return fields_info
+
+    @staticmethod
+    def _resolve_field_prompt(field, config_map) -> Optional[str]:
+        """Resolve the Hummingbot prompt of a config field, if it defines one.
+
+        Prompts are stored in ``json_schema_extra`` either as a plain string or as
+        a callable taking the config map, so callables are evaluated here.
+        """
+        extra = field.json_schema_extra
+        if not isinstance(extra, dict):
+            return None
+
+        prompt = extra.get("prompt")
+        if prompt is None:
+            return None
+
+        if callable(prompt):
+            try:
+                prompt = prompt(config_map)
+            except Exception as e:
+                logger.debug(f"Could not resolve prompt for config field: {e}")
+                return None
+
+        return str(prompt) if prompt is not None else None
 
     # =========================================================================
     # Cleanup
