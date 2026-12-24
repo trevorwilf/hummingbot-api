@@ -63,6 +63,9 @@ Use your API username and password for all requests. **Do not open port 8000 on 
 | `make tailscale-status` | Show Tailscale connection + serve (proxy) status |
 | `make doctor` | Verify dependencies, `.env`, containers, port exposure and API access |
 
+> **The image of the owner's stack** is not built with `make build`. `scripts/set_engine.sh` sets the engine and
+> `scripts/build_image.sh` builds and checks the image; see [vendor/README.md](vendor/README.md).
+
 ## Services
 
 After hummingbot-api is running, these services are available:

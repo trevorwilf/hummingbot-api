@@ -6,7 +6,7 @@ are in `tests/test_nonkyc_live_api.py`, which needs the exchange; the gate leave
 
 | Tests | Count | Cause | Phase |
 |---|---|---|---|
-| test_packaging: lock file (1) | 1 | added by API-1.1: `uv.lock` names the engine from PyPI, which has no NonKYC connector, and does not contain `alembic`, which `pyproject.toml` declares. The image installs with `uv sync --locked`, which refuses such a file, so **no image can be built until it is regenerated** | the operator regenerates `uv.lock` when the engine's package exists |
+| test_packaging: lock file (1) | 1 | added by API-1.1: `uv.lock` names the engine from PyPI, which has no NonKYC connector, and does not contain `alembic`, which `pyproject.toml` declares. The image installs with `uv sync --locked`, which refuses such a file, so **no image can be built until it is regenerated** | the operator runs `scripts/set_engine.sh` (API-3.4) when the engine's package exists, and removes the entry |
 | test_backtest_candle_cache (1), test_backtest_offloading (2), test_gateway_lp_executor (3), test_system_info (2), test_ticker_sources (1) | 9 | also fail on upstream alone on this PC (processes and timing on Windows, a Gateway service that is not there); to be run in the Linux image | rehearsal |
 
 | Phase | Entries |
@@ -116,6 +116,10 @@ changed with the rule:
 - `conftest.py` in the root sets throwaway values for `DOCKER_BOT_NETWORK_MODE` and `DOCKER_BOT_IMAGE`, and keeps those of the machine out.
 - New: `tests/test_bot_behind_the_vpn.py`, and in `test_copyforward_controller_flag` what a deployment after a refused bot does.
 
+API-3.4 changes no entry; the lock file test waits for the operator. New: `tests/test_engine_image.py`. It runs `scripts/set_engine.sh`
+and `scripts/build_image.sh` with stand-ins for Docker and uv on the search path, and `scripts/check_engine.py` with the engine that
+the tests run on. It needs a working bash, like the tests of the migration script.
+
 ## What only PostgreSQL can prove
 
 - The comparison with the baseline (`database/baseline_adoption.py`) runs here on SQLite. On PostgreSQL it goes through asyncpg
@@ -150,6 +154,9 @@ rehearsal in the Linux image has run them.
   had. `POST /docker/start-container` starts a stopped bot only when Docker reports the id of the present VPN container as its
   network. When Docker kept the name, the bot is refused (409) and has to be deployed again: Docker would look the name up during the
   start, and it can belong to another container by then. What Docker kept is to be read once from such a bot.
+- API-3.4: that the image builds at all, with the updates of the distribution and the digests in the `FROM` lines, and that uv writes
+  the engine into `uv.lock` as `scripts/engine_common.sh` reads it (`check_locked_engine`: version, `source = { path = ... }`, one
+  SHA-256). If uv writes it in another form, both scripts refuse and change nothing.
 
 ## Known weaknesses, written down and not fixed
 
@@ -236,6 +243,11 @@ rehearsal in the Linux image has run them.
   container that exists. What the VPN container itself lets out is its own matter: the API sees only that it runs and is healthy.
 - `POST /bot-orchestration/deploy-v2-controllers/resume-preview` (`services/resume_service.py`, `preview_resume`) does not ask for the VPN
   container or the image. It can promise a deployment that is then refused.
+- `make build` (`Makefile`) and `.github/workflows/docker_buildx_workflow.yml` still build under upstream's name with the tag `latest`, and
+  `.github/workflows/ci.yml` installs from the lock file. The wheel of the engine is not in Git, so both workflows fail once the
+  lock file names it. The image of the owner's stack comes from `scripts/build_image.sh` only.
+- `scripts/set_engine.sh` runs uv in an image that is named by its tag, not by a digest. What it writes is checked for the engine
+  only; the versions of the other packages are printed for the owner to read before the commit.
 - `POST /docker/remove-container` (`routers/docker.py`, `remove_container`) removes the container before it archives. When the archive
   fails, the instance folder stays, but the container's own log is gone. The retirement keeps the container in that case; its
   bot has exited and left the active list, so the retirement cannot be repeated by its route, and this route is what is left.

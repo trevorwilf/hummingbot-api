@@ -28,6 +28,8 @@ dependencies = [
     "psycopg2-binary",
     "greenlet",
     "pydantic-settings",
+    # Not imported here. 1.26 has known serious weaknesses; with an engine that still caps it, `uv lock` fails instead.
+    "urllib3>=2.8.0,<3",
 ]
 
 [dependency-groups]
@@ -42,6 +44,9 @@ dev = [
 [tool.uv]
 # No setup.py/Cython build of its own -- uv only needs to manage the dependency venv.
 package = false
+# scripts/set_engine.sh writes `environments` here and `hummingbot` below: the wheel of the owner's engine, see vendor/README.md.
+
+[tool.uv.sources]
 
 [tool.black]
 line-length = 130

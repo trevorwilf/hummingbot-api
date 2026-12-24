@@ -1,5 +1,13 @@
+# The images this build starts from. scripts/build_image.sh gives the digest of each; without one the tag alone counts.
+ARG UV_DIGEST=""
+ARG BUILDER_DIGEST=""
+ARG RUNTIME_DIGEST=""
+
+# Pinned for reproducible builds (the version uv.lock was written with); bump deliberately.
+FROM ghcr.io/astral-sh/uv:0.9.28${UV_DIGEST:+@$UV_DIGEST} AS uv
+
 # Stage 1: Builder stage
-FROM python:3.12-slim-bookworm AS builder
+FROM python:3.12-slim-bookworm${BUILDER_DIGEST:+@$BUILDER_DIGEST} AS builder
 
 # Install build dependencies (a safety net for any dependency without a prebuilt wheel
 # for this interpreter/arch; the PyPI `ta-lib`/`TA-Lib` wheel bundles the TA-Lib C library
@@ -8,8 +16,7 @@ RUN apt-get update && \
     apt-get install -y python3-dev gcc g++ build-essential && \
     rm -rf /var/lib/apt/lists/*
 
-# Pinned for reproducible builds (the version uv.lock was written with); bump deliberately.
-COPY --from=ghcr.io/astral-sh/uv:0.9.28 /uv /usr/local/bin/uv
+COPY --from=uv /uv /usr/local/bin/uv
 
 # Use the image's own system python, not one uv would download: a downloaded standalone
 # interpreter lives outside what the release stage copies below, which would leave
@@ -25,13 +32,16 @@ WORKDIR /hummingbot-api
 
 # Copy only the dependency manifests first (for better layer caching)
 COPY pyproject.toml uv.lock .python-version .
+# The owner's engine: pyproject.toml and uv.lock name the wheel in this folder (vendor/README.md).
+COPY vendor ./vendor
 RUN uv sync --locked --no-dev
 
 # Stage 2: Runtime stage
-FROM python:3.12-slim-bookworm
+FROM python:3.12-slim-bookworm${RUNTIME_DIGEST:+@$RUNTIME_DIGEST}
 
-# Install only runtime dependencies
+# Install only runtime dependencies, and the security updates that the base image does not have yet
 RUN apt-get update && \
+    apt-get upgrade -y && \
     apt-get install -y --no-install-recommends \
     libusb-1.0-0 \
     && rm -rf /var/lib/apt/lists/*
@@ -61,9 +71,11 @@ COPY utils ./utils
 COPY database ./database
 COPY bots/controllers ./bots/controllers
 COPY bots/scripts ./bots/scripts
+# Which engine this image has; scripts/build_image.sh compares it with the labels of the image.
+COPY vendor/ENGINE.json ./vendor/ENGINE.json
 
 # Create necessary directories
-RUN mkdir -p bots/instances bots/conf bots/credentials bots/data bots/archived
+RUN --network=none mkdir -p bots/instances bots/conf bots/credentials bots/data bots/archived
 
 # Expose port
 EXPOSE 8000
