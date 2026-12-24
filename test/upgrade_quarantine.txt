@@ -2,14 +2,9 @@
 # This list may only shrink. Each entry is cleared by the phase named above it; see
 # upgrade/TEST_DISPOSITION.md for the reason. Lines starting with # are comments.
 
-# API-1.1 Packaging and collection (7)
-tests/test_migrations.py::TestMigrateServiceCompatibility::test_alembic_is_a_declared_runtime_dependency
-tests/test_nonkyc_connector_unit.py::TestNonKYCAuth::test_generate_auth_dict_get
-tests/test_nonkyc_connector_unit.py::TestNonKYCAuth::test_generate_auth_dict_post
-tests/test_phase3_hardening.py::TestFix1StatusPollingTask::test_status_polling_started
-tests/test_unified_connector_service.py::TestStartConnectorNetwork::test_all_six_tasks_started
-tests/test_unified_connector_service.py::TestStartConnectorNetwork::test_status_polling_task_is_started
-tests/test_unified_connector_service.py::TestStartConnectorNetwork::test_stop_cleans_up_status_polling
+# The operator (1): added by API-1.1. uv.lock names the engine from PyPI until the operator
+# regenerates it against the engine's own package, which does not exist yet.
+tests/test_packaging.py::test_lock_file_does_not_name_the_pypi_engine
 
 # API-1.2 Database schema (9)
 test/test_migration_failure_aborts_startup.py::TestADuplicateColumnIsStillSwallowed::test_a_plain_already_exists_message_does_not_raise

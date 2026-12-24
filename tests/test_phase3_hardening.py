@@ -23,20 +23,32 @@ REPO = find_repo_root()
 
 
 class TestFix1StatusPollingTask(unittest.TestCase):
-    """P0-2: _status_polling_task must be started in _start_connector_network."""
+    """P0-2: the status of open orders must be polled. The API does it itself, in
+    AccountsService; the connector's own _status_polling_task stays off, or every order
+    would be polled twice."""
 
     def setUp(self):
-        self.source = (REPO / "services" / "unified_connector_service.py").read_text()
+        self.source = (REPO / "services" / "unified_connector_service.py").read_text(encoding="utf-8")
+        self.accounts_source = (REPO / "services" / "accounts_service.py").read_text(encoding="utf-8")
+
+    @staticmethod
+    def _method_body(source, signature):
+        start_idx = source.index(signature)
+        ends = [source.find(marker, start_idx + 10) for marker in ("\n    def ", "\n    async def ")]
+        return source[start_idx:min(end for end in ends if end > 0)]
 
     def test_status_polling_started(self):
-        """_start_connector_network starts _status_polling_task."""
-        # Find the method body
-        start_idx = self.source.find("async def _start_connector_network")
-        stop_idx = self.source.find("async def _stop_connector_network")
-        method_body = self.source[start_idx:stop_idx]
-        self.assertIn("_status_polling_task", method_body,
-                       "_status_polling_task not found in _start_connector_network")
-        self.assertIn("safe_ensure_future", method_body)
+        """AccountsService.start starts the polling loops; the connector does not."""
+        start_body = self._method_body(self.accounts_source, "    def start(self):")
+        self.assertIn("create_task(self.order_status_polling_loop())", start_body)
+        self.assertIn("create_task(self.update_account_state_loop())", start_body)
+
+        loop_body = self._method_body(self.accounts_source, "    async def order_status_polling_loop(self):")
+        self.assertIn("await self._connector_service.sync_all_orders_to_database()", loop_body)
+
+        connector_body = self._method_body(self.source, "    async def _start_connector_network(")
+        self.assertNotIn("_status_polling", connector_body,
+                         "the connector's own status polling would poll every order twice")
 
     def test_status_polling_stopped(self):
         """_stop_connector_network cancels _status_polling_task."""
@@ -46,15 +58,19 @@ class TestFix1StatusPollingTask(unittest.TestCase):
         self.assertIn("_status_polling_task", method_body)
 
     def test_six_tasks_started(self):
-        """_start_connector_network starts exactly 6 background tasks."""
-        start_idx = self.source.find("async def _start_connector_network")
-        stop_idx = self.source.find("async def _stop_connector_network")
-        method_body = self.source[start_idx:stop_idx]
-        task_count = method_body.count("safe_ensure_future")
-        # _user_stream_tracker_task uses _create_user_stream_tracker_task, not safe_ensure_future
-        tracker_count = method_body.count("_create_user_stream_tracker_task")
-        total = task_count + tracker_count
-        self.assertEqual(total, 6, f"Expected 6 tasks, found {total}")
+        """_start_connector_network starts exactly 5 background tasks; the sixth, status
+        polling, is the API's own (test_status_polling_started)."""
+        method_body = self._method_body(self.source, "    async def _start_connector_network(")
+        self.assertEqual(
+            sorted(re.findall(r"connector\.(_\w+_task) = ", method_body)),
+            [
+                "_lost_orders_update_task",
+                "_trading_fees_polling_task",
+                "_trading_rules_polling_task",
+                "_user_stream_event_listener_task",
+                "_user_stream_tracker_task",
+            ],
+        )
 
 
 class TestFix2SecuritySettingsPrefix(unittest.TestCase):

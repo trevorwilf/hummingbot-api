@@ -1,66 +1,125 @@
-"""Tests for Fix 2: _status_polling_task in _start_connector_network."""
+"""Order status polling: which tasks a connector runs, and who polls the orders.
+
+A trading connector runs five background tasks of its own. The status of its orders is
+polled by the API: AccountsService.start() runs one loop that asks the exchange and
+writes the answer, and one that writes the connector's order states every minute. The
+connector's own _status_polling_task therefore stays off; with it every order would be
+polled twice.
+"""
+import asyncio
+from unittest.mock import AsyncMock, MagicMock, call
+
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
+
+from services.accounts_service import AccountsService
+from services.unified_connector_service import UnifiedConnectorService
+
+# task attribute -> the connector method that has to be started for it
+CONNECTOR_TASKS = {
+    "_trading_rules_polling_task": "_trading_rules_polling_loop",
+    "_trading_fees_polling_task": "_trading_fees_polling_loop",
+    "_user_stream_tracker_task": "_create_user_stream_tracker_task",
+    "_user_stream_event_listener_task": "_user_stream_event_listener",
+    "_lost_orders_update_task": "_lost_orders_update_polling_loop",
+}
+
+
+def make_connector_service(connector):
+    """The real service around one connector; only the database write is replaced."""
+    service = UnifiedConnectorService.__new__(UnifiedConnectorService)
+    service._trading_connectors = {"acct-1": {"nonkyc": connector}}
+    service._sync_orders_to_database = AsyncMock()
+    return service
+
+
+def make_accounts_service(connector_service):
+    """The real service with its real loops; what is not order polling is replaced."""
+    service = AccountsService.__new__(AccountsService)
+    service._connector_service = connector_service
+    service.accounts_state = {}
+    service.update_account_state_interval = 300
+    service.order_status_poll_interval = 60
+    service._gateway_poller_started = True  # no Gateway in these tests
+    service.check_all_connectors = AsyncMock()
+    service._get_connector_tokens_info = AsyncMock(return_value=[])
+    service._update_gateway_balances = AsyncMock()
+    service._mirror_gateway_state_to_accounts = MagicMock()
+    service.dump_account_state = AsyncMock()
+    service._sweep_and_prune_idempotency_claims = AsyncMock()
+    return service
+
+
+async def let_tasks_run():
+    for _ in range(20):
+        await asyncio.sleep(0)
 
 
 class TestStartConnectorNetwork:
-    """Verify _start_connector_network starts all required tasks including status polling."""
+    """A connector's five tasks are started, and its orders are polled by the API."""
 
     @pytest.mark.asyncio
     async def test_status_polling_task_is_started(self, mock_connector):
-        """_status_polling_task must be started alongside other network tasks."""
-        from services.unified_connector_service import UnifiedConnectorService
+        """AccountsService.start() starts the loops that poll the order status."""
+        mock_connector.in_flight_orders = {"ord-1": MagicMock()}
+        connectors = make_connector_service(mock_connector)
+        accounts = make_accounts_service(connectors)
 
-        service = UnifiedConnectorService.__new__(UnifiedConnectorService)
+        accounts.start()
+        tasks = [accounts._update_account_state_task, accounts._order_status_polling_task]
+        try:
+            await let_tasks_run()
 
-        with patch("services.unified_connector_service.safe_ensure_future") as mock_sef:
-            mock_sef.side_effect = lambda coro: MagicMock()  # Return a mock task
-
-            await service._start_connector_network(mock_connector)
-
-            # Verify _status_polling_loop was called via safe_ensure_future
-            polling_loop_calls = [
-                call for call in mock_sef.call_args_list
-                if "status_polling" in str(call)
-            ]
-            # Also verify the task attribute was set
-            assert mock_connector._status_polling_task is not None, (
-                "_status_polling_task was not set — this means orders won't be "
-                "polled via REST if WebSocket disconnects"
-            )
+            assert not any(task.done() for task in tasks), "a polling loop ended"
+            # The exchange was asked for the open orders ...
+            mock_connector._update_order_status.assert_awaited_once()
+            # ... and both loops wrote the connector's order states.
+            assert connectors._sync_orders_to_database.await_args_list == [
+                call(mock_connector, "acct-1", "nonkyc")
+            ] * 2
+        finally:
+            for task in tasks:
+                task.cancel()
 
     @pytest.mark.asyncio
     async def test_all_six_tasks_started(self, mock_connector):
-        """All 6 network tasks must be started."""
-        from services.unified_connector_service import UnifiedConnectorService
+        """Five tasks on the connector; the sixth, status polling, is the API's (above)."""
+        service = make_connector_service(mock_connector)
 
-        service = UnifiedConnectorService.__new__(UnifiedConnectorService)
+        await service._start_connector_network(mock_connector)
+        try:
+            await let_tasks_run()
 
-        with patch("services.unified_connector_service.safe_ensure_future") as mock_sef:
-            mock_sef.side_effect = lambda coro: MagicMock()
+            for task_name, starter in CONNECTOR_TASKS.items():
+                assert getattr(mock_connector, task_name) is not None, f"{task_name} was not started"
+                getattr(mock_connector, starter).assert_called_once_with()
 
-            await service._start_connector_network(mock_connector)
+            # Neither directly nor through start_network(), which starts it as well.
+            assert mock_connector._status_polling_task is None
+            mock_connector._status_polling_loop.assert_not_called()
+            mock_connector.start_network.assert_not_called()
+        finally:
+            for task_name in CONNECTOR_TASKS:
+                getattr(mock_connector, task_name).cancel()
 
-            expected_tasks = [
-                "_trading_rules_polling_task",
-                "_trading_fees_polling_task",
-                "_status_polling_task",
-                "_user_stream_event_listener_task",
-                "_lost_orders_update_task",
-            ]
-            for task_name in expected_tasks:
-                assert getattr(mock_connector, task_name, None) is not None, (
-                    f"{task_name} was not started"
-                )
-            # user_stream_tracker is set via _create_user_stream_tracker_task
-            assert mock_connector._user_stream_tracker_task is not None
+    @pytest.mark.asyncio
+    async def test_start_stops_a_leftover_status_task(self, mock_connector):
+        """A status task that something else started does not survive the start."""
+        service = make_connector_service(mock_connector)
+        leftover = MagicMock()
+        mock_connector._status_polling_task = leftover
+
+        await service._start_connector_network(mock_connector)
+        try:
+            leftover.cancel.assert_called_once()
+            assert mock_connector._status_polling_task is None
+        finally:
+            for task_name in CONNECTOR_TASKS:
+                getattr(mock_connector, task_name).cancel()
 
     @pytest.mark.asyncio
     async def test_stop_cleans_up_status_polling(self, mock_connector):
         """_stop_connector_network must cancel _status_polling_task."""
-        from services.unified_connector_service import UnifiedConnectorService
-
-        service = UnifiedConnectorService.__new__(UnifiedConnectorService)
+        service = make_connector_service(mock_connector)
 
         # Give the connector a running task
         mock_task = MagicMock()
@@ -70,3 +129,4 @@ class TestStartConnectorNetwork:
 
         mock_task.cancel.assert_called_once()
         assert mock_connector._status_polling_task is None
+        mock_connector.stop_network.assert_awaited_once()

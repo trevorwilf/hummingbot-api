@@ -7,92 +7,58 @@
 #
 # It handles all three database states safely and idempotently:
 #
-#   * fresh    (empty DB, no tables)          -> `alembic upgrade head` builds the whole schema.
+#   * fresh    (none of the API's tables)      -> `alembic upgrade head` builds the whole schema.
 #   * legacy   (deployed before this release: -> `alembic stamp 0001_baseline` adopts the
 #               tables exist, no alembic_version)   existing schema, THEN `alembic upgrade head`
-#                                                   applies the phase 7/8 delta (revision 0002).
-#   * migrated (alembic_version already set)   -> `alembic upgrade head` is a no-op.
+#                                                   applies every later revision.
+#   * migrated (alembic_version already set)   -> `alembic upgrade head` applies what is missing.
 #
 # The stamp branch is self-disabling: once a legacy DB is adopted, alembic_version exists, so
 # every later run takes the plain upgrade path. A stamp NEVER runs against a DB alembic already
-# tracks, and never against a fresh empty DB -- only against a pre-existing, untracked schema.
+# tracks, and never against a fresh empty DB -- only against a pre-existing, untracked schema
+# whose table and column names match revision 0001_baseline. database/baseline_adoption.py makes
+# that comparison; it only reads, and it refuses a database that lacks a table or a column.
 #
-# Assumption for the adopt path: a legacy DB's schema equals revision 0001_baseline (the schema
-# the pre-release image deployed). That is the exact contract 0001_baseline was written to
-# reproduce; a database older than that baseline would need a different adoption point.
+# Every state this script cannot handle ends with a non-zero exit code. Ending with success
+# without having migrated leaves an API that refuses to start and nothing that says why.
 set -euo pipefail
 
 # The baseline revision a legacy (pre-release) database is stamped at before the delta applies.
 # Must match alembic/versions/0001_baseline_*.py. Kept next to that file, in the same image.
 BASELINE_REVISION="0001_baseline"
 
-# A table the baseline schema always contains. Its presence WITHOUT an alembic_version table is
-# exactly what distinguishes a legacy deployed DB (adopt) from a fresh empty one (build).
-SENTINEL_TABLE="account_states"
-
 log() { echo "[migrate] $*"; }
-
-# The alembic + asyncpg dependencies live in the hummingbot-api conda env. The image already
-# puts that env on PATH, so this activation is belt-and-suspenders -- and lets the script run
-# unchanged in a plain shell where the env is not yet active.
-if [ -f /opt/conda/etc/profile.d/conda.sh ]; then
-  # shellcheck disable=SC1091
-  . /opt/conda/etc/profile.d/conda.sh
-  conda activate hummingbot-api 2>/dev/null || true
-fi
+fail() { log "ERROR: $*" >&2; exit 1; }
 
 # App dir. HBOT_API_DIR is an optional override used only by the test harness; production
 # leaves it unset and falls back to the image's install path.
 if [ -n "${HBOT_API_DIR:-}" ]; then
-  cd "$HBOT_API_DIR" || { log "app dir '$HBOT_API_DIR' not found -- skipping."; exit 0; }
+  cd "$HBOT_API_DIR" || fail "application folder '$HBOT_API_DIR' not found. Nothing was migrated."
 else
-  cd /hummingbot-api 2>/dev/null || cd /app 2>/dev/null || { log "app dir not found -- skipping."; exit 0; }
+  cd /hummingbot-api 2>/dev/null || cd /app 2>/dev/null \
+    || fail "application folder not found (/hummingbot-api or /app). Nothing was migrated."
 fi
 
-if [ ! -f alembic.ini ]; then
-  log "No alembic.ini in image -- skipping (scaffold Alembic to enable)."
-  exit 0
+[ -f alembic.ini ] || fail "alembic.ini is missing in $PWD. Nothing was migrated."
+compgen -G "alembic/versions/*.py" > /dev/null \
+  || fail "alembic/versions in $PWD is missing or holds no revision. Nothing was migrated."
+
+log "alembic.ini and revisions found -- detecting database state..."
+
+# python, alembic and asyncpg come from the image's venv, which the Dockerfile puts on PATH.
+# Prints exactly "yes" or "no"; its messages go to stderr.
+if ! NEED_STAMP="$(python -m database.baseline_adoption < /dev/null)"; then
+  fail "database state check failed; see the message above. Is the database reachable and DATABASE_URL set correctly?"
 fi
 
-log "alembic.ini found -- detecting database state..."
-
-# Probe with the same driver the app uses (asyncpg). to_regclass() returns NULL for an absent
-# relation, so neither check raises on a missing table. Prints exactly "yes" or "no".
-if ! NEED_STAMP="$(
-python - "$SENTINEL_TABLE" <<'PY'
-import asyncio
-import os
-import sys
-
-import asyncpg
-
-sentinel = "public." + sys.argv[1]
-# SQLAlchemy's async URL (postgresql+asyncpg://...) -> the plain libpq URL asyncpg.connect wants.
-url = os.environ["DATABASE_URL"].replace("+asyncpg", "")
-
-
-async def probe():
-    conn = await asyncpg.connect(url)
-    try:
-        has_version = await conn.fetchval("SELECT to_regclass('public.alembic_version') IS NOT NULL")
-        has_schema = await conn.fetchval("SELECT to_regclass($1) IS NOT NULL", sentinel)
-    finally:
-        await conn.close()
-    # Stamp only when the schema exists but alembic is not yet tracking it (the legacy case).
-    print("yes" if (not has_version and has_schema) else "no")
-
-
-asyncio.run(probe())
-PY
-)"; then
-  log "ERROR: database state probe failed. Is the database reachable and DATABASE_URL set correctly?" >&2
-  exit 1
-fi
-
-if [ "$NEED_STAMP" = "yes" ]; then
-  log "pre-existing schema without alembic_version -- stamping $BASELINE_REVISION for one-time adoption."
-  alembic stamp "$BASELINE_REVISION"
-fi
+case "$NEED_STAMP" in
+  yes)
+    log "pre-existing schema without alembic_version -- stamping $BASELINE_REVISION for one-time adoption."
+    alembic stamp "$BASELINE_REVISION"
+    ;;
+  no) ;;
+  *) fail "database state check gave no clear answer. Nothing was migrated." ;;
+esac
 
 log "running: alembic upgrade head"
 alembic upgrade head

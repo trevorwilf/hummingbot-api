@@ -24,9 +24,12 @@ the real check function runs against a real database.
 """
 import asyncio
 import os
+import re
 import shutil
 import stat
 import subprocess
+import sys
+import tomllib
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -37,12 +40,15 @@ from alembic.migration import MigrationContext
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.exc import IntegrityError
 
+from database import baseline_adoption
+from database.baseline_adoption import needs_baseline_stamp
 from database.connection import AsyncDatabaseManager
 from database.migration_state import (
     BASELINE_REVISION,
     MigrationStateError,
     alembic_config,
     check_schema_at_head,
+    get_current_revision,
     get_head_revision,
 )
 from database.models import Base
@@ -484,9 +490,8 @@ class TestMigrateServiceCompatibility:
         """The scaffold existing in the CHECKOUT is not enough: neither the
         migrate service nor the API container mounts the repo root — they run
         from the built image. If the Dockerfile does not COPY alembic.ini and
-        alembic/ into /hummingbot-api, the migrate service takes its silent
-        `[ -f alembic.ini ]` skip branch and the API's startup check has no
-        scaffold to read (CDX-R01).
+        alembic/ into /hummingbot-api, the migrate service fails and the API's
+        startup check has no scaffold to read (CDX-R01).
 
         Mutation this catches: reverting the Dockerfile copy line to
         `COPY main.py config.py deps.py ./` (dropping alembic.ini) — the
@@ -503,17 +508,22 @@ class TestMigrateServiceCompatibility:
 
         assert _copied("alembic.ini"), (
             "Dockerfile must COPY alembic.ini into the image; without it the "
-            "migrate service skips migrations and the API cannot verify head."
+            "migrate service fails and the API cannot verify head."
         )
         assert _copied("alembic"), "Dockerfile must COPY the alembic/ directory into the image."
 
     def test_alembic_is_a_declared_runtime_dependency(self):
         """The API imports alembic at startup (database/migration_state.py) and
         the migrate service invokes the alembic CLI. alembic is not a transitive
-        dependency of anything in environment.yml, so it must be declared
-        explicitly or the rebuilt image would lack it entirely (CDX-R01)."""
-        env_yml = (REPO_ROOT / "environment.yml").read_text(encoding="utf-8")
-        assert "alembic" in env_yml, "environment.yml must declare the alembic dependency."
+        dependency of anything in pyproject.toml, so it must be declared
+        explicitly or the rebuilt image would lack it entirely (CDX-R01). The
+        image installs with --no-dev, so the dev group does not count."""
+        pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        declared = {re.match(r"[A-Za-z0-9._-]+", dependency).group().lower()
+                    for dependency in pyproject["project"]["dependencies"]}
+        # asyncpg is the driver the migrate service connects with.
+        assert {"alembic", "asyncpg"} <= declared, \
+            "pyproject.toml must declare alembic and asyncpg as runtime dependencies."
 
     def test_env_resolves_target_db_from_settings(self, monkeypatch, tmp_path):
         """The migrate service passes the database ONLY via DATABASE_URL, and
@@ -617,14 +627,114 @@ class TestMigrateScriptWiring:
         text = MIGRATE_SCRIPT.read_text(encoding="utf-8")
         assert f'BASELINE_REVISION="{BASELINE_REVISION}"' in text
 
-    def test_script_stamps_only_untracked_existing_schema(self):
-        """The safety invariant of the adopt decision, asserted on the probe's
-        own predicate: it may signal a stamp ONLY when there is no
-        alembic_version table AND the schema already exists. Stamping a database
-        alembic already tracks, or a fresh empty one, is the bug this guards.
+    def test_script_stamps_only_untracked_existing_schema(self, tmp_path):
+        """The safety invariant of the adopt decision, asserted on the probe the
+        script runs: it may signal a stamp ONLY when there is no alembic_version
+        table AND the schema already exists. Stamping a database alembic already
+        tracks, or a fresh empty one, is the bug this guards.
         """
-        text = MIGRATE_SCRIPT.read_text(encoding="utf-8")
-        assert "not has_version and has_schema" in text
+        script = MIGRATE_SCRIPT.read_text(encoding="utf-8")
+        assert "python -m database.baseline_adoption" in script
+
+        assert probe(db_url(tmp_path)) is False  # fresh
+        url = upgrade_to(tmp_path, BASELINE_REVISION)
+        assert probe(url) is False  # tracked
+        execute(url, "DROP TABLE alembic_version")
+        assert probe(url) is True  # legacy
+
+
+def execute(url: str, *statements: str) -> None:
+    with create_engine(url).begin() as conn:
+        for statement in statements:
+            conn.execute(text(statement))
+
+
+def probe(url: str) -> bool:
+    with create_engine(url).connect() as conn:
+        return needs_baseline_stamp(conn)
+
+
+def legacy_database(tmp_path: Path) -> str:
+    """The deployed schema as the pre-alembic image left it: no version table."""
+    url = upgrade_to(tmp_path, BASELINE_REVISION)
+    execute(url, "DROP TABLE alembic_version")
+    return url
+
+
+class TestBaselineComparison:
+    """An untracked database is adopted only when its table and column names are
+    those of revision 0001_baseline. Before, one table (account_states) decided."""
+
+    def test_the_expected_names_are_those_of_the_baseline_revision(self, tmp_path):
+        inspector = inspect(create_engine(legacy_database(tmp_path)))
+        expected = {table: {c["name"] for c in inspector.get_columns(table)}
+                    for table in inspector.get_table_names()}
+        assert baseline_adoption.baseline_columns() == expected
+        assert {"account_states", "orders", "trades", "bot_runs"} <= set(expected)
+
+    def test_a_missing_column_is_refused_by_name(self, tmp_path):
+        url = legacy_database(tmp_path)
+        execute(url, "ALTER TABLE trades DROP COLUMN fee_currency")
+        with pytest.raises(MigrationStateError, match=r"Missing: column trades\.fee_currency\."):
+            probe(url)
+
+    @pytest.mark.parametrize("table", ["position_holds", "account_states"])
+    def test_a_missing_table_is_refused_by_name(self, tmp_path, table):
+        """account_states included: without it the old check took the database for
+        an empty one and tried to build the schema over the existing tables."""
+        url = legacy_database(tmp_path)
+        execute(url, f"DROP TABLE {table}")
+        with pytest.raises(MigrationStateError, match=rf"Missing: table {table}\."):
+            probe(url)
+
+    def test_everything_that_is_missing_is_named_at_once(self, tmp_path):
+        url = legacy_database(tmp_path)
+        execute(url, "DROP TABLE gateway_swaps",
+                "ALTER TABLE orders DROP COLUMN fee_paid",
+                "ALTER TABLE orders DROP COLUMN error_message")
+        with pytest.raises(MigrationStateError) as exc:
+            probe(url)
+        assert "table gateway_swaps, column orders.error_message, column orders.fee_paid" in str(exc.value)
+
+    def test_more_than_the_baseline_is_allowed_and_logged(self, tmp_path, capsys):
+        """Other projects of the owner use the same server."""
+        url = legacy_database(tmp_path)
+        execute(url, "CREATE TABLE other_project (id INTEGER)",
+                "ALTER TABLE orders ADD COLUMN other_note TEXT")
+        assert probe(url) is True
+        output = capsys.readouterr()
+        assert "other_project" in output.err
+        assert "orders.other_note" in output.err
+        assert output.out == ""  # stdout is what the script reads the answer from
+
+    def test_foreign_tables_alone_are_not_a_legacy_schema(self, tmp_path):
+        url = db_url(tmp_path)
+        execute(url, "CREATE TABLE other_project (id INTEGER)")
+        assert probe(url) is False
+
+    @pytest.mark.parametrize("damage", [None, "DROP TABLE position_holds"])
+    def test_the_comparison_only_reads(self, tmp_path, damage):
+        url = legacy_database(tmp_path)
+        if damage:
+            execute(url, damage)
+        before = (tmp_path / "api.db").read_bytes()
+        try:
+            probe(url)
+        except MigrationStateError:
+            assert damage
+        assert (tmp_path / "api.db").read_bytes() == before
+
+    def test_the_command_answers_on_stdout_and_refuses_with_an_exit_code(self, tmp_path, monkeypatch, capsys):
+        url = legacy_database(tmp_path)
+        monkeypatch.setenv("DATABASE_URL", url)
+        assert baseline_adoption.main() == 0
+        assert capsys.readouterr().out == "yes\n"
+
+        execute(url, "DROP TABLE position_holds")
+        assert baseline_adoption.main() == 1
+        output = capsys.readouterr()
+        assert output.out == ""
+        assert "table position_holds" in output.err
 
 
 @pytest.mark.skipif(_BASH is None,
@@ -632,20 +742,26 @@ class TestMigrateScriptWiring:
 class TestMigrateScriptBehavior:
     """Drive the REAL scripts/run-migrations.sh through every branch with the
     database probe and alembic CLI stubbed, asserting the exact command
-    sequence. This is the orchestration the production migrate service performs;
-    only the probe's SQL (Postgres to_regclass) and the alembic CLI are stubbed.
+    sequence. This is the orchestration the production migrate service performs.
+    The last two tests stub nothing: real probe, real alembic, a real database.
     """
 
     @staticmethod
     def _write_exec(path: Path, body: str) -> None:
-        path.write_text(body, encoding="utf-8")
+        path.write_text(body, encoding="utf-8", newline="\n")
         path.chmod(path.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
 
-    def _run(self, tmp_path, probe_out="no", probe_fail=False, with_ini=True):
+    def _run(self, tmp_path, probe_out="no", probe_fail=False, with_ini=True,
+             with_app=True, versions=("0001_baseline.py",)):
         appdir = tmp_path / "app"
-        appdir.mkdir()
-        if with_ini:
-            (appdir / "alembic.ini").write_text("", encoding="utf-8")
+        if with_app:
+            appdir.mkdir()
+            if with_ini:
+                (appdir / "alembic.ini").write_text("", encoding="utf-8")
+            if versions is not None:
+                (appdir / "alembic" / "versions").mkdir(parents=True)
+                for name in versions:
+                    (appdir / "alembic" / "versions" / name).write_text("", encoding="utf-8")
 
         bindir = tmp_path / "bin"
         bindir.mkdir()
@@ -653,7 +769,7 @@ class TestMigrateScriptBehavior:
         # Stub alembic: record each invocation, one per line.
         self._write_exec(bindir / "alembic",
                          '#!/usr/bin/env bash\necho "alembic $*" >> "$ALEMBIC_LOG"\n')
-        # Stub python: consume the heredoc probe on stdin, then emit yes/no (or fail).
+        # Stub python: drain stdin, then emit the probe's answer (or fail).
         py = '#!/usr/bin/env bash\ncat > /dev/null\n'
         py += 'echo "boom" >&2\nexit 1\n' if probe_fail else f'echo "{probe_out}"\n'
         self._write_exec(bindir / "python", py)
@@ -693,13 +809,59 @@ class TestMigrateScriptBehavior:
         assert proc.returncode != 0
         assert calls == []
 
-    def test_absent_scaffold_skips_cleanly(self, tmp_path):
-        """No alembic.ini in the image (old build) -> graceful skip, exit 0, no
-        alembic invocation. This is what lets the new stack command deploy
-        against an image built before the script existed."""
-        proc, calls = self._run(tmp_path, with_ini=False)
-        assert proc.returncode == 0
+    @pytest.mark.parametrize("broken, named", [
+        ({"with_app": False}, "application folder"),
+        ({"with_ini": False}, "alembic.ini"),
+        ({"versions": None}, "alembic/versions"),
+        ({"versions": ()}, "alembic/versions"),
+    ])
+    def test_absent_scaffold_fails(self, tmp_path, broken, named):
+        """A part of the scaffold is missing from the image -> non-zero exit, the
+        missing part named, no alembic invocation. It used to exit 0; the API
+        then refused to start and nothing said that no migration had run."""
+        proc, calls = self._run(tmp_path, **broken)
+        assert proc.returncode != 0
+        assert named in proc.stderr
         assert calls == []
+
+    def test_unclear_probe_answer_aborts_before_touching_the_database(self, tmp_path):
+        """Anything but yes or no is not an answer, and must not count as "no"."""
+        proc, calls = self._run(tmp_path, probe_out="something printed on import")
+        assert proc.returncode != 0
+        assert calls == []
+
+    def _run_real(self, tmp_path, url):
+        bindir = tmp_path / "bin"
+        bindir.mkdir()
+        # tr: python writes \r\n on Windows; in the image there is nothing to remove.
+        self._write_exec(bindir / "python",
+                         '#!/usr/bin/env bash\nset -o pipefail\n"$REAL_PYTHON" "$@" | tr -d "\\r"\n')
+        self._write_exec(bindir / "alembic",
+                         '#!/usr/bin/env bash\nexec "$REAL_PYTHON" -m alembic "$@"\n')
+        env = dict(os.environ)
+        env["PATH"] = f"{bindir}{os.pathsep}{env['PATH']}"
+        env["REAL_PYTHON"] = sys.executable
+        env["HBOT_API_DIR"] = str(REPO_ROOT)
+        env["DATABASE_URL"] = url
+        env["MSYS2_ENV_CONV_EXCL"] = "DATABASE_URL"  # Git Bash must not rewrite the URL
+        return subprocess.run([_BASH, str(MIGRATE_SCRIPT)],
+                              env=env, capture_output=True, text=True)
+
+    def test_a_legacy_database_ends_at_head(self, tmp_path):
+        url = legacy_database(tmp_path)
+        proc = self._run_real(tmp_path, url)
+        assert proc.returncode == 0, proc.stderr
+        with create_engine(url).connect() as conn:
+            assert get_current_revision(conn) == get_head_revision()
+
+    def test_a_database_that_is_not_the_baseline_is_left_untouched(self, tmp_path):
+        url = legacy_database(tmp_path)
+        execute(url, "ALTER TABLE trades DROP COLUMN fee_currency")
+        before = (tmp_path / "api.db").read_bytes()
+        proc = self._run_real(tmp_path, url)
+        assert proc.returncode != 0
+        assert "column trades.fee_currency" in proc.stderr
+        assert (tmp_path / "api.db").read_bytes() == before
 
 
 # ===========================================================================

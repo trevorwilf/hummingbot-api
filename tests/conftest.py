@@ -50,6 +50,12 @@ def mock_connector():
     connector._user_stream_event_listener = AsyncMock()
     connector._lost_orders_update_polling_loop = AsyncMock()
 
+    # Coroutines in the engine that the connector service awaits
+    connector.start_network = AsyncMock()
+    connector.stop_network = AsyncMock()
+    connector._update_balances = AsyncMock()
+    connector._update_order_status = AsyncMock()
+
     return connector
 
 
