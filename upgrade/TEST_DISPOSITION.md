@@ -78,6 +78,8 @@ API-2.2 cleared its 8 entries:
 - `test_no_hardcoded_network_mode_host` passes unchanged with the corrected comment.
 - Not in the list, but changed with the rule: `test_missing_source_is_warned_and_skipped` of `test_copyforward_controller_flag.py` is
   now `test_missing_source_is_refused_and_nothing_is_staged`.
+- The tests of a link out of the controllers folder make a real one. Where Windows does not allow a symbolic link to a file, they
+  use a junction to its folder, so they never skip.
 
 ## What only PostgreSQL can prove
 

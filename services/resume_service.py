@@ -250,6 +250,13 @@ def parse_controller_resume_flag(source_text: str, *, controller_name: str) -> C
             )
         return ControllerResumeFlag(present=False, mode="off")
     if spelling is _FLAG_ABSENT:
+        if _merges_in_resume_mode(source_text):
+            raise ResumeError(
+                ResumeAbortReason.RESUME_FLAG_INVALID,
+                f"Controller '{controller_name}' gets resume_mode through a YAML merge "
+                f"('<<'), where it cannot be stripped for the engine. Write it as a "
+                f"top-level line of its own.",
+            )
         return ControllerResumeFlag(present=False, mode="off")
     if spelling == "latest":
         return ControllerResumeFlag(present=True, mode="latest")
@@ -260,6 +267,18 @@ def parse_controller_resume_flag(source_text: str, *, controller_name: str) -> C
         f"Controller '{controller_name}' has resume_mode={spelling!r}; the only "
         f"accepted values are 'latest' and 'off'.",
     )
+
+
+def _merges_in_resume_mode(source_text: str) -> bool:
+    """True iff the LOADED document has a top-level ``resume_mode``. Asked only when
+    no top-level key spells it, so a merge key (``<<: {resume_mode: latest}``)
+    brought it in: ``yaml.compose`` leaves merges unresolved, the engine's load does
+    not. Text that composes but does not load stays non-flagged, as malformed text."""
+    try:
+        loaded = yaml.safe_load(source_text)
+    except (yaml.YAMLError, ValueError):
+        return False
+    return isinstance(loaded, dict) and CONTROLLER_RESUME_MODE_KEY in loaded
 
 
 def _source_has_top_level_resume_mode_line(source_text: str) -> bool:
@@ -3613,6 +3632,8 @@ async def preview_resume(
     """
     import tempfile
 
+    from services.docker_service import DockerService  # which imports this module
+
     bots_path = Path(bots_path)
 
     # CLA-008 P1 — the target the DEPLOY would use, derived with the deploy's own
@@ -3647,22 +3668,20 @@ async def preview_resume(
         controller_resume_flags: Dict[str, str] = {}
         controllers_dst = tmp_instance_dir / "conf" / "controllers"
         controllers_dst.mkdir(parents=True)
-        for ctrl_name in ctrl_names:
-            src = bots_path / "conf" / "controllers" / ctrl_name
-            if not src.is_file():
-                # The deploy refuses this, so the preview must not promise that it would succeed.
-                raise ResumeError(
-                    ResumeAbortReason.CONTROLLER_CONFIG_MISSING,
-                    f"Controller config '{ctrl_name}' was not found at '{src}'.",
-                )
-            source_text = src.read_bytes().decode("utf-8")
+        # The deploy's own check, for the whole list before the first file is read: the preview must
+        # not promise a deploy that is refused.
+        located = DockerService._locate_controller_configs(
+            ctrl_names, str(bots_path / "conf" / "controllers"), str(controllers_dst)
+        )
+        for ctrl_name, src, dst in located:
+            source_text = Path(src).read_bytes().decode("utf-8")
             staged_text, flag = stage_controller_config(source_text, controller_name=ctrl_name)
             controller_resume_flags[ctrl_name] = flag.mode
             if flag.present:
-                with open(controllers_dst / ctrl_name, "w", encoding="utf-8", newline="") as fh:
+                with open(dst, "w", encoding="utf-8", newline="") as fh:
                     fh.write(staged_text)
             else:
-                shutil.copy2(src, controllers_dst / ctrl_name)
+                shutil.copy2(src, dst)
 
         # Stage conf_client.yml for the sqlite-mode check.
         credentials_profile = getattr(deployment, "credentials_profile", None)

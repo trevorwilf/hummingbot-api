@@ -3,8 +3,11 @@
 The real ``create_hummingbot_instance`` runs on a real folder tree. Only the Docker client is a
 stand-in. An unsafe controller name is tested in ``test/test_deploy_controllers_path_traversal.py``.
 """
+import builtins
+import io
 import os
 import shutil
+from contextlib import contextmanager
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -13,8 +16,8 @@ from docker.errors import NotFound
 from fastapi import HTTPException
 
 from config import BrokerSettings, settings
-from models import V2ControllerDeployment
-from routers.bot_orchestration import deploy_v2_controllers
+from models import V2ControllerDeployment, V2ScriptDeployment
+from routers.bot_orchestration import deploy_v2_controllers, deploy_v2_script
 from services import docker_service
 from services.docker_service import DockerService
 from services.resume_service import ResumeAbortReason, ResumeError, preview_resume
@@ -81,6 +84,55 @@ def assert_nothing_deployed(bots, client):
     client.containers.run.assert_not_called()
 
 
+@contextmanager
+def recorded_files(monkeypatch):
+    """The names of all files that are opened or copied. ``pathlib`` opens through ``io.open``."""
+    opened = []
+
+    def recorded(real):
+        def call(path, *args, **kwargs):
+            if not isinstance(path, int):  # not a descriptor
+                opened.append(os.path.basename(str(path)))
+            return real(path, *args, **kwargs)
+        return call
+
+    with monkeypatch.context() as patched:
+        patched.setattr(builtins, "open", recorded(builtins.open))
+        patched.setattr(io, "open", recorded(io.open))
+        for copy in ("copy2", "copytree"):
+            patched.setattr(shutil, copy, recorded(getattr(shutil, copy)))
+        yield opened
+
+
+def link_out(link, target):
+    """A real link to the file ``target``. Windows allows that only with a privilege; a junction to
+    the folder of ``target`` needs none and resolves outside just the same."""
+    try:
+        os.symlink(target, link)
+    except OSError:
+        if os.name != "nt":
+            raise
+        import _winapi
+
+        _winapi.CreateJunction(str(target.parent), str(link))
+
+
+def break_the_second_copy(monkeypatch):
+    """The disk is full at the second controller. Returns what was staged before it."""
+    real_copy, staged = shutil.copy2, []
+
+    def copy(src, dst, *args, **kwargs):
+        if os.path.basename(dst) == "xmr.yml":
+            staged.extend(os.listdir(os.path.dirname(dst)))
+            with open(dst, "wb") as half:
+                half.write(XMR[:10])
+            raise OSError("disk full")
+        return real_copy(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "copy2", copy)
+    return staged
+
+
 # ---------------------------------------------------------------------------
 # A normal deployment
 # ---------------------------------------------------------------------------
@@ -109,22 +161,53 @@ async def test_a_deployment_with_two_controllers(bots, client, monkeypatch):
     assert client.containers.run.call_args.kwargs["environment"]["SCRIPT_CONFIG"] == SCRIPT
 
 
+@pytest.mark.parametrize("name", [NAME, SCRIPT], ids=["without_the_extension", "with_the_extension"])
+async def test_the_script_route_takes_the_name_with_or_without_its_extension(bots, client, name):
+    """``GET /scripts/configs/`` lists the names without it, and the request model documents that form."""
+    bots_manager = MagicMock(create_bot_run=AsyncMock())
+    request = V2ScriptDeployment(
+        instance_name="SCRIPT_BOT", credentials_profile="master_account", script_config=name)
+
+    response = await deploy_v2_script(request, docker_manager=make_service(client), bots_manager=bots_manager)
+
+    assert response["success"] is True
+    conf = bots / "instances" / response["unique_instance_name"] / "conf"
+    assert os.listdir(conf / "scripts") == [SCRIPT]
+    assert sorted(os.listdir(conf / "controllers")) == ["ltc.yml", "xmr.yml"]
+    assert client.containers.run.call_args.kwargs["environment"]["SCRIPT_CONFIG"] == SCRIPT
+
+
+@pytest.mark.parametrize("content", [b"script_file_name: own.py\n", b"controllers_config:\n", b"controllers_config: []\n"],
+                         ids=["absent", "blank", "empty"])
+async def test_a_script_that_names_no_controller_is_deployed(bots, client, content):
+    (bots / "conf/scripts" / SCRIPT).write_bytes(content)
+
+    response = await make_service(client).create_hummingbot_instance(deployment())
+
+    assert response["success"] is True
+    assert not (bots / "instances" / NAME / "conf/controllers").exists()
+
+
 # ---------------------------------------------------------------------------
 # Refused, and nothing is left
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("is_a_folder", [False, True], ids=["no_file", "a_folder"])
-async def test_a_missing_controller_refuses_the_deployment(bots, client, is_a_folder):
+async def test_a_missing_controller_refuses_the_deployment(bots, client, monkeypatch, is_a_folder):
     if is_a_folder:
         (bots / "conf/controllers/gone.yml").mkdir()
     write_script(bots, ["ltc.yml", "gone.yml", "xmr.yml"])
 
-    with pytest.raises(ResumeError) as refused:
+    with recorded_files(monkeypatch) as opened, pytest.raises(ResumeError) as refused:
         await make_service(client).create_hummingbot_instance(deployment())
 
     assert refused.value.reason is ResumeAbortReason.CONTROLLER_CONFIG_MISSING
     assert "'gone.yml'" in refused.value.message
+    assert opened == [SCRIPT]  # no credentials, and not the controller before it
     assert_nothing_deployed(bots, client)
+
+
+NOT_A_LIST = "controllers_config is not a list"
 
 
 @pytest.mark.parametrize("content, why", [
@@ -133,36 +216,31 @@ async def test_a_missing_controller_refuses_the_deployment(bots, client, is_a_fo
     (b"controllers_config:\n  - xmr.yml  # \xe9\n", "codec can't decode"),
     (b"", "empty or not a mapping"),
     (b"- xmr.yml\n", "empty or not a mapping"),
-    (b"controllers_config: xmr.yml\n", "not a list"),
-], ids=["no_file", "broken_yaml", "not_utf8", "empty", "a_list", "names_as_text"])
-async def test_an_unreadable_script_config_refuses_the_deployment(bots, client, content, why):
+    (b"controllers_config: xmr.yml\n", NOT_A_LIST),
+    (b"controllers_config: false\n", NOT_A_LIST),
+    (b"controllers_config: 0\n", NOT_A_LIST),
+    (b"controllers_config: {}\n", NOT_A_LIST),
+    (b"controllers_config: ''\n", NOT_A_LIST),
+], ids=["no_file", "broken_yaml", "not_utf8", "empty", "a_list", "names_as_text", "false", "zero", "a_mapping", "no_text"])
+async def test_an_unreadable_script_config_refuses_the_deployment(bots, client, monkeypatch, content, why):
     """The bot started all the same, without its ladder."""
     script = bots / "conf/scripts" / SCRIPT
     script.unlink()
     if content is not None:
         script.write_bytes(content)
 
-    with pytest.raises(ResumeError) as refused:
+    with recorded_files(monkeypatch) as opened, pytest.raises(ResumeError) as refused:
         await make_service(client).create_hummingbot_instance(deployment())
 
     assert refused.value.reason is ResumeAbortReason.SCRIPT_CONFIG_UNREADABLE
     assert f"'{SCRIPT}'" in refused.value.message and why in refused.value.message
+    assert opened == ([] if content is None else [SCRIPT])
     assert_nothing_deployed(bots, client)
 
 
 async def test_a_copy_that_fails_half_way_leaves_nothing(bots, client, monkeypatch):
     """The disk is full at the second controller. That was logged, and the bot started with the first."""
-    real_copy, staged = shutil.copy2, []
-
-    def copy(src, dst, *args, **kwargs):
-        if os.path.basename(dst) == "xmr.yml":
-            staged.extend(os.listdir(os.path.dirname(dst)))
-            with open(dst, "wb") as half:
-                half.write(XMR[:10])
-            raise OSError("disk full")
-        return real_copy(src, dst, *args, **kwargs)
-
-    monkeypatch.setattr(shutil, "copy2", copy)
+    staged = break_the_second_copy(monkeypatch)
 
     with pytest.raises(OSError, match="disk full"):
         await make_service(client).create_hummingbot_instance(deployment())
@@ -171,13 +249,54 @@ async def test_a_copy_that_fails_half_way_leaves_nothing(bots, client, monkeypat
     assert_nothing_deployed(bots, client)
 
 
-async def test_the_preview_refuses_a_missing_controller_as_well(bots, client):
-    with pytest.raises(ResumeError) as refused:
+async def test_the_preview_refuses_a_missing_controller_as_well(bots, client, monkeypatch):
+    with recorded_files(monkeypatch) as opened, pytest.raises(ResumeError) as refused:
         await preview_resume(
             deployment=deployment(controllers_config=["xmr", "gone"]), bots_path=bots, docker_client=client)
 
     assert refused.value.reason is ResumeAbortReason.CONTROLLER_CONFIG_MISSING
     assert "'gone.yml'" in refused.value.message
+    assert opened == []  # not the one before it either
+
+
+async def deploy_or_preview(call, bots, client, controllers):
+    """The deployment reads the names from the script, the preview takes them from the request."""
+    request = deployment(controllers_config=controllers)
+    if call == "preview":
+        return await preview_resume(deployment=request, bots_path=bots, docker_client=client)
+    return await make_service(client).create_hummingbot_instance(request)
+
+
+@pytest.mark.parametrize("call, read", [("deploy", [SCRIPT]), ("preview", [])], ids=["deploy", "preview"])
+async def test_a_controller_that_links_out_of_its_folder_is_refused(bots, client, tmp_path, monkeypatch, call, read):
+    """The preview read it, and promised a deployment that is refused."""
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "outside/other.yml").write_bytes(XMR)
+    link_out(bots / "conf/controllers/linked.yml", tmp_path / "outside/other.yml")
+    write_script(bots, ["xmr.yml", "linked.yml"])
+
+    with recorded_files(monkeypatch) as opened, pytest.raises(ResumeError) as refused:
+        await deploy_or_preview(call, bots, client, ["xmr.yml", "linked.yml"])
+
+    assert refused.value.reason is ResumeAbortReason.CONTROLLER_CONFIG_UNSAFE
+    assert "'linked.yml'" in refused.value.message
+    assert opened == read
+    assert_nothing_deployed(bots, client)
+
+
+@pytest.mark.parametrize("call", ["deploy", "preview"])
+@pytest.mark.parametrize("mode", ["latest", "off"])
+async def test_a_resume_mode_that_a_yaml_merge_brings_in_is_refused(bots, client, call, mode):
+    """The parser of the flag did not see it: the engine got the key, and nothing was resumed."""
+    (bots / "conf/controllers/merged.yml").write_text(f"<<: {{resume_mode: {mode}}}\nid: xmr\n", encoding="utf-8")
+    write_script(bots, ["ltc.yml", "merged.yml"])
+
+    with pytest.raises(ResumeError) as refused:
+        await deploy_or_preview(call, bots, client, ["ltc.yml", "merged.yml"])
+
+    assert refused.value.reason is ResumeAbortReason.RESUME_FLAG_INVALID
+    assert "'merged.yml'" in refused.value.message
+    assert_nothing_deployed(bots, client)
 
 
 @pytest.mark.parametrize("controllers, deployed", [(["ltc", "xmr"], True), (["ltc", "gone"], False)],
@@ -205,6 +324,38 @@ async def test_the_route_keeps_its_script_config_only_for_a_bot(bots, client, co
     assert "'gone.yml'" in refused.value.detail["detail"]
     assert os.listdir(bots / "conf/scripts") == [SCRIPT]  # the one that was there before
     assert_nothing_deployed(bots, client)
+    bots_manager.create_bot_run.assert_not_awaited()
+
+
+@pytest.mark.parametrize("fails_at", ["script_config", "second_controller", "container"])
+async def test_a_failure_of_the_route_leaves_a_script_config_only_with_its_instance(
+        bots, client, monkeypatch, fails_at):
+    if fails_at == "script_config":
+        def half_a_dump(data, stream, **kwargs):
+            stream.write("controllers_config:")
+            raise OSError("disk full")
+
+        monkeypatch.setattr(yaml, "dump", half_a_dump)
+    elif fails_at == "second_controller":
+        break_the_second_copy(monkeypatch)
+    else:
+        client.containers.run.side_effect = RuntimeError("no answer from the daemon")
+    bots_manager = MagicMock(create_bot_run=AsyncMock())
+
+    with pytest.raises(HTTPException) as failed:
+        await deploy_v2_controllers(
+            deployment(instance_name="LADDER_BOT", script_config=None),
+            docker_manager=make_service(client), bots_manager=bots_manager)
+
+    assert failed.value.status_code == 500
+    instances = os.listdir(bots / "instances")
+    scripts = [name for name in os.listdir(bots / "conf/scripts") if name != SCRIPT]
+    assert (bots / "conf/scripts" / SCRIPT).is_file()
+    if fails_at == "container":
+        # The instance has its name, and Docker may have started the bot after all.
+        assert len(instances) == 1 and scripts == [f"{instances[0]}.yml"]
+    else:
+        assert (instances, scripts) == ([], [])
     bots_manager.create_bot_run.assert_not_awaited()
 
 

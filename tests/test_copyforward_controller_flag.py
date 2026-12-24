@@ -338,6 +338,26 @@ class TestPostStripVerificationFailsClosed:
             stage_controller_config(source, controller_name="c.yml")
         assert ei.value.reason == ResumeAbortReason.RESUME_FLAG_INVALID
 
+    @pytest.mark.parametrize("source", [
+        "<<: {resume_mode: latest}\ncontroller_name: x\n",
+        "base: &base\n  resume_mode: latest\n<<: *base\ncontroller_name: x\n",
+        "<<: [{a: 1}, {resume_mode: off}]\ncontroller_name: x\n",
+        # The line can be stripped here, the merged key behind it cannot.
+        "resume_mode: off\n<<: {resume_mode: latest}\ncontroller_name: x\n",
+    ], ids=["inline", "anchor", "list", "behind_a_line"])
+    def test_a_flag_from_a_yaml_merge_cannot_be_stripped_and_aborts(self, source):
+        # API-2.2: no top-level key spells the flag, but the loaded config has it.
+        assert "resume_mode" in yaml.safe_load(source)  # guards the premise
+        with pytest.raises(ResumeError) as ei:
+            stage_controller_config(source, controller_name="c.yml")
+        assert ei.value.reason == ResumeAbortReason.RESUME_FLAG_INVALID
+
+    def test_a_merge_without_the_flag_is_returned_verbatim(self):
+        source = "base: &base\n  resume_mode_notes: keep\n<<: *base\ncontroller_name: x\n"
+        assert stage_controller_config(source, controller_name="c.yml") == (
+            source, ControllerResumeFlag(present=False, mode="off")
+        )
+
 
 # ---------------------------------------------------------------------------
 # §2 Strip at staging — DockerService._stage_controller_configs (call site)

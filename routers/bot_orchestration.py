@@ -551,21 +551,25 @@ async def deploy_v2_controllers(
         scripts_dir = os.path.join("conf", "scripts")
 
         script_config_path = os.path.join(scripts_dir, script_config_filename)
-        fs_util.dump_dict_to_yaml(script_config_path, script_config_content)
-
-        logging.info(f"Generated script config: {script_config_filename} with content: {script_config_content}")
-
-        # Set generated config on the deployment and deploy
-        deployment.instance_name = unique_instance_name
-        deployment.script_config = script_config_filename
         try:
+            fs_util.dump_dict_to_yaml(script_config_path, script_config_content)
+
+            logging.info(f"Generated script config: {script_config_filename} with content: {script_config_content}")
+
+            # Set generated config on the deployment and deploy
+            deployment.instance_name = unique_instance_name
+            deployment.script_config = script_config_filename
             response = await docker_manager.create_hummingbot_instance(deployment)
-        except ResumeError:
-            # A refusal comes before the instance exists, and the script config was written for it alone.
-            try:
-                fs_util.delete_file(scripts_dir, script_config_filename)
-            except OSError as e:
-                logger.warning(f"Could not remove script config {script_config_filename} of a refused deploy: {e}")
+        except BaseException:
+            # The script config was written for this instance alone, so it goes when the deploy fails before
+            # the instance has its name. Once the instance is there, both stay.
+            if not fs_util.path_exists(os.path.join("instances", unique_instance_name)):
+                try:
+                    fs_util.delete_file(scripts_dir, script_config_filename)
+                except FileNotFoundError:
+                    pass  # it was never written
+                except OSError as e:
+                    logger.warning(f"Could not remove script config {script_config_filename} of a failed deploy: {e}")
             raise
 
         if response.get("success"):

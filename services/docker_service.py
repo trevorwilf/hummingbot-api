@@ -744,6 +744,12 @@ class DockerService:
         return response
 
     @staticmethod
+    def _script_config_file(script_config: str) -> str:
+        """The file name of a script configuration. A request may name it without the extension, as
+        ``GET /scripts/configs/`` lists it."""
+        return script_config if script_config.endswith(".yml") else f"{script_config}.yml"
+
+    @staticmethod
     def _read_controllers_list(script_config: str) -> list:
         """The controllers that the script configuration names.
 
@@ -766,7 +772,9 @@ class DockerService:
             raise refusal(e) from e
         if not isinstance(content, dict) or not content:
             raise refusal("it is empty or not a mapping")
-        controllers_list = content.get("controllers_config") or []
+        controllers_list = content.get("controllers_config")
+        if controllers_list is None:  # absent or left blank: this script names no controller
+            return []
         if not isinstance(controllers_list, list):
             raise refusal("its controllers_config is not a list")
         return controllers_list
@@ -884,7 +892,8 @@ class DockerService:
         # Everything the script names is checked before anything is copied, the credentials included.
         controllers_list = []
         if config.script_config:
-            controllers_list = self._read_controllers_list(config.script_config)
+            script_config_file = self._script_config_file(config.script_config)
+            controllers_list = self._read_controllers_list(script_config_file)
             self._locate_controller_configs(
                 controllers_list, controllers_config_dir, destination_controllers_config_dir)
 
@@ -908,8 +917,8 @@ class DockerService:
 
             # Copy the specific script config file
             shutil.copy2(
-                os.path.join(script_config_dir, config.script_config),
-                os.path.join(destination_scripts_config_dir, config.script_config),
+                os.path.join(script_config_dir, script_config_file),
+                os.path.join(destination_scripts_config_dir, script_config_file),
             )
 
             # If there are controllers referenced, copy them
@@ -1031,7 +1040,7 @@ class DockerService:
 
         if config.script_config:
             if password:
-                environment['SCRIPT_CONFIG'] = config.script_config
+                environment['SCRIPT_CONFIG'] = self._script_config_file(config.script_config)
             else:
                 return {"success": False, "message": "Password not provided. We cannot start the bot without a password."}
 

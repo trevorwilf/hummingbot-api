@@ -8,8 +8,10 @@ single-component names are ever copied. Upstream skipped such an entry; in this 
 start without a controller that its script names.
 """
 import builtins
+import io
 import os
 import shutil
+from contextlib import contextmanager
 
 import pytest
 import yaml
@@ -39,8 +41,40 @@ def _build_bots_tree(root, controllers_config):
     (root / "secret.txt").write_text("DB_PASSWORD=hunter2\n")
 
 
-async def _deploy(root, monkeypatch, controllers_config):
-    _build_bots_tree(root, controllers_config)
+def _link_out(link, target):
+    """A real link at `link` to the file `target`. Windows allows that only with a privilege; a
+    junction to the folder of `target` needs none and resolves outside just the same."""
+    try:
+        os.symlink(target, link)
+    except OSError:
+        if os.name != "nt":
+            raise
+        import _winapi
+
+        _winapi.CreateJunction(str(target.parent), str(link))
+
+
+@contextmanager
+def _recorded_files(monkeypatch):
+    """The names of all files that are opened or copied. `pathlib` opens through `io.open`."""
+    opened = []
+
+    def recorded(real):
+        def call(path, *args, **kwargs):
+            if not isinstance(path, int):  # not a descriptor
+                opened.append(os.path.basename(str(path)))
+            return real(path, *args, **kwargs)
+        return call
+
+    with monkeypatch.context() as patched:
+        patched.setattr(builtins, "open", recorded(builtins.open))
+        patched.setattr(io, "open", recorded(io.open))
+        for copy in ("copy2", "copytree"):
+            patched.setattr(shutil, copy, recorded(getattr(shutil, copy)))
+        yield opened
+
+
+async def _create_instance(root, monkeypatch):
     monkeypatch.chdir(root)
     # No config password => the deployment bails out right after the config copy, so the test
     # never needs a live Docker daemon.
@@ -59,23 +93,12 @@ async def _deploy(root, monkeypatch, controllers_config):
     return root / "bots" / "instances" / "testbot" / "conf" / "controllers"
 
 
-async def _assert_refused_unopened(root, monkeypatch, controllers_config) -> str:
+async def _assert_refused_unopened(root, monkeypatch) -> str:
     """The deployment is refused, the script config is the only file it opened, and nothing of the
     instance is left. Returns the message."""
-    opened = []
-
-    def recorded(real):
-        def call(path, *args, **kwargs):
-            opened.append(os.path.basename(str(path)))
-            return real(path, *args, **kwargs)
-        return call
-
-    with monkeypatch.context() as patched:
-        patched.setattr(builtins, "open", recorded(builtins.open))
-        for copy in ("copy2", "copytree"):
-            patched.setattr(shutil, copy, recorded(getattr(shutil, copy)))
+    with _recorded_files(monkeypatch) as opened:
         with pytest.raises(ResumeError) as refused:
-            await _deploy(root, monkeypatch, controllers_config)
+            await _create_instance(root, monkeypatch)
 
     assert refused.value.reason is ResumeAbortReason.CONTROLLER_CONFIG_UNSAFE
     assert opened == ["evil.yml"]
@@ -95,7 +118,8 @@ async def _assert_refused_unopened(root, monkeypatch, controllers_config) -> str
 )
 async def test_a_traversal_controller_entry_is_never_copied(tmp_path, monkeypatch, entry):
     # The safe entry before it is not opened either.
-    message = await _assert_refused_unopened(tmp_path, monkeypatch, ["good.yml", entry])
+    _build_bots_tree(tmp_path, ["good.yml", entry])
+    message = await _assert_refused_unopened(tmp_path, monkeypatch)
 
     assert f"'{entry}'" in message
     # Nothing was written anywhere outside the instance's own conf/controllers directory.
@@ -104,13 +128,60 @@ async def test_a_traversal_controller_entry_is_never_copied(tmp_path, monkeypatc
 
 
 async def test_a_non_string_controller_entry_is_refused(tmp_path, monkeypatch):
-    message = await _assert_refused_unopened(tmp_path, monkeypatch, [{"controller": "good.yml"}])
+    _build_bots_tree(tmp_path, [{"controller": "good.yml"}])
+    message = await _assert_refused_unopened(tmp_path, monkeypatch)
 
     assert "is not a string" in message
 
 
+async def test_a_safe_name_that_links_out_of_the_controllers_folder_is_refused(tmp_path, monkeypatch):
+    """The name alone is fine, so only the check of the resolved source path can refuse it."""
+    _build_bots_tree(tmp_path, ["good.yml", "linked.yml"])
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "stolen.yml").write_text("controller_name: stolen\n")
+    _link_out(tmp_path / "bots" / "conf" / "controllers" / "linked.yml", outside / "stolen.yml")
+
+    message = await _assert_refused_unopened(tmp_path, monkeypatch)
+
+    assert "'linked.yml'" in message and "resolves outside" in message
+
+
+def test_a_destination_that_links_out_of_the_instance_is_refused(tmp_path, monkeypatch):
+    """A safe name and a good source: only the check of the resolved destination path can refuse it."""
+    source, destination, outside = tmp_path / "source", tmp_path / "destination", tmp_path / "outside"
+    for folder in (source, destination, outside):
+        folder.mkdir()
+    (source / "first.yml").write_text("controller_name: first\n")
+    (source / "good.yml").write_text("controller_name: good\n")
+    (outside / "kept.yml").write_text("controller_name: kept\n")
+    _link_out(destination / "good.yml", outside / "kept.yml")
+
+    with _recorded_files(monkeypatch) as opened:
+        with pytest.raises(ResumeError) as refused:
+            DockerService._stage_controller_configs(["first.yml", "good.yml"], str(source), str(destination))
+
+    assert refused.value.reason is ResumeAbortReason.CONTROLLER_CONFIG_UNSAFE
+    assert "'good.yml'" in refused.value.message and "resolves outside" in refused.value.message
+    assert opened == []
+    assert os.listdir(destination) == ["good.yml"]  # the link itself
+    assert os.listdir(outside) == ["kept.yml"]
+    assert (outside / "kept.yml").read_text() == "controller_name: kept\n"
+
+
+def test_the_record_contains_what_pathlib_reads(tmp_path, monkeypatch):
+    """The tests above prove nothing if a read can pass unseen."""
+    (tmp_path / "read.yml").write_text("a: 1\n")
+
+    with _recorded_files(monkeypatch) as opened:
+        (tmp_path / "read.yml").read_bytes()
+
+    assert opened == ["read.yml"]
+
+
 async def test_well_formed_controller_entries_are_still_copied(tmp_path, monkeypatch):
-    destination = await _deploy(tmp_path, monkeypatch, ["good.yml", "better.yml"])
+    _build_bots_tree(tmp_path, ["good.yml", "better.yml"])
+    destination = await _create_instance(tmp_path, monkeypatch)
 
     assert sorted(p.name for p in destination.iterdir()) == ["better.yml", "good.yml"]
     assert (destination / "good.yml").read_text() == "controller_name: good\n"
