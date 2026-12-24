@@ -448,8 +448,7 @@ async def stop_and_archive_bot(
                 }
             }
 
-        # Resolved here only to answer the caller. The task gets the name as it was given, and
-        # resolves it at its own start for all of its steps.
+        # The one resolution of the name: the bot of this answer is the bot that the task retires.
         try:
             container_name = await bots_manager.resolve_bot_name(bot_name)
         except BotNameError as e:
@@ -471,7 +470,8 @@ async def stop_and_archive_bot(
         # Add the background task
         background_tasks.add_task(
             bots_manager.stop_and_archive_bot,
-            bot_name=bot_name,
+            bot_name=container_name,
+            requested_as=bot_name,
             skip_order_cancellation=skip_order_cancellation,
             archive_locally=archive_locally,
             s3_bucket=s3_bucket,

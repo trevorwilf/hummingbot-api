@@ -122,6 +122,22 @@ class TestCrossStackScoping:
         orch = self._orchestrator("hummingbot", containers)
         assert orch._sync_get_active_containers() == ["OUR_BOT"]
 
+    def test_a_bot_whose_image_lost_its_tag_is_known_by_its_folder(self, tmp_path, monkeypatch):
+        """Every running bot loses its tag when its image is built again. The label of another
+        stack still excludes it, and a container without a folder is no bot."""
+        monkeypatch.chdir(tmp_path)
+        containers = [
+            self._make_container("OUR_BOT", project="hummingbot"),
+            self._make_container("KRAKEN_LADDER_V1", project="hummingbot_us"),
+            self._make_container("some-database", project="hummingbot"),
+        ]
+        for container in containers:
+            container.image.tags = []
+        for name in ("OUR_BOT", "KRAKEN_LADDER_V1"):
+            (tmp_path / "bots" / "instances" / name).mkdir(parents=True)
+        orch = self._orchestrator("hummingbot", containers)
+        assert orch._sync_get_active_containers() == ["OUR_BOT"]
+
     def test_labels_access_failure_is_not_fatal(self):
         broken = self._make_container("WEIRD_BOT", project="hummingbot")
         type(broken).labels = property(lambda self: (_ for _ in ()).throw(RuntimeError("boom")))

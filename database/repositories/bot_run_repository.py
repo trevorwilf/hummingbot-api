@@ -205,6 +205,7 @@ class BotRunRepository:
         evidence: Dict[str, Any],
         final_status: Optional[Dict[str, Any]] = None,
         error_message: Optional[str] = None,
+        archived: bool = False,
     ) -> Optional[BotRun]:
         """Terminal write of the retirement state machine (CDX-005).
 
@@ -213,19 +214,25 @@ class BotRunRepository:
         verified-STOPPED row cannot be persisted before every postcondition
         (exchange-confirmed zero open orders included) carries evidence.
         Missing evidence or an error → UNVERIFIED, with the missing keys
-        recorded in the persisted evidence for the operator.
+        recorded in the persisted evidence for the operator. The same holds for
+        ``failed_writes`` in the evidence: a write of this retirement that failed.
+
+        ``archived`` sets the deployment status in the same write: the data is
+        archived and the container is gone.
         """
         bot_run = await self._latest_open_run(bot_name)
         if not bot_run:
             return None
 
         missing = missing_retirement_evidence(evidence)
-        verified = not missing and error_message is None
+        verified = not missing and error_message is None and not evidence.get("failed_writes")
 
         persisted = dict(evidence)
         if missing:
             persisted["missing_evidence"] = missing
 
+        if archived:
+            bot_run.deployment_status = "ARCHIVED"
         bot_run.run_status = "STOPPED" if error_message is None else "ERROR"
         bot_run.stopped_at = datetime.now(timezone.utc)
         if final_status is not None:

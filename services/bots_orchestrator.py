@@ -132,20 +132,36 @@ class BotsOrchestrator:
         except Exception:
             return False
 
-    def _is_our_container(self, container) -> bool:
-        """True for hummingbot containers that belong to THIS stack (see the
-        cross-stack scoping note in __init__)."""
-        if not self.hummingbot_containers_filter(container):
-            return False
+    def _is_of_another_stack(self, container) -> bool:
+        """See the cross-stack scoping note in __init__."""
         if not self._compose_project:
-            return True  # single-stack / legacy: no scoping configured
+            return False  # single-stack / legacy: no scoping configured
         try:
             project = (container.labels or {}).get("com.docker.compose.project", "")
         except Exception:
             project = ""
         # Only containers explicitly labeled for ANOTHER compose project are foreign;
         # unlabeled ones (manual runs, pre-labeling deploys) remain visible.
-        return not project or project == self._compose_project
+        return bool(project) and project != self._compose_project
+
+    @staticmethod
+    def _owns_instance_folder(container) -> bool:
+        """Whether bots/instances has a folder of the container's name: the mark of a container that
+        this API created, as for the Docker routes."""
+        try:
+            return os.path.isdir(DockerService.resolve_instance_dir(container.name))
+        except ValueError:
+            return False
+
+    def _is_our_container(self, container) -> bool:
+        """True for the bot containers that belong to THIS stack, by their image or by their folder.
+
+        The folder has to count as well: an image that is built again under the same tag leaves
+        the bots that run on the old one without a tag, and a bot that runs stays in the list.
+        """
+        if self._is_of_another_stack(container):
+            return False
+        return self.hummingbot_containers_filter(container) or self._owns_instance_folder(container)
 
     async def get_active_containers(self):
         loop = asyncio.get_event_loop()
@@ -159,11 +175,11 @@ class BotsOrchestrator:
         ]
 
     def _is_managed_container(self, name: str) -> bool:
-        """Whether there is a container of exactly this name, running or not, that is a bot of this API.
+        """Whether there is a container of exactly this name, running or not, that a retirement may
+        stop and remove.
 
-        It is one when the discovery takes it (image and stack), or when it owns an instance folder,
-        the marker of the Docker routes. The folder has to be enough: an image that is built again
-        under the same tag leaves the bots that run on the old one without a tag.
+        That takes more than being shown in the active list: the container must own an instance
+        folder. A bot that somebody started by hand has the image too, but it is not this API's.
         """
         try:
             container = self.docker_client.containers.get(name)
@@ -171,22 +187,19 @@ class BotsOrchestrator:
             return False
         if container.name != name:
             return False  # the daemon also finds a container by its id
-        if self._is_our_container(container):
-            return True
-        try:
-            return os.path.isdir(DockerService.resolve_instance_dir(name))
-        except ValueError:
-            return False
+        return self._owns_instance_folder(container) and not self._is_of_another_stack(container)
 
     async def resolve_bot_name(self, requested_name: str) -> str:
         """The name of the bot that a caller means: the one name of its container, its folder under
         bots/instances, its MQTT topic and its run.
 
         That is the requested name when this API manages a container of that name. Otherwise it is
-        the only managed container whose name differs by LEGACY_CONTAINER_PREFIX.
+        the only managed container whose name differs by LEGACY_CONTAINER_PREFIX. A name that is only
+        known from MQTT is not a match and does not stand in the way of one: such an entry stays in
+        active_bots for a while after its bot is gone.
 
         Raises:
-            BotNameError: none or several match, the match may be another bot, or Docker cannot be asked.
+            BotNameError: none or several match, or Docker cannot be asked.
         """
         loop = asyncio.get_running_loop()
 
@@ -212,11 +225,6 @@ class BotsOrchestrator:
             )
         if len(matches) > 1:
             raise BotNameError(f"Several containers match '{requested_name}': {', '.join(matches)}")
-        if requested_name in self.active_bots:
-            raise BotNameError(
-                f"'{requested_name}' is an active bot without a container of this API, "
-                f"so the container '{matches[0]}' may be another bot"
-            )
         return matches[0]
 
     def start(self):
@@ -466,9 +474,11 @@ class BotsOrchestrator:
         return cleaned_data
 
     def get_all_bots_status(self):
-        """Get status information for all active bots."""
+        """Get status information for all active bots.
+
+        A bot that is being retired is shown as "stopping": it may still trade until it has exited."""
         all_bots_status = {}
-        for bot in [bot for bot in self.active_bots if not self.is_bot_stopping(bot)]:
+        for bot in list(self.active_bots):
             status = self.get_bot_status(bot)
             status["source"] = self.active_bots[bot].get("source", "unknown")
             all_bots_status[bot] = status
@@ -843,12 +853,20 @@ class BotsOrchestrator:
             return None
 
     async def _persist_retirement_evidence(self, bot_name: str, evidence: Dict[str, Any]):
-        """Progressive evidence write; never changes statuses (see repository)."""
+        """Progressive evidence write; never changes statuses (see repository).
+
+        A failed write does not stop the retirement, but the retirement can no longer be verified."""
         try:
             async with self.db_manager.get_session_context() as session:
                 await BotRunRepository(session).update_bot_run_retirement_evidence(bot_name, evidence)
         except Exception as e:
             logger.error(f"Failed to persist retirement evidence for {bot_name}: {e}")
+            self._note_failed_write(evidence, e)
+
+    def _note_failed_write(self, evidence: Dict[str, Any], error: Exception):
+        """Keep a failed write in the evidence, so that the next write stores it and the repository
+        does not verify the run. Only the type of the error: its text can contain an address."""
+        evidence.setdefault("failed_writes", []).append({"at": self._utc_iso(), "error": type(error).__name__})
 
     async def _harvest_purses(
         self, instance_dir: str, source_instance_name: str, bot_name: str,
@@ -881,14 +899,25 @@ class BotsOrchestrator:
         evidence: Dict[str, Any],
         final_status: Optional[Dict] = None,
         error_message: Optional[str] = None,
+        archived: bool = False,
     ):
         """Terminal retirement write — the repository computes VERIFIED /
-        UNVERIFIED from the evidence itself (never from a caller flag)."""
-        try:
-            async with self.db_manager.get_session_context() as session:
-                row = await BotRunRepository(session).finalize_bot_run_retirement(
-                    bot_name, evidence, final_status=final_status, error_message=error_message
-                )
+        UNVERIFIED from the evidence itself (never from a caller flag).
+
+        All statuses change in one transaction, with ``archived`` also the deployment
+        status. A failed write is repeated once; the evidence then names the failure, so
+        the run ends UNVERIFIED. If that fails too, the row keeps its statuses."""
+        for _ in range(2):
+            try:
+                async with self.db_manager.get_session_context() as session:
+                    row = await BotRunRepository(session).finalize_bot_run_retirement(
+                        bot_name, evidence, final_status=final_status, error_message=error_message,
+                        archived=archived,
+                    )
+            except Exception as e:
+                logger.error(f"Failed to finalize retirement for {bot_name}: {e}")
+                self._note_failed_write(evidence, e)
+                continue
             if row is not None:
                 logger.info(
                     f"Finalized retirement for {bot_name}: run_status={row.run_status}, "
@@ -896,8 +925,7 @@ class BotsOrchestrator:
                 )
             else:
                 logger.warning(f"No open bot run row to finalize retirement for {bot_name}")
-        except Exception as e:
-            logger.error(f"Failed to finalize retirement for {bot_name}: {e}")
+            return
 
     @staticmethod
     def _rpc_response_data(response) -> Optional[Dict[str, Any]]:
@@ -1017,6 +1045,7 @@ class BotsOrchestrator:
         docker_manager: DockerService,
         bot_archiver: BotArchiver,
         retirement_timeouts: Optional[RetirementTimeouts] = None,
+        requested_as: Optional[str] = None,
     ):
         """Stop a bot and archive its data via the acknowledged-retirement
         state machine (CDX-005 / CDX-M03).
@@ -1038,26 +1067,30 @@ class BotsOrchestrator:
         then a failure is stored in the evidence, the run status stays, and the
         bot stays in active_bots: it may still trade.
 
-        ``bot_name`` is resolved once, here (see resolve_bot_name), and every
-        step below uses the result. A name that cannot be resolved ends the
-        retirement with an error in the log, before anything is touched.
+        The name is resolved once (see resolve_bot_name), and every step below
+        uses the result. The route has done that to answer its caller: it passes
+        the result as ``bot_name`` and the name it was given as ``requested_as``.
+        A second look could find another bot. Without ``requested_as`` the name is
+        resolved here, and one that cannot be resolved ends the retirement with
+        an error in the log, before anything is touched.
         """
-        try:
-            resolved_name = await self.resolve_bot_name(bot_name)
-        except BotNameError as e:
-            logger.error(f"Stop-and-archive for {bot_name} refused, nothing was touched: {e}")
-            return
-        if self.is_bot_stopping(resolved_name):
-            logger.error(f"Stop-and-archive for {resolved_name} refused: it is already being stopped and archived")
+        if requested_as is None:
+            requested_as = bot_name
+            try:
+                bot_name = await self.resolve_bot_name(requested_as)
+            except BotNameError as e:
+                logger.error(f"Stop-and-archive for {requested_as} refused, nothing was touched: {e}")
+                return
+        if self.is_bot_stopping(bot_name):
+            logger.error(f"Stop-and-archive for {bot_name} refused: it is already being stopped and archived")
             return
 
         evidence: Dict[str, Any] = {
             "initiated_at": self._utc_iso(),
-            "requested_name": bot_name,
-            "container_name": resolved_name,
+            "requested_name": requested_as,
+            "container_name": bot_name,
             "skip_order_cancellation": bool(skip_order_cancellation),
         }
-        bot_name = resolved_name
         try:
             logger.info(f"Starting background stop-and-archive for {bot_name}")
 
@@ -1276,16 +1309,9 @@ class BotsOrchestrator:
             if remove_response.get("success"):
                 logging.info(f"Successfully completed stop-and-archive for bot {bot_name}")
 
-                # Step 8: Finalize retirement (STOPPED + VERIFIED/UNVERIFIED from
-                # the evidence), then flip deployment status to ARCHIVED.
-                await self._finalize_retirement(bot_name, evidence, final_status=final_status)
-                try:
-                    async with self.db_manager.get_session_context() as session:
-                        bot_run_repo = BotRunRepository(session)
-                        await bot_run_repo.update_bot_run_archived(bot_name)
-                        logger.info(f"Updated bot run deployment status to ARCHIVED for {bot_name}")
-                except Exception as e:
-                    logger.error(f"Failed to update bot run to archived: {e}")
+                # Step 8: Finalize retirement: STOPPED + VERIFIED/UNVERIFIED from
+                # the evidence, and the deployment status ARCHIVED.
+                await self._finalize_retirement(bot_name, evidence, final_status=final_status, archived=True)
             else:
                 logging.error(f"Failed to remove container {bot_name}")
                 await self._finalize_retirement(

@@ -57,8 +57,9 @@ engine. The docstring of that function quoted the line and was reworded, so that
 API-2.1 cleared its 24 entries. Every test keeps its name:
 
 - The 19 tests of the fork (`test_retirement_fsm`, `test_purse_harvest_honesty`, `test_purse_readmodel`) failed on two arguments
-  that no longer exist. The shared helper `run_fsm` passes the one name, and the stand-in for Docker answers for a container of
-  that name, so that the real name resolution runs in each of them. Their assertions are unchanged.
+  that no longer exist. The shared helper `run_fsm` passes the one name, the stand-in for Docker answers for a container of
+  that name, and the tests give it the instance folder that marks it as one of this API, so that the real name resolution runs
+  in each of them. Their assertions are unchanged.
 - The two tests of `test_stop_and_archive_bot_name.py` have stand-ins for the fork's MQTT replies, order check and evidence. They
   look at the MQTT commands where they looked at `stop_bot`, and at the final write of the retirement where they looked at
   `mark_bot_run_stopped`, which the retirement no longer calls.
@@ -66,7 +67,8 @@ API-2.1 cleared its 24 entries. Every test keeps its name:
   sent, or whose container did not stop, was closed as ERROR. A run now says STOPPED or ERROR only when its container was seen to
   exit. The tests demand that the status stays, that the evidence names the failure, and that the bot stays in the active list.
   The fourth test of that file, which was not in the list, demanded that the bot leaves the active list; it now demands the opposite.
-- `mark_bot_run_errored` stays in the orchestrator without a caller.
+- `mark_bot_run_errored` stays in the orchestrator without a caller, and `update_bot_run_archived` in the repository: the
+  retirement writes the run status, the deployment status and the evidence in one transaction.
 
 ## What only PostgreSQL can prove
 
@@ -122,6 +124,10 @@ rehearsal in the Linux image has run them.
 - `POST /bot-orchestration/stop-bot` (`routers/bot_orchestration.py`, `stop_bot`) marks the run as STOPPED as soon as the broker has
   taken the command, without an answer of the bot. The run stays UNVERIFIED, so no successor copies its state forward without the
   override, but its status claims a stop that nobody has seen. A retirement that follows and fails leaves that status as it is.
+- A retirement whose last write fails keeps the evidence of the write before it. When that write was to name the failure (the stop
+  could not be sent, the container did not exit), the reason is only in the log. The run stays UNVERIFIED with its old status, and
+  the bot stays in the active list. After a finished retirement the final write is tried twice; when both fail, the container is
+  gone and archived, but the run still says RUNNING or CREATED (`BotsOrchestrator._finalize_retirement`).
 - `POST /docker/remove-container` (`routers/docker.py`, `remove_container`) removes the container before it archives. When the archive
   fails, the instance folder stays, but the container's own log is gone. The retirement keeps the container in that case; its
   bot has exited and left the active list, so the retirement cannot be repeated by its route, and this route is what is left.

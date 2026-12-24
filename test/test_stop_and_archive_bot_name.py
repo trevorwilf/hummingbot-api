@@ -57,6 +57,8 @@ class _StubOrchestrator(BotsOrchestrator):
     """Real stop_and_archive_bot and real name resolution, but no Docker/MQTT/database side effects."""
 
     def __init__(self, containers=(BOT_NAME,)):  # noqa: D107 - deliberately skips BotsOrchestrator.__init__
+        for name in containers:  # what marks a container as one of this API
+            os.makedirs(os.path.join("bots", "instances", name))
         self.active_bots = {name: {"status": "running"} for name in containers}
         self.stopping_bots = set()
         self.mqtt_manager = _StubMQTT()
@@ -116,6 +118,12 @@ class _StubArchiver:
         self.archived.append((bot_name, instance_dir, bucket_name))
 
 
+@pytest.fixture(autouse=True)
+def own_working_directory(tmp_path, monkeypatch):
+    """The API finds bots/instances in its working directory."""
+    monkeypatch.chdir(tmp_path)
+
+
 @pytest.fixture
 def no_sleep(monkeypatch):
     """The workflow waits for late fills; skip the wall-clock wait."""
@@ -141,12 +149,12 @@ def run_writes(monkeypatch):
         async def update_bot_run_retirement_evidence(self, bot_name, evidence):
             seen.append(("evidence", bot_name))
 
-        async def finalize_bot_run_retirement(self, bot_name, evidence, final_status=None, error_message=None):
+        async def finalize_bot_run_retirement(self, bot_name, evidence, final_status=None, error_message=None,
+                                              archived=False):
             seen.append(("finalized" if error_message is None else "finalized as an error", bot_name))
+            if archived:
+                seen.append(("archived", bot_name))
             return SimpleNamespace(run_status="STOPPED", retirement_status="VERIFIED")
-
-        async def update_bot_run_archived(self, bot_name):
-            seen.append(("archived", bot_name))
 
     class _StubOrderRepo:
         def __init__(self, session):
@@ -187,7 +195,7 @@ async def test_every_step_uses_the_bot_name_verbatim(no_sleep, run_writes):
     assert orch.calls["harvest_purses"] == [(instance_dir, BOT_NAME, BOT_NAME)]
     # Step 6: archive identity and instance directory
     assert bot_archiver.archived == [(BOT_NAME, instance_dir)]
-    # Every read and write of the run, and step 8 at its end: finalized, then marked archived
+    # Every read and write of the run, and step 8 at its end: finalized and marked archived
     assert {name for _, name in run_writes} == {BOT_NAME}
     assert [step for step, _ in run_writes][-2:] == ["finalized", "archived"]
     # Cleanup: stopping flag cleared and bot dropped from active_bots
@@ -250,13 +258,13 @@ async def test_endpoint_schedules_the_background_task_with_the_path_name():
 
 
 async def test_endpoint_accepts_the_name_without_the_older_prefix():
-    """The answer names the container that will be retired; the task resolves the given name itself."""
+    """The task gets the container that the answer names, and the given name for the evidence."""
     response, tasks = await _request("pmm-1", _StubOrchestrator())
 
     assert response["status"] == "success"
     assert (response["details"]["bot_name"], response["details"]["container_name"]) == ("pmm-1", BOT_NAME)
     assert BOT_NAME in response["message"]
-    assert [task.kwargs["bot_name"] for task in tasks] == ["pmm-1"]
+    assert [(task.kwargs["bot_name"], task.kwargs["requested_as"]) for task in tasks] == [(BOT_NAME, "pmm-1")]
 
 
 async def test_endpoint_reports_not_found_for_an_inactive_bot():

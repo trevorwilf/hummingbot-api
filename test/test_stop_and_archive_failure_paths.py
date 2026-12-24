@@ -26,6 +26,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 import services.bots_orchestrator as orchestrator_module
+from database import BotRunRepository
 from database.models import Base, BotRun
 from services.bots_orchestrator import BotsOrchestrator, RetirementTimeouts
 
@@ -151,6 +152,13 @@ def no_sleep(monkeypatch):
     monkeypatch.setattr(orchestrator_module.asyncio, "sleep", _instant)
 
 
+@pytest.fixture(autouse=True)
+def instance_folder(tmp_path, monkeypatch):
+    """What marks the container as one of this API, in the working directory."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "bots" / "instances" / BOT_NAME).mkdir(parents=True)
+
+
 @pytest.fixture
 def database():
     return _Database()
@@ -203,15 +211,18 @@ async def test_failed_bot_stop_marks_the_run_errored(no_sleep, database):
 
 async def test_no_stop_response_marks_the_run_errored(no_sleep, database):
     """A missing stop response is recorded too, not swallowed: the stop counts as requested and
-    never as acknowledged."""
+    never as acknowledged, and the evidence says how the retirement ended."""
     orch = _StubOrchestrator({"published": True, "response": None}, database)
+    docker_manager = _StubDocker()
 
-    await _run(orch, _StubDocker())
+    await _run(orch, docker_manager)
 
     evidence = _evidence_of_a_run_that_is_not_closed(database)
     assert evidence["stop_requested_at"] is not None
     assert "stop_ack_at" not in evidence
     assert evidence["quiescence_basis"] == "timeout"
+    assert docker_manager.stop_attempts == 10
+    assert evidence["failure"] == "container did not exit after 10 stop attempts"
     _assert_the_bot_stays_visible(orch)
 
 
@@ -231,7 +242,29 @@ async def test_container_stop_retry_exhaustion_marks_the_run_errored(no_sleep, d
 
 
 async def test_database_failure_while_recording_the_error_is_swallowed(no_sleep, monkeypatch, database):
-    """Recording the error must never raise out of the background task."""
+    """Recording the error must never raise out of the background task. Only that write fails."""
+    refused = []
+
+    class _RefusesTheFailure(BotRunRepository):
+        async def update_bot_run_retirement_evidence(self, bot_name, evidence):
+            if "failure" in evidence:
+                refused.append((bot_name, evidence["failure"]))
+                raise RuntimeError("database is down")
+            return await super().update_bot_run_retirement_evidence(bot_name, evidence)
+
+    monkeypatch.setattr(orchestrator_module, "BotRunRepository", _RefusesTheFailure)
+    orch = _StubOrchestrator({"published": False, "response": None}, database)
+
+    await _run(orch, _StubDocker())
+
+    assert refused == [(BOT_NAME, "stop command could not be published to the broker")]
+    evidence = _evidence_of_a_run_that_is_not_closed(database)
+    assert evidence["initiated_at"] is not None  # the evidence so far
+    assert "failure" not in evidence
+    _assert_the_bot_stays_visible(orch)
+
+
+async def test_database_that_is_down_all_the_time_is_swallowed(no_sleep, monkeypatch, database):
     class _ExplodingRepo:
         def __init__(self, session):
             raise RuntimeError("database is down")

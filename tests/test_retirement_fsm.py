@@ -31,10 +31,11 @@ Covers:
     (CDX-R05); on_published fires between publish and ack (CDX-R06).
   * DockerService.get_container_status — exit_code is actually extracted from
     container attrs (the old getattr-on-a-dict always returned None).
-  * API-2.1: one name for a bot. Every step uses the name of its container; a
-    name without exactly one managed container touches nothing. A failed archive
-    keeps the container. While the container was not seen to exit, the run keeps
-    its status, the evidence says what failed, and the bot stays in the active list.
+  * API-2.1: one name for a bot. It is resolved once, and every step uses the name
+    of its container; a name without exactly one managed container touches nothing.
+    A failed archive keeps the container. While the container was not seen to exit,
+    the run keeps its status, the evidence says what failed, and the bot stays in
+    the active list. A write that failed ends the retirement unverified.
 
 Test authenticity: persistence tests run the REAL repositories against a REAL
 sqlite database. The environment has no async sqlite driver (aiosqlite), so a
@@ -59,6 +60,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from botocore.exceptions import NoCredentialsError
 from docker.errors import DockerException, NotFound
+from fastapi import BackgroundTasks
 from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -71,6 +73,8 @@ from database.repositories.bot_run_repository import (
     BotRunRepository,
     missing_retirement_evidence,
 )
+from routers.bot_orchestration import get_active_bots_status
+from routers.bot_orchestration import stop_and_archive_bot as stop_and_archive_endpoint
 from services.bots_orchestrator import BotNameError, BotsOrchestrator, RetirementTimeouts
 from services.docker_service import DockerService
 from services.resume_service import (
@@ -470,12 +474,14 @@ class StubDockerManager:
         self.remove_success = remove_success
         self.status = status
         self.stop_calls = []
+        self.status_calls = []
         self.remove_calls = []
 
     def stop_container(self, name):
         self.stop_calls.append(name)
 
     def get_container_status(self, name):
+        self.status_calls.append(name)
         return {
             "success": True,
             "state": {"status": self.status, "running": self.status == "running", "exit_code": self.exit_code},
@@ -562,6 +568,22 @@ async def run_fsm(orch, docker_mgr, archiver, skip_order_cancellation=False, tim
     )
 
 
+@pytest.fixture
+def bots_dir(tmp_path, monkeypatch):
+    """An empty bots/ tree in the working directory, as the API sees it."""
+    monkeypatch.chdir(tmp_path)
+    for folder in ("instances", "archived"):
+        (tmp_path / "bots" / folder).mkdir(parents=True)
+    return tmp_path / "bots"
+
+
+@pytest.fixture
+def bot1_folder(bots_dir):
+    """The instance folder that marks the container "bot1" as one of this API."""
+    (bots_dir / "instances" / "bot1").mkdir()
+
+
+@pytest.mark.usefixtures("bot1_folder")
 class TestStopAndArchiveStateMachine:
     @pytest.mark.asyncio
     async def test_happy_path_persists_verified(self, db):
@@ -849,15 +871,6 @@ class TestStopAndArchiveStateMachine:
 # ===========================================================================
 
 @pytest.fixture
-def bots_dir(tmp_path, monkeypatch):
-    """An empty bots/ tree in the working directory, as the API sees it."""
-    monkeypatch.chdir(tmp_path)
-    for folder in ("instances", "archived"):
-        (tmp_path / "bots" / folder).mkdir(parents=True)
-    return tmp_path / "bots"
-
-
-@pytest.fixture
 def no_sleep(monkeypatch):
     """The container gets ten attempts with two seconds between them."""
     async def instant(_seconds):
@@ -874,9 +887,12 @@ class TestOneName:
         ("hummingbot-bot1", "bot1"),
     ], ids=["exact", "prefix_added", "prefix_removed"])
     async def test_every_step_uses_the_name_of_the_container(self, db, bots_dir, requested, container):
-        """The run, the MQTT commands, the container and, with the real archiver, the folder."""
-        (bots_dir / "instances" / container).mkdir()
-        await seed_bot_run(db, bot_name=container)
+        """The run, the MQTT commands, the container, the purse journal and, with the real archiver,
+        the folder."""
+        from test_purse_readmodel import build_instance, comprehensive_purse, history
+
+        build_instance(bots_dir.parent, name=container, purse_payload=comprehensive_purse())
+        run_id = await seed_bot_run(db, bot_name=container)
         await seed_order(db, status="FILLED")
         mqtt, dockermgr = StubMQTT(), StubDockerManager()
         orch = make_orchestrator(db, mqtt, containers=[container])
@@ -888,31 +904,39 @@ class TestOneName:
         assert run.retirement_status == RETIREMENT_VERIFIED
         ev = evidence_of(run)
         assert (ev["requested_name"], ev["container_name"]) == (requested, container)
+        assert json.loads(run.final_status)["status"] == "stopped"  # and not "not_found"
         assert {bot_id for bot_id, _, _ in mqtt.commands} == {container}
-        assert dockermgr.stop_calls == [container]
+        assert (dockermgr.stop_calls, dockermgr.status_calls) == ([container], [container])
         assert dockermgr.remove_calls == [(container, False)]
+        assert [outcome["decision"] for outcome in ev["purse_snapshots"]] == ["harvested"]
+        [snapshot] = await history(db)
+        assert (snapshot.source_instance_name, snapshot.source_bot_run_id) == (container, run_id)
         assert os.listdir(bots_dir / "archived") == [container]
         assert os.listdir(bots_dir / "instances") == []
         assert mqtt.cleared == [container]
         assert (orch.active_bots, orch.stopping_bots) == ({}, set())
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("requested, containers, other_active, reason", [
-        ("bot1", ["another"], [], "manages no container"),
-        ("hummingbot-bot1", ["bot1", "hummingbot-hummingbot-bot1"], [], "Several containers match"),
+    @pytest.mark.parametrize("requested, containers, folders, reason", [
+        ("bot1", ["another"], ["another"], "manages no container"),
+        ("hummingbot-bot1", ["bot1", "hummingbot-hummingbot-bot1"], ["bot1", "hummingbot-hummingbot-bot1"],
+         "Several containers match"),
         ("postgres", [docker_container("hummingbot-postgres", image="postgres:16")], [], "manages no container"),
-        ("bot1", [docker_container("hummingbot-bot1", project="other_stack")], [], "manages no container"),
-        # "bot1" itself speaks on MQTT: it runs elsewhere, and the container is another bot.
-        ("bot1", ["hummingbot-bot1"], ["bot1"], "may be another bot"),
-    ], ids=["none", "several", "not_a_bot", "other_stack", "another_bot"])
-    async def test_an_unclear_name_touches_nothing(self, db, bots_dir, requested, containers, other_active, reason):
+        # Somebody started it by hand. It is in the active list, but this API did not create it.
+        ("bot1", ["bot1"], [], "manages no container"),
+        # The label of another stack counts, whatever folder has the same name here.
+        ("bot1", [docker_container("hummingbot-bot1", project="other_stack")], ["hummingbot-bot1"],
+         "manages no container"),
+        ("bot1", [docker_container("bot1", image=None, project="other_stack")], ["bot1"], "manages no container"),
+    ], ids=["none", "several", "not_a_bot", "no_folder", "other_stack", "other_stack_without_tag"])
+    async def test_an_unclear_name_touches_nothing(self, db, bots_dir, requested, containers, folders, reason):
+        for folder in folders:
+            (bots_dir / "instances" / folder).mkdir()
         await seed_bot_run(db, bot_name="bot1", run_status="RUNNING")
         await seed_bot_run(db, bot_name="hummingbot-bot1", run_status="RUNNING")
         mqtt, dockermgr, archiver = StubMQTT(), StubDockerManager(), StubArchiver()
         orch = make_orchestrator(db, mqtt, containers=containers)
         orch._compose_project = "this_stack"
-        for name in other_active:
-            orch.active_bots[name] = {"bot_name": name, "status": "connected", "source": "mqtt"}
         active_before = dict(orch.active_bots)
 
         with pytest.raises(BotNameError, match=reason):
@@ -927,10 +951,49 @@ class TestOneName:
             assert (run.run_status, run.stopped_at, run.retirement_evidence) == ("RUNNING", None, None)
 
     @pytest.mark.asyncio
-    async def test_an_exact_name_wins_over_the_prefix(self, db):
+    async def test_an_exact_name_wins_over_the_prefix(self, db, bots_dir):
         orch = make_orchestrator(db, StubMQTT(), containers=["bot1", "hummingbot-bot1"])
         for name in ("bot1", "hummingbot-bot1"):
+            (bots_dir / "instances" / name).mkdir()
+        for name in ("bot1", "hummingbot-bot1"):
             assert await orch.resolve_bot_name(name) == name
+
+    @pytest.mark.asyncio
+    async def test_a_name_that_only_mqtt_knows_does_not_hide_the_one_match(self, db, bots_dir):
+        """The entry of a bot that is gone stays in the active list for 30 seconds."""
+        (bots_dir / "instances" / "hummingbot-bot1").mkdir()
+        orch = make_orchestrator(db, StubMQTT(), containers=["hummingbot-bot1"])
+        orch.active_bots["bot1"] = {"bot_name": "bot1", "status": "connected", "source": "mqtt"}
+        assert await orch.resolve_bot_name("bot1") == "hummingbot-bot1"
+
+    @pytest.mark.asyncio
+    async def test_the_route_retires_the_bot_that_its_answer_names(self, db, bots_dir, no_sleep):
+        """The name is resolved once. Between the answer and the task a container turns up that has
+        exactly the given name: a second look would take that one, which nobody asked to stop."""
+        (bots_dir / "instances" / "hummingbot-bot1").mkdir()
+        await seed_bot_run(db, bot_name="hummingbot-bot1")
+        await seed_order(db, status="FILLED")
+        mqtt, dockermgr = StubMQTT(), StubDockerManager()
+        orch = make_orchestrator(db, mqtt, containers=["hummingbot-bot1"])
+        tasks = BackgroundTasks()
+        answer = await stop_and_archive_endpoint(
+            bot_name="bot1", background_tasks=tasks, skip_order_cancellation=True, archive_locally=True,
+            s3_bucket=None, bots_manager=orch, docker_manager=dockermgr, bot_archiver=StubArchiver())
+        assert answer["details"]["container_name"] == "hummingbot-bot1"
+
+        (bots_dir / "instances" / "bot1").mkdir()
+        orch.docker_client.by_key["bot1"] = docker_container("bot1")
+        orch.active_bots["bot1"] = {"bot_name": "bot1", "status": "connected", "source": "docker"}
+        assert await orch.resolve_bot_name("bot1") == "bot1"
+        await tasks()
+
+        assert {bot_id for bot_id, _, _ in mqtt.commands} == {"hummingbot-bot1"}
+        assert (dockermgr.stop_calls, dockermgr.remove_calls) == (["hummingbot-bot1"], [("hummingbot-bot1", False)])
+        assert list(orch.active_bots) == ["bot1"]
+        run = await fetch_run(db, "hummingbot-bot1")
+        assert run.retirement_status == RETIREMENT_VERIFIED
+        ev = evidence_of(run)
+        assert (ev["requested_name"], ev["container_name"]) == ("bot1", "hummingbot-bot1")
 
     @pytest.mark.asyncio
     async def test_docker_that_does_not_answer_is_not_a_missing_container(self, db):
@@ -952,7 +1015,7 @@ class TestOneName:
         assert await orch.resolve_bot_name("bot1") == "bot1"
 
     @pytest.mark.asyncio
-    async def test_the_id_of_a_container_is_not_a_name(self, db):
+    async def test_the_id_of_a_container_is_not_a_name(self, db, bot1_folder):
         """The daemon answers to an id as well, but no folder, topic or run has that name."""
         orch = make_orchestrator(db, StubMQTT())
         orch.docker_client.by_key["c0ffee"] = orch.docker_client.by_key["bot1"]
@@ -974,6 +1037,7 @@ class RemoveRaisesDocker(StubDockerManager):
         raise RuntimeError("daemon gone")
 
 
+@pytest.mark.usefixtures("bot1_folder")
 class TestOnlyWhatIsKnown:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("mqtt, dockermgr, failure", [
@@ -1050,7 +1114,6 @@ class TestOnlyWhatIsKnown:
     @pytest.mark.asyncio
     async def test_an_upload_without_credentials_is_a_failed_archive(self, db, bots_dir):
         """The real archiver logged this and returned as after an upload."""
-        (bots_dir / "instances" / "bot1").mkdir()
         await seed_bot_run(db)
         archiver = BotArchiver()
         archiver.s3 = SimpleNamespace(upload_file=MagicMock(side_effect=NoCredentialsError()))
@@ -1065,6 +1128,65 @@ class TestOnlyWhatIsKnown:
         assert ev["container_kept"] is True
         assert (bots_dir / "instances" / "bot1").is_dir()
 
+    @pytest.mark.asyncio
+    async def test_a_failed_evidence_write_leaves_the_run_unverified(self, db, monkeypatch):
+        """Only the write after the archive fails. The retirement goes on, and the next write says
+        what happened, without the text of the error: that can contain an address."""
+        await seed_bot_run(db, run_status="RUNNING")
+        await seed_order(db, status="FILLED")
+        real_write = BotRunRepository.update_bot_run_retirement_evidence
+
+        async def write(repo_self, bot_name, evidence):
+            if evidence.get("archived_at"):
+                raise RuntimeError("private detail")
+            return await real_write(repo_self, bot_name, evidence)
+
+        monkeypatch.setattr(BotRunRepository, "update_bot_run_retirement_evidence", write)
+        dockermgr = StubDockerManager()
+
+        await run_fsm(make_orchestrator(db, StubMQTT()), dockermgr, StubArchiver())
+
+        assert dockermgr.remove_calls == [("bot1", False)]
+        run = await fetch_run(db)
+        assert (run.run_status, run.deployment_status) == ("STOPPED", "ARCHIVED")
+        assert run.retirement_status == RETIREMENT_UNVERIFIED
+        ev = evidence_of(run)
+        assert "missing_evidence" not in ev  # the failed write is the only reason
+        assert [failed["error"] for failed in ev["failed_writes"]] == ["RuntimeError"]
+        assert "private detail" not in run.retirement_evidence
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failures, statuses", [
+        (1, ("STOPPED", "ARCHIVED")),
+        (2, ("RUNNING", "DEPLOYED")),
+    ], ids=["second_attempt_succeeds", "both_fail"])
+    async def test_the_final_statuses_are_written_together_or_not_at_all(self, db, monkeypatch, failures, statuses):
+        """They were two transactions. A failure of one left a run that is archived and running, or
+        one that is verified and still deployed."""
+        await seed_bot_run(db, run_status="RUNNING")
+        await seed_order(db, status="FILLED")
+        real_finalize = BotRunRepository.finalize_bot_run_retirement
+        errors = [RuntimeError("injected crash") for _ in range(failures)]
+
+        async def finalize(repo_self, *args, **kwargs):
+            row = await real_finalize(repo_self, *args, **kwargs)
+            if errors:
+                raise errors.pop()
+            return row
+
+        monkeypatch.setattr(BotRunRepository, "finalize_bot_run_retirement", finalize)
+
+        await run_fsm(make_orchestrator(db, StubMQTT()), StubDockerManager(), StubArchiver())
+
+        assert errors == []
+        run = await fetch_run(db)
+        assert (run.run_status, run.deployment_status) == statuses
+        assert run.retirement_status == RETIREMENT_UNVERIFIED
+        assert (run.stopped_at is None) == (failures == 2)
+        ev = evidence_of(run)
+        assert ev["archived_at"] is not None  # the evidence so far
+        assert len(ev.get("failed_writes", [])) == (1 if failures == 1 else 0)
+
 
 # ===========================================================================
 # While a retirement runs, it owns the bot (API-2.1)
@@ -1076,7 +1198,40 @@ async def one_round_of_the_update_loop(orch):
             await orch.update_active_bots()
 
 
+@pytest.mark.usefixtures("bot1_folder")
 class TestDuringARetirement:
+    @pytest.mark.asyncio
+    async def test_the_status_of_all_bots_shows_the_bot_until_it_has_exited(self, db):
+        """What the owner looks at is the status route, and not the dictionary behind it."""
+        await seed_bot_run(db)
+        orch = make_orchestrator(db, StubMQTT())
+        shown = []
+
+        class WatchedDocker(StubDockerManager):
+            def stop_container(self, name):
+                shown.append(get_active_bots_status(bots_manager=orch)["data"])
+
+        await run_fsm(orch, WatchedDocker(), StubArchiver())
+
+        [data] = shown
+        assert {name: (bot["status"], bot["source"]) for name, bot in data.items()} == {
+            "bot1": ("stopping", "docker")}
+        assert get_active_bots_status(bots_manager=orch)["data"] == {}
+
+    @pytest.mark.asyncio
+    async def test_a_failed_stop_keeps_a_running_bot_whose_image_lost_its_tag(self, db):
+        """The broker is down: the stop cannot be sent, and no bot is heard on MQTT. Only Docker
+        still knows the bot, and there only its folder marks it."""
+        await seed_bot_run(db, run_status="RUNNING")
+        mqtt = StubMQTT(published=False)
+        orch = make_orchestrator(db, mqtt, containers=[docker_container("bot1", image=None)])
+
+        await run_fsm(orch, StubDockerManager(), StubArchiver())
+        await one_round_of_the_update_loop(orch)
+
+        assert "bot1" in orch.active_bots
+        assert mqtt.cleared == []
+
     @pytest.mark.asyncio
     async def test_the_update_loop_leaves_the_bot_in_the_active_list(self, db):
         """The loop took every stopping bot off the list within a second, whatever the

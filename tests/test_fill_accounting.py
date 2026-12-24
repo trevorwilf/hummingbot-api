@@ -156,9 +156,10 @@ def make_recorder(db, account=ACCOUNT, connector=CONNECTOR):
     return OrdersRecorder(db_manager=db, account_name=account, connector_name=connector)
 
 
-def fill_event(order_id, price, amount, exchange_trade_id="", ts=TS, fee=None):
+def fill_event(order_id, price, amount, exchange_trade_id="", ts=TS, fee=None, **fields):
     """A REAL hummingbot OrderFilledEvent, as the connector would emit it. Without
-    ``fee`` the fill has no fee, which is a known fee of zero."""
+    ``fee`` the fill has no fee, which is a known fee of zero. ``fields`` are further
+    fields of the event."""
     return OrderFilledEvent(
         timestamp=ts,
         order_id=order_id,
@@ -169,6 +170,7 @@ def fill_event(order_id, price, amount, exchange_trade_id="", ts=TS, fee=None):
         amount=Decimal(str(amount)),
         trade_fee=AddedToCostTradeFee() if fee is None else fee,
         exchange_trade_id=exchange_trade_id,
+        **fields,
     )
 
 
@@ -1048,6 +1050,23 @@ class TestFillAndCreation:
         order = await fetch_order(db)
         assert order.exchange_order_id == "EX-1"
         assert float(order.filled_amount) == 1.0
+        assert len(await fetch_trades(db)) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_fill_can_bring_the_missing_exchange_order_id_itself(self, db):
+        """The connector has let go of the order, so only the event knows the id."""
+        await seed_order(db, amount=2)
+        recorder = make_recorder(db)
+        recorder._connector = SimpleNamespace(in_flight_orders={})
+        fill = fill_event("ord-1", price=100, amount=1, exchange_trade_id="T1", exchange_order_id="EX-1")
+
+        for _ in range(2):  # the second delivery is a duplicate
+            recorder._did_fill_order(0, None, fill)
+            await finish_tasks(recorder)
+
+        order = await fetch_order(db)
+        assert order.exchange_order_id == "EX-1"
+        assert (order.status, float(order.filled_amount)) == ("PARTIALLY_FILLED", 1.0)
         assert len(await fetch_trades(db)) == 1
 
     @pytest.mark.asyncio
