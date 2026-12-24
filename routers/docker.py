@@ -282,8 +282,7 @@ async def start_container(container_name: str, docker_service: DockerService = D
         HTTPException: 403 for Gateway on the NAS
         HTTPException: 404 if no container by that name exists
         HTTPException: 409 while its bot is being stopped and archived
-        HTTPException: 409 if the VPN container is not ready, or the bot was not created in its network
-        HTTPException: 409 if the VPN container was replaced during the start; the bot is then stopped again
+        HTTPException: 409 if the VPN container is not ready, or the bot was not created with its id as the network
         HTTPException: 502 if the Docker daemon refused or could not be reached
     """
     _require_api_managed_container(container_name)

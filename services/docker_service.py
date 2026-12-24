@@ -596,54 +596,28 @@ class DockerService:
             raise NotFound(f"'{container_name}' is no name, but the id of container '{container.name}'")
         return container
 
-    def _stop_if_vpn_was_replaced(self, container, container_name, vpn_name, vpn_id) -> Optional[Dict]:
-        """After the start of a bot that was created with ``vpn_name``, the *name* of the VPN container.
-
-        Docker looks that name up during the start. When the name is not known to belong to the checked container
-        ``vpn_id`` afterwards, the bot can be in the network of one that nobody checked. It is stopped at once, and
-        the failure is returned. Its container stays: it is an old bot with its own log.
-        """
-        try:
-            if self.client.containers.get(vpn_name).id == vpn_id:
-                return None
-        except Exception as e:
-            logger.error(f"Could not look for the VPN container '{vpn_name}' after the start of a bot: {e!r}")
-        message = (f"Bot '{container_name}' is not known to be in the network of the VPN container that was checked: "
-                   f"'{vpn_name}' was replaced during the start, or Docker did not answer.")
-        try:
-            container.stop(timeout=0)
-        except Exception as e:
-            logger.critical(f"Bot '{container_name}' could NOT be stopped and may still run: {e!r}")
-            return self._failure(
-                f"{message} It could NOT be stopped and may still run. Stop it by hand at once, then look for its open "
-                f"orders on the exchange.", error="outside_vpn")
-        return self._failure(
-            f"{message} It was stopped again. Look for its open orders on the exchange.", error="outside_vpn")
-
     def start_container(self, container_name):
         """Start a stopped bot again, only behind the VPN like a new one.
 
         A container keeps the network it was created with. A bot from before that rule, or one whose VPN
-        container was replaced since, is refused and has to be deployed again.
+        container was replaced since, is refused and has to be deployed again. So is a bot that was created with
+        the *name* of the VPN container: Docker looks a name up during the start, and it can belong to another
+        container by then, which nobody has checked.
         """
         try:
             container = self._container_named(container_name)
             vpn = self._ready_vpn_container()
             network_mode = (container.attrs.get("HostConfig") or {}).get("NetworkMode")
-            if network_mode not in (f"container:{vpn.id}", f"container:{vpn.name}"):
+            if network_mode != f"container:{vpn.id}":
+                already_runs = (container.attrs.get("State") or {}).get("Status") == "running"
+                if already_runs and network_mode == f"container:{vpn.name}":
+                    # It trades, so nobody must be told to deploy it a second time. Docker is not asked to start it
+                    # either: if it has stopped since, that would be a start by name.
+                    return {"success": True, "message": f"Container {container_name} runs already."}
                 return self._failure(
-                    f"Bot '{container_name}' was not created in the network of the VPN container, so it was not "
-                    f"started. Deploy it again.", error="outside_vpn")
-            already_runs = (container.attrs.get("State") or {}).get("Status") == "running"
+                    f"Bot '{container_name}' was not created with the id of the present VPN container as its network, "
+                    f"so it was not started. Deploy it again.", error="outside_vpn")
             container.start()
-            # Docker does nothing with the start of a bot that runs, so such a bot has joined no other network and
-            # must not be stopped here: it trades.
-            if network_mode != f"container:{vpn.id}" and not already_runs:
-                # The name as the bot has it: the checked container can have another one by now.
-                vpn_name = network_mode.split(":", 1)[1]
-                failure = self._stop_if_vpn_was_replaced(container, container_name, vpn_name, vpn.id)
-                if failure:
-                    return failure
             return {"success": True, "message": f"Container {container_name} started."}
         except ResumeError as e:
             return self._failure(e.message, error="outside_vpn")

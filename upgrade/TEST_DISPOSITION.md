@@ -146,6 +146,10 @@ rehearsal in the Linux image has run them.
 - API-3.1 compares the network of a new bot with the text `container:` and the id of the VPN container, as the bot was created with
   it. The daemon has to report it back in the same form. If it does not, every new bot is stopped and removed at once, and none
   trades past the VPN. To be run once with a real bot, together with `no-new-privileges`.
+- Bots from before API-3.1 were created with the text of the setting, so with the **name** of the VPN container if that is what it
+  had. `POST /docker/start-container` starts a stopped bot only when Docker reports the id of the present VPN container as its
+  network. When Docker kept the name, the bot is refused (409) and has to be deployed again: Docker would look the name up during the
+  start, and it can belong to another container by then. What Docker kept is to be read once from such a bot.
 
 ## Known weaknesses, written down and not fixed
 
@@ -222,10 +226,6 @@ rehearsal in the Linux image has run them.
   the NAS. The daemon does that from the network of the machine, not through the VPN. An image of the repository of
   `DOCKER_BOT_IMAGE` is refused, and no bot starts from another one. `setup.sh` still fetches the public image
   `hummingbot/hummingbot:latest`, which is no longer used.
-- A stopped bot that was created with the **name** of the VPN container and is started again (`DockerService.start_container`). Docker
-  looks the name up during the start. The name is compared with the checked container afterwards, and the bot is stopped at once when
-  it belongs to another one or Docker does not answer. If the VPN container is replaced and Docker's answer to the start is lost as
-  well, the route reports a failure, but the bot is not stopped. A new bot is bound to the id and does not have this.
 - Between the last check of the VPN container and the start of a bot there is one call to Docker. Docker itself refuses the start when
   the container of that id is gone or does not run; that it became unhealthy in that moment is not seen.
 - `POST /docker/stop-container` (`DockerService.stop_container`) takes an id for a name, as Docker does. An old folder under

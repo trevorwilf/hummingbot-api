@@ -4,6 +4,7 @@ The real deployment, the real routes and the real application run here. Only the
 keeps containers and images, and it writes down every call that changes something. So ``daemon.changes == []`` means that
 nothing was created, started, stopped, removed or pulled.
 """
+import copy
 import logging
 import os
 from types import SimpleNamespace
@@ -665,7 +666,7 @@ async def test_the_route_that_pulls_images_never_pulls_one_for_a_bot(daemon, mon
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("network, starts", [
-    (IN_THE_VPN, True), (f"container:{VPN_NAME}", True),
+    (IN_THE_VPN, True), (f"container:{VPN_NAME}", False),
     ("host", False), ("bridge", False), (None, False), (IN_ANOTHER_CONTAINER, False),
 ], ids=["vpn", "vpn_by_name", "host", "bridge", "unknown", "an_earlier_vpn"])
 async def test_a_stopped_bot_starts_again_only_in_the_vpn(bots, daemon, network, starts):  # noqa: F811
@@ -701,53 +702,46 @@ async def test_a_stopped_bot_does_not_start_without_the_vpn(bots, daemon, monkey
 
 
 @pytest.mark.parametrize("named_by", [VPN_NAME, VPN_ID], ids=["setting_has_the_name", "setting_has_the_id"])
-@pytest.mark.parametrize("happens", [replace_the_vpn, VPN_FAILS["gone"][0], VPN_FAILS["no_answer"][0]],
-                         ids=["replaced", "gone", "no_answer"])
-@pytest.mark.parametrize("stop_fails", [False, True], ids=["stopped", "stop_fails"])
-async def test_a_bot_bound_to_the_name_of_the_vpn_is_stopped_when_that_is_not_the_checked_container(
-        bots, daemon, monkeypatch, caplog, named_by, happens, stop_fails):  # noqa: F811
-    """Docker looks the name up during the start, so the bot can be in the network of a container that nobody checked."""
+@pytest.mark.parametrize("happens", [lambda daemon: None, replace_the_vpn, VPN_FAILS["gone"][0], VPN_FAILS["no_answer"][0]],
+                         ids=["nothing", "replaced", "gone", "no_answer"])
+async def test_a_stopped_bot_bound_to_the_name_of_the_vpn_is_never_started(
+        bots, daemon, monkeypatch, named_by, happens):  # noqa: F811
+    """Docker looks the name up during the start. By then it can belong to a container that nobody checked, and the bot
+    would trade there until it is stopped again. ``happens`` runs right after Docker answered for the VPN container."""
     monkeypatch.setenv("DOCKER_BOT_NETWORK_MODE", f"container:{named_by}")
     (bots / "instances" / NAME).mkdir()
     bot = daemon.add(NAME, f"container:{VPN_NAME}")
-    start = bot.start
+    get = daemon.containers.get
 
-    def start_slowly():
-        start()
+    def get_and_go_on(name):
+        container = get(name)
+        if container is not daemon.vpn:
+            return container
+        answer = copy.copy(container)  # what docker-py read keeps the name of that moment
         happens(daemon)
+        return answer
 
-    bot.start = start_slowly
-    if stop_fails:
-        daemon.errors["stop"] = DAEMON_ERROR
+    daemon.containers.get = get_and_go_on
 
-    with caplog.at_level(logging.CRITICAL), pytest.raises(HTTPException) as refused:
+    with pytest.raises(HTTPException) as refused:
         await start_container(NAME, make_service(daemon))
 
     assert refused.value.status_code == 409
-    message = refused.value.detail
-    assert "not known to be in the network of the VPN container" in message and "http+docker" not in message
-    assert ("could NOT be stopped and may still run" in message) is stop_fails
-    assert ("was stopped again" in message) is not stop_fails
-    assert "on the exchange" in message
-    assert daemon.changes == [("start", NAME), ("stop", NAME, 0)]
-    assert daemon.by_name[NAME] is bot  # an old bot keeps its container and the log in it
-    assert any(record.levelno == logging.CRITICAL for record in caplog.records) is stop_fails
+    assert "was not started. Deploy it again" in refused.value.detail
+    assert daemon.changes == []
+    assert daemon.by_name[NAME] is bot and bot.status == "exited"  # it keeps its container and the log in it
 
 
-async def test_a_bot_that_runs_already_is_not_stopped_by_another_start(bots, daemon):  # noqa: F811
-    """Docker does nothing with such a start, so the bot is still where it was. It trades and can have orders."""
+@pytest.mark.parametrize("network, changes", [(f"container:{VPN_NAME}", []), (IN_THE_VPN, [("start", NAME)])],
+                         ids=["by_name", "by_id"])
+async def test_a_bot_that_runs_already_is_not_stopped_by_another_start(bots, daemon, network, changes):  # noqa: F811
+    """It trades and can have orders, so it is neither stopped nor reported as one to deploy again. Docker does nothing with
+    the start of a bot that runs; one that is bound to a name is not even handed to it, because it can have stopped since."""
     (bots / "instances" / NAME).mkdir()
-    bot = daemon.add(NAME, f"container:{VPN_NAME}", status="running")
-    start = bot.start
-
-    def start_slowly():
-        start()
-        VPN_FAILS["no_answer"][0](daemon)
-
-    bot.start = start_slowly
+    daemon.add(NAME, network, status="running")
 
     assert (await start_container(NAME, make_service(daemon)))["success"] is True
-    assert daemon.changes == [("start", NAME)]
+    assert daemon.changes == changes
 
 
 @pytest.mark.parametrize("stranger", ["gateway", VPN_NAME])
