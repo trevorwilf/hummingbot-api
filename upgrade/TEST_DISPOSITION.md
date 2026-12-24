@@ -14,7 +14,7 @@ are in `tests/test_nonkyc_live_api.py`, which needs the exchange; the gate leave
 | test_purse_readmodel endpoints (4), test_health_endpoint (1) | 5 | newer FastAPI: "first argument must be string or compiled pattern", included routers have no path. **Check whether the purse endpoints are really broken or only the test application** | API-2.3 |
 | test_config (1), test_cors_settings (1), test_env_template_matches_config (2) | 4 | settings prefix and CORS defaults of fork and upstream differ | API-2.3 |
 | test_trading_pair_split (1) | 1 | a line of the fork splits a trading pair with a bare split | API-1.3 |
-| test_packaging: lock file (1) | 1 | added by API-1.1: `uv.lock` names the engine from PyPI, which has no NonKYC connector | the operator regenerates `uv.lock` when the engine's package exists |
+| test_packaging: lock file (1) | 1 | added by API-1.1: `uv.lock` names the engine from PyPI, which has no NonKYC connector, and does not contain `alembic`, which `pyproject.toml` declares. The image installs with `uv sync --locked`, which refuses such a file, so **no image can be built until it is regenerated** | the operator regenerates `uv.lock` when the engine's package exists |
 | test_backtest_candle_cache (1), test_backtest_offloading (2), test_gateway_lp_executor (3), test_system_info (2), test_ticker_sources (1) | 9 | also fail on upstream alone on this PC (processes and timing on Windows, a Gateway service that is not there); to be run in the Linux image | rehearsal |
 
 | Phase | Entries |
@@ -38,6 +38,8 @@ API-1.1 cleared its 7 entries and added the lock file test:
   the signature with the exchange's rule. The tests of that file no longer skip when the connector is missing.
 - The four status polling tests demanded the connector's own `_status_polling_task`, which neither parent starts. They now
   demand the connector's five tasks, that a leftover status task is stopped, and that the API's own loops run.
+- `tests/test_unified_connector_service.py` also runs the application's own start-up (`main.lifespan`) over the real connector and
+  accounts services, and polls the orders on a core whose Gateway connector cannot be imported.
 - Not in the list, but changed with the rule: `test_absent_scaffold_skips_cleanly` is now `test_absent_scaffold_fails`, and the
   test that `REQUIRED_CORE_SURFACE` is empty now checks its contents.
 

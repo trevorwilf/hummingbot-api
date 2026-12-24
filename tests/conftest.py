@@ -53,6 +53,8 @@ def mock_connector():
     # Coroutines in the engine that the connector service awaits
     connector.start_network = AsyncMock()
     connector.stop_network = AsyncMock()
+    connector._initialize_trading_pair_symbol_map = AsyncMock()
+    connector._update_trading_rules = AsyncMock()
     connector._update_balances = AsyncMock()
     connector._update_order_status = AsyncMock()
 

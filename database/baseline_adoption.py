@@ -22,7 +22,7 @@ from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine, inspect
 
 from database.migration_runner import run_online_migrations
-from database.migration_state import BASELINE_REVISION, MigrationStateError, alembic_config
+from database.migration_state import BASELINE_REVISION, MigrationStateError, alembic_config, resolve_database_url
 
 VERSION_TABLE = "alembic_version"
 
@@ -94,10 +94,17 @@ def needs_baseline_stamp(connection) -> bool:
 
 
 def main() -> int:
+    if not os.environ.get("DATABASE_URL"):
+        # The settings would fall back to a default database, which nobody asked to migrate.
+        _log("ERROR: DATABASE_URL is not set.")
+        return 1
+
     answers = []
     try:
+        # Not DATABASE_URL itself: the settings can override it, and alembic stamps and
+        # upgrades the database that the settings name.
         run_online_migrations(
-            os.environ["DATABASE_URL"],
+            resolve_database_url(alembic_config()),
             lambda connection: answers.append(needs_baseline_stamp(connection)),
         )
     except MigrationStateError as error:

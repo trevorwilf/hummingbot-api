@@ -22,17 +22,33 @@ from utils.core_compatibility import REQUIRED_CORE_SURFACE, require_core_surface
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-# The module of this API that reads each required class.
-READERS = {
-    "NonkycExchange": "services/unified_connector_service.py",
-    "OrderFilledEvent": "services/orders_recorder.py",
-    "BuyOrderCreatedEvent": "services/orders_recorder.py",
-    "SellOrderCreatedEvent": "services/orders_recorder.py",
-    "BuyOrderCompletedEvent": "services/orders_recorder.py",
-    "SellOrderCompletedEvent": "services/orders_recorder.py",
-    "ExecutorInfo": "services/executor_service.py",
-    "ExecutorBase": "services/executor_service.py",
+CONNECTORS = "services/unified_connector_service.py"
+RECORDER = "services/orders_recorder.py"
+EXECUTORS = "services/executor_service.py"
+NEW_ORDER = {"order_id", "trading_pair", "type", "amount", "price", "exchange_order_id"}
+
+# What this API reads off each class of the core, and the module that reads it. Written out
+# and not taken from REQUIRED_CORE_SURFACE, so that a name which disappears there fails here.
+READS = {
+    "NonkycExchange": (CONNECTORS, {
+        "_trading_rules_polling_loop", "_trading_fees_polling_loop", "_create_user_stream_tracker_task",
+        "_user_stream_event_listener", "_lost_orders_update_polling_loop", "in_flight_orders",
+        "_set_current_timestamp", "_update_balances", "_update_order_status", "_request_order_status",
+        "_is_order_not_found_during_status_update_error",
+    }),
+    "OrderFilledEvent": (RECORDER, {
+        "exchange_trade_id", "order_id", "trading_pair", "trade_type", "timestamp", "amount", "price", "trade_fee",
+    }),
+    "BuyOrderCreatedEvent": (RECORDER, NEW_ORDER),
+    "SellOrderCreatedEvent": (RECORDER, NEW_ORDER),
+    "BuyOrderCompletedEvent": (RECORDER, {"order_id", "exchange_order_id"}),
+    "SellOrderCompletedEvent": (RECORDER, {"order_id", "exchange_order_id"}),
+    "OrderCancelledEvent": (RECORDER, {"order_id"}),
+    "MarketOrderFailureEvent": (RECORDER, {"order_id"}),
+    "ExecutorInfo": (EXECUTORS, {"net_pnl_quote", "net_pnl_pct", "cum_fees_quote", "filled_amount_quote"}),
+    "ExecutorBase": (EXECUTORS, {"executor_info", "filled_amount_quote", "cum_fees_quote"}),
 }
+READ_FIELDS = sorted((class_name, field) for class_name, (_, fields) in READS.items() for field in fields)
 
 
 def test_the_installed_core_carries_everything_this_api_reads():
@@ -42,11 +58,34 @@ def test_the_installed_core_carries_everything_this_api_reads():
 
 def test_the_list_names_what_this_api_reads_and_nothing_else():
     """A name nobody reads any more would refuse a core that works."""
-    assert {path.partition(":")[2] for path, _, _ in REQUIRED_CORE_SURFACE} == set(READERS)
-    for path, attribute, _ in REQUIRED_CORE_SURFACE:
-        reader = READERS[path.partition(":")[2]]
+    assert sorted((path.partition(":")[2], attribute) for path, attribute, _ in REQUIRED_CORE_SURFACE) == READ_FIELDS
+    for class_name, field in READ_FIELDS:
+        reader = READS[class_name][0]
         source = (REPO_ROOT / reader).read_text(encoding="utf-8")
-        assert re.search(rf"\b{attribute}\b", source), f"{reader} does not read {path}.{attribute}"
+        assert re.search(rf"\b{field}\b", source), f"{reader} does not read {class_name}.{field}"
+
+
+@pytest.mark.parametrize("class_name, field", READ_FIELDS)
+def test_a_core_that_lacks_one_field_is_refused_by_its_name(monkeypatch, class_name, field):
+    """The real list against a core that carries everything but this one field."""
+    others = READS[class_name][1] - {field}
+    if class_name == "ExecutorInfo":  # a pydantic model is asked for its fields
+        lacking = SimpleNamespace(model_fields=dict.fromkeys(others))
+    else:
+        lacking = SimpleNamespace(**dict.fromkeys(others))
+    resolve = core_compatibility._resolve
+    monkeypatch.setattr(
+        core_compatibility,
+        "_resolve",
+        lambda path: lacking if path.endswith(f":{class_name}") else resolve(path),
+    )
+
+    with pytest.raises(RuntimeError) as excinfo:
+        require_core_surface()
+
+    missing = [line for line in str(excinfo.value).splitlines() if line.startswith("  - ")]
+    assert len(missing) == 1
+    assert f":{class_name}.{field} " in missing[0]
 
 
 def test_a_core_without_the_nonkyc_connector_is_refused(monkeypatch):
@@ -66,6 +105,8 @@ def test_a_core_whose_fills_carry_no_exchange_trade_id_is_refused(monkeypatch):
 
     class OldFill(NamedTuple):
         order_id: str
+        trading_pair: str
+        trade_type: object
         timestamp: float
         amount: float
         price: float

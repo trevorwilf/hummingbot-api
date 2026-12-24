@@ -15,6 +15,7 @@ from sqlalchemy.engine import Connection
 
 # alembic.ini sets prepend_sys_path=. so the app package is importable.
 from database.migration_runner import run_online_migrations
+from database.migration_state import resolve_database_url
 from database.models import Base  # noqa: F401  (registers all models on Base.metadata)
 
 config = context.config
@@ -31,19 +32,8 @@ target_metadata = Base.metadata
 
 
 def _database_url() -> str:
-    """Resolve the URL the same way the application does.
-
-    An explicit sqlalchemy.url (set programmatically by tests, or by a human
-    running against a specific DB) wins; otherwise fall back to the app
-    settings, which read DATABASE_URL from the environment — the mechanism the
-    migrate service uses.
-    """
-    url = config.get_main_option("sqlalchemy.url")
-    if url:
-        return url
-    from config import settings
-
-    return settings.database.url
+    """Resolve the URL the same way the application and the baseline check do."""
+    return resolve_database_url(config)
 
 
 def _configure(connection: Connection) -> None:

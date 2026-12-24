@@ -56,6 +56,23 @@ def alembic_config(database_url: Optional[str] = None) -> Config:
     return config
 
 
+def resolve_database_url(config: Config) -> str:
+    """The database the migrations go to, resolved the way the application does.
+
+    An explicit sqlalchemy.url (set programmatically by tests, or by a human
+    running against a specific DB) wins; otherwise fall back to the app
+    settings, which read DATABASE_URL from the environment — the mechanism the
+    migrate service uses. alembic/env.py and database/baseline_adoption.py both
+    ask here, so the database that was compared is the one that is stamped.
+    """
+    url = config.get_main_option("sqlalchemy.url")
+    if url:
+        return url
+    from config import settings
+
+    return settings.database.url
+
+
 def get_head_revision() -> str:
     """The single head revision defined by the scaffold on disk."""
     script = ScriptDirectory.from_config(alembic_config())

@@ -119,7 +119,7 @@ class UnifiedConnectorService:
         Returns:
             True if Gateway connector, False otherwise
         """
-        return isinstance(connector, Gateway)
+        return Gateway is not None and isinstance(connector, Gateway)
 
     # =========================================================================
     # Trading Connector Management (authenticated, per-account)

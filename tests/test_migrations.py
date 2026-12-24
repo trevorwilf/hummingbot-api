@@ -23,6 +23,7 @@ sync sqlite Connection (the pattern established in test_retirement_fsm.py) —
 the real check function runs against a real database.
 """
 import asyncio
+import json
 import os
 import re
 import shutil
@@ -725,7 +726,17 @@ class TestBaselineComparison:
         assert (tmp_path / "api.db").read_bytes() == before
 
     def test_the_command_answers_on_stdout_and_refuses_with_an_exit_code(self, tmp_path, monkeypatch, capsys):
+        import config
+
         url = legacy_database(tmp_path)
+        # A process of its own reads DATABASE_URL into its settings; here they are loaded already.
+        monkeypatch.setattr(config.settings.database, "url", url)
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        assert baseline_adoption.main() == 1  # never the default database of the settings
+        output = capsys.readouterr()
+        assert output.out == ""
+        assert "DATABASE_URL is not set" in output.err
+
         monkeypatch.setenv("DATABASE_URL", url)
         assert baseline_adoption.main() == 0
         assert capsys.readouterr().out == "yes\n"
@@ -743,7 +754,7 @@ class TestMigrateScriptBehavior:
     """Drive the REAL scripts/run-migrations.sh through every branch with the
     database probe and alembic CLI stubbed, asserting the exact command
     sequence. This is the orchestration the production migrate service performs.
-    The last two tests stub nothing: real probe, real alembic, a real database.
+    The tests that use _run_real stub nothing: real probe, real alembic, a real database.
     """
 
     @staticmethod
@@ -830,7 +841,7 @@ class TestMigrateScriptBehavior:
         assert proc.returncode != 0
         assert calls == []
 
-    def _run_real(self, tmp_path, url):
+    def _run_real(self, tmp_path, url, **settings_env):
         bindir = tmp_path / "bin"
         bindir.mkdir()
         # tr: python writes \r\n on Windows; in the image there is nothing to remove.
@@ -842,8 +853,10 @@ class TestMigrateScriptBehavior:
         env["PATH"] = f"{bindir}{os.pathsep}{env['PATH']}"
         env["REAL_PYTHON"] = sys.executable
         env["HBOT_API_DIR"] = str(REPO_ROOT)
+        env.pop("HBOT_DATABASE", None)  # would override DATABASE_URL
         env["DATABASE_URL"] = url
-        env["MSYS2_ENV_CONV_EXCL"] = "DATABASE_URL"  # Git Bash must not rewrite the URL
+        env.update(settings_env)
+        env["MSYS2_ENV_CONV_EXCL"] = "DATABASE_URL;HBOT_DATABASE"  # Git Bash must not rewrite the URLs
         return subprocess.run([_BASH, str(MIGRATE_SCRIPT)],
                               env=env, capture_output=True, text=True)
 
@@ -862,6 +875,30 @@ class TestMigrateScriptBehavior:
         assert proc.returncode != 0
         assert "column trades.fee_currency" in proc.stderr
         assert (tmp_path / "api.db").read_bytes() == before
+
+    @pytest.mark.parametrize("named_by_settings", ["empty", "legacy"])
+    def test_the_database_that_is_compared_is_the_one_that_is_stamped(self, tmp_path, named_by_settings):
+        """HBOT_DATABASE overrides DATABASE_URL in the application's settings, and alembic
+        goes where the settings point. A comparison that looked at DATABASE_URL would answer
+        for another database: "yes" would stamp an empty one, "no" would build the schema
+        over a legacy one."""
+        urls = {}
+        for name in ("empty", "legacy"):
+            (tmp_path / name).mkdir()
+        urls["empty"] = db_url(tmp_path / "empty")
+        urls["legacy"] = legacy_database(tmp_path / "legacy")
+        target = urls.pop(named_by_settings)
+        (other_name, other), = urls.items()
+        other_file = tmp_path / other_name / "api.db"
+        before = other_file.read_bytes() if other_file.exists() else None
+
+        proc = self._run_real(tmp_path, other, HBOT_DATABASE=json.dumps({"url": target}))
+
+        assert proc.returncode == 0, proc.stderr
+        assert ("stamping" in proc.stdout) is (named_by_settings == "legacy")
+        with create_engine(target).connect() as conn:
+            assert get_current_revision(conn) == get_head_revision()
+        assert (other_file.read_bytes() if other_file.exists() else None) == before
 
 
 # ===========================================================================

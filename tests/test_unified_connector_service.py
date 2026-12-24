@@ -7,10 +7,12 @@ connector's own _status_polling_task therefore stays off; with it every order wo
 polled twice.
 """
 import asyncio
-from unittest.mock import AsyncMock, MagicMock, call
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 
+from services import unified_connector_service
 from services.accounts_service import AccountsService
 from services.unified_connector_service import UnifiedConnectorService
 
@@ -46,6 +48,10 @@ def make_accounts_service(connector_service):
     service._mirror_gateway_state_to_accounts = MagicMock()
     service.dump_account_state = AsyncMock()
     service._sweep_and_prune_idempotency_claims = AsyncMock()
+    service._update_account_state_task = None
+    service._order_status_polling_task = None
+    service.gateway_tx_poller = AsyncMock()
+    service.gateway_wallet_service = AsyncMock()
     return service
 
 
@@ -54,8 +60,70 @@ async def let_tasks_run():
         await asyncio.sleep(0)
 
 
+class TestApplicationStartUp:
+    """The calls that start the polling in production are made by the application itself."""
+
+    @pytest.mark.asyncio
+    async def test_lifespan_starts_the_connector_tasks_and_the_polling_loops(self, mock_connector, monkeypatch):
+        """The real main.lifespan over the real connector and accounts services. Without
+        accounts_service.start() in the one, or without the await of
+        _start_connector_network in the other, nobody would watch the orders."""
+        import main
+
+        # Everything that is neither the connector service nor the accounts service.
+        for name in ("AsyncDatabaseManager", "MarketDataService", "TradingService", "TradingHistoryService",
+                     "GatewayAMMService", "GatewayCLMMService", "GatewaySwapService", "ExecutorService",
+                     "BotsOrchestrator", "BacktestingService", "DockerService", "GatewayService",
+                     "SelfUpgradeService", "BotArchiver", "WebSocketManager", "ExecutorWebSocketManager"):
+            stand_in = MagicMock(spec=getattr(main, name))
+            monkeypatch.setattr(main, name, MagicMock(return_value=stand_in))
+        for name in ("ETHKeyFileSecretManger", "GatewayConfigMap", "GatewayHttpClient"):
+            monkeypatch.setattr(main, name, MagicMock())
+        monkeypatch.setattr(main.BackendAPISecurity, "new_password_required", staticmethod(lambda: False))
+        monkeypatch.setattr(main.BackendAPISecurity, "login_account", staticmethod(lambda **kwargs: True))
+        monkeypatch.setattr(main.settings.gateway, "url", "http://localhost:15888")  # no certificates to prepare
+
+        # One account with one connector that has one open order.
+        with patch.object(unified_connector_service.AllConnectorSettings, "get_connector_settings", return_value={}):
+            connectors = UnifiedConnectorService(secrets_manager=None)
+        monkeypatch.setattr(unified_connector_service.fs_util, "list_folders", lambda directory: ["acct-1"])
+        connectors.list_available_credentials = lambda account_name: ["nonkyc"]
+        connectors._create_trading_connector = MagicMock(return_value=mock_connector)
+        connectors._sync_orders_to_database = AsyncMock()
+        connectors._initialize_metrics = MagicMock()  # telemetry
+        accounts = make_accounts_service(connectors)
+        monkeypatch.setattr(main, "UnifiedConnectorService", lambda **kwargs: connectors)
+        monkeypatch.setattr(main, "AccountsService", lambda **kwargs: accounts)
+
+        mock_connector.in_flight_orders = {"ord-1": MagicMock()}
+        tasks_when_polled = []
+        mock_connector._update_order_status.side_effect = lambda: tasks_when_polled.append(
+            [name for name in CONNECTOR_TASKS if getattr(mock_connector, name) is not None])
+
+        async with main.lifespan(SimpleNamespace(state=SimpleNamespace())):
+            await let_tasks_run()
+            loops = [accounts._update_account_state_task, accounts._order_status_polling_task]
+            loops_alive = [task is not None and not task.done() for task in loops]
+
+        # The exchange was asked twice, by the connector's initialization and by the account
+        # loop, and the five tasks were there the first time: their start had been awaited.
+        assert tasks_when_polled == [list(CONNECTOR_TASKS)] * 2
+        assert loops_alive == [True, True]
+        # Both loops wrote the connector's order states.
+        assert connectors._sync_orders_to_database.await_args_list == [
+            call(mock_connector, "acct-1", "nonkyc")
+        ] * 2
+
+
 class TestStartConnectorNetwork:
     """A connector's five tasks are started, and its orders are polled by the API."""
+
+    @pytest.mark.asyncio
+    async def test_orders_are_polled_on_a_core_without_the_gateway_connector(self, mock_connector, monkeypatch):
+        """Gateway is retired, and the import of its connector may fail. Asking whether a
+        connector is one must not end the round before NonKYC is polled."""
+        monkeypatch.setattr(unified_connector_service, "Gateway", None)
+        await self.test_status_polling_task_is_started(mock_connector)
 
     @pytest.mark.asyncio
     async def test_status_polling_task_is_started(self, mock_connector):

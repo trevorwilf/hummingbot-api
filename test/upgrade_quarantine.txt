@@ -2,8 +2,8 @@
 # This list may only shrink. Each entry is cleared by the phase named above it; see
 # upgrade/TEST_DISPOSITION.md for the reason. Lines starting with # are comments.
 
-# The operator (1): added by API-1.1. uv.lock names the engine from PyPI until the operator
-# regenerates it against the engine's own package, which does not exist yet.
+# The operator (1): added by API-1.1. uv.lock names the engine from PyPI and lacks alembic until the
+# operator regenerates it against the engine's own package, which does not exist yet.
 tests/test_packaging.py::test_lock_file_does_not_name_the_pypi_engine
 
 # API-1.2 Database schema (9)
