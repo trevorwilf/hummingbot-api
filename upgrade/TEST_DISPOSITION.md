@@ -112,6 +112,7 @@ changed with the rule:
 - The golden arguments of `test_copyforward_e2e` changed in two places: the network, which was `host`, and `no-new-privileges`.
 - `test_deploy_controllers_path_traversal` had no Docker client at all. It has one that knows the VPN container.
 - `test_a_start_that_works_reports_it` starts a bot that was created in the network of the VPN container.
+- The container in `test_a_failed_call_to_docker_leaves_the_run_unverified` has the name of its bot, because a removal asks for it.
 - `conftest.py` in the root sets throwaway values for `DOCKER_BOT_NETWORK_MODE` and `DOCKER_BOT_IMAGE`, and keeps those of the machine out.
 - New: `tests/test_bot_behind_the_vpn.py`, and in `test_copyforward_controller_flag` what a deployment after a refused bot does.
 
@@ -209,8 +210,9 @@ rehearsal in the Linux image has run them.
   while the retirement runs, and a start after the exit is noticed. The rest belongs to the confirmation of the stop (API-3).
 - A deployment whose container cannot be started, or that has no configuration password, answers `success: false` after the instance has
   got its name (`DockerService._run_instance_container`). The folder is complete, but no container runs on it, and it stays under
-  `bots/instances` with the script config of the route. The same folder stays when a bot is stopped and removed because it is not
-  known to be in the network of the VPN container; that answers 409. The next deployment gets another name. But with
+  `bots/instances` with the script config of the route. The same folder stays when Docker does not answer the start and the bot does
+  not run (500), when the VPN container fails while Docker creates the bot (409), and when a bot is stopped and removed because it is
+  not known to be in the network of the VPN container (409). The next deployment gets another name. But with
   `resume_mode: latest` in a controller file, the ledger that was copied into this folder is now the newest one, and no run tells
   how it ended: the next deployment takes it as its source and refuses with `UNGRACEFUL_SOURCE`. Keep the folder, it can hold the
   only record of what the bot did before it was removed. Look for open orders on the exchange, then deploy with
@@ -221,9 +223,14 @@ rehearsal in the Linux image has run them.
   `DOCKER_BOT_IMAGE` is refused, and no bot starts from another one. `setup.sh` still fetches the public image
   `hummingbot/hummingbot:latest`, which is no longer used.
 - A stopped bot that was created with the **name** of the VPN container and is started again (`DockerService.start_container`). Docker
-  looks the name up at the start. When the VPN container is replaced in the moment between the check and the start, the bot joins the
-  new container of that name, whose health was not checked. It is still the container that `DOCKER_BOT_NETWORK_MODE` names, and Docker
-  refuses the start when that does not run. A new bot is bound to the id and does not have this.
+  looks the name up during the start. The name is compared with the checked container afterwards, and the bot is stopped at once when
+  it belongs to another one or Docker does not answer. If the VPN container is replaced and Docker's answer to the start is lost as
+  well, the route reports a failure, but the bot is not stopped. A new bot is bound to the id and does not have this.
+- Between the last check of the VPN container and the start of a bot there is one call to Docker. Docker itself refuses the start when
+  the container of that id is gone or does not run; that it became unhealthy in that moment is not seen.
+- `POST /docker/stop-container` (`DockerService.stop_container`) takes an id for a name, as Docker does. An old folder under
+  `bots/instances` whose name is the beginning of another container's id makes the route stop that container. The start and the removal
+  ask for the exact name. The names that a deployment gives contain a dash and are never an id.
 - `POST /gateway/stop` (`routers/gateway.py`) is not refused on the NAS. It starts and replaces nothing.
 - The network of a bot is read back once, right after its start (`DockerService._run_instance_container`). It cannot change for a
   container that exists. What the VPN container itself lets out is its own matter: the API sees only that it runs and is healthy.

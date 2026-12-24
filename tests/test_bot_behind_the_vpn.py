@@ -20,7 +20,7 @@ from config import settings
 from docker_stand_in import VPN_ID, VPN_NAME
 from models import DockerImage, V2ScriptDeployment
 from routers.bot_orchestration import deploy_v2_controllers, deploy_v2_script, fs_util
-from routers.docker import pull_image, start_container
+from routers.docker import pull_image, remove_container, start_container
 from services import docker_service, gateway_service
 from services.docker_service import DockerService
 from services.gateway_service import GatewayService
@@ -102,10 +102,13 @@ class FakeDocker:
         self.fail(what[0])
 
     def _get(self, name):
+        """Like Docker: the container of that name, or else the one whose id is that or begins with it."""
         if name in (VPN_NAME, VPN_ID):
             self.fail("get_the_vpn")
+        if name in self.by_name:
+            return self.by_name[name]
         for container in self.by_name.values():
-            if name in (container.name, container.id):
+            if container.id.startswith(name):
                 return container
         raise NotFound(f"no such container: {name}")
 
@@ -334,13 +337,24 @@ def after_staging(monkeypatch, happens):
     monkeypatch.setattr(DockerService, "_stage_instance", staged)
 
 
+def replace_the_vpn(daemon):
+    """As Docker Compose does it: the old container gets another name first, and the new one runs under the known name."""
+    old = daemon.by_name.pop(VPN_NAME)
+    old.name = f"old_{VPN_NAME}"
+    daemon.by_name[old.name] = old
+    daemon.add(VPN_NAME, "bridge", "4d" * 32, "running")
+
+
+VPN_FAILS = {
+    "gone": (lambda daemon: daemon.by_name.pop(VPN_NAME), "does not exist"),
+    "stopped": (lambda daemon: daemon.vpn.attrs["State"].update(Status="exited"), "does not run"),
+    "unhealthy": (lambda daemon: daemon.vpn.attrs["State"].update(Health={"Status": "unhealthy"}), "is not healthy"),
+    "no_answer": (lambda daemon: daemon.errors.update(get_the_vpn=DAEMON_ERROR), "could not be checked"),
+}
+
+
 @pytest.mark.parametrize("way", WAYS)
-@pytest.mark.parametrize("happens, why", [
-    (lambda daemon: daemon.by_name.pop(VPN_NAME), "does not exist"),
-    (lambda daemon: daemon.vpn.attrs["State"].update(Status="exited"), "does not run"),
-    (lambda daemon: daemon.vpn.attrs["State"].update(Health={"Status": "unhealthy"}), "is not healthy"),
-    (lambda daemon: daemon.errors.update(get_the_vpn=DAEMON_ERROR), "could not be checked"),
-], ids=["gone", "stopped", "unhealthy", "no_answer"])
+@pytest.mark.parametrize("happens, why", VPN_FAILS.values(), ids=VPN_FAILS)
 async def test_a_vpn_container_that_fails_while_the_bot_is_staged(bots, daemon, monkeypatch, way, happens, why):  # noqa: F811
     """A resume can take long. The answer from before it is an old one by then."""
     after_staging(monkeypatch, lambda: happens(daemon))
@@ -360,6 +374,45 @@ async def test_a_vpn_container_that_is_replaced_while_the_bot_is_staged(bots, da
 
     assert (await deploy("service", daemon))["success"] is True
     assert daemon.created_with["network_mode"] == f"container:{'4d' * 32}"
+
+
+def while_created(daemon, happens):
+    """``happens`` runs before Docker answers that the bot is created."""
+    create = daemon.containers.create
+
+    def slowly(**kwargs):
+        container = create(**kwargs)
+        happens(daemon)
+        return container
+
+    daemon.containers.create = slowly
+
+
+@pytest.mark.parametrize("way", WAYS)
+@pytest.mark.parametrize("happens, why", [*VPN_FAILS.values(), (replace_the_vpn, "was replaced")], ids=[*VPN_FAILS, "replaced"])
+async def test_a_vpn_container_that_fails_while_the_bot_is_created(bots, daemon, way, happens, why):  # noqa: F811
+    """Docker can take long to create a container. The bot is never started, and only its folder stays."""
+    while_created(daemon, happens)
+
+    reason, message = await refusal_of(way, daemon)
+
+    assert reason == "VPN_NOT_READY"
+    assert why in message and "was not started, and its container was removed" in message
+    name = daemon.created_with["name"]
+    assert daemon.changes == [("create", name), ("remove", name, True)]
+    assert name not in daemon.by_name
+    assert os.listdir(bots / "instances") == [name]
+
+
+async def test_a_bot_that_is_not_started_and_cannot_be_removed_is_reported(bots, daemon):  # noqa: F811
+    while_created(daemon, VPN_FAILS["unhealthy"][0])
+    daemon.errors["remove"] = DAEMON_ERROR
+
+    reason, message = await refusal_of("controllers_route", daemon)
+
+    assert reason == "VPN_NOT_READY"
+    assert "was not started, but its container could not be removed" in message and "http+docker" not in message
+    assert [what[0] for what in daemon.changes] == ["create", "remove"]
 
 
 # ---------------------------------------------------------------------------
@@ -419,16 +472,24 @@ async def test_a_start_that_fails_leaves_no_container(bots, daemon):  # noqa: F8
     assert daemon.changes == [("create", NAME), ("start", NAME), ("stop", NAME, 0), ("remove", NAME, True)]
 
 
-async def test_a_start_without_an_answer_leaves_no_container(bots, daemon):  # noqa: F811
-    """Docker shows that the bot does not run. The caller learns what came of the container."""
+@pytest.mark.parametrize("way", WAYS)
+async def test_a_start_without_an_answer_leaves_no_container(bots, daemon, way):  # noqa: F811
+    """Docker shows that the bot does not run. A route answers 500, and the caller learns what came of the container."""
     daemon.errors["start"] = ReadTimeout("no answer")
+    bots_manager = MagicMock(create_bot_run=AsyncMock())
 
-    response = await deploy("service", daemon)
+    with pytest.raises((RuntimeError, HTTPException)) as failed:
+        await deploy(way, daemon, bots_manager)
 
-    assert response["success"] is False
-    assert "no answer" in response["message"] and "stopped and removed" in response["message"]
-    assert "on the exchange" in response["message"]
-    assert daemon.changes[2:] == [("stop", NAME, 0), ("remove", NAME, True)]
+    if way == "service":
+        message = str(failed.value)
+    else:
+        assert failed.value.status_code == 500
+        message = failed.value.detail
+    assert "no answer" in message and "stopped and removed" in message and "on the exchange" in message
+    name = daemon.created_with["name"]
+    assert daemon.changes[2:] == [("stop", name, 0), ("remove", name, True)]
+    bots_manager.create_bot_run.assert_not_awaited()
 
 
 @pytest.mark.parametrize("way", WAYS)
@@ -564,13 +625,25 @@ class AtOnce:
         self.start = lambda: target(*args)
 
 
-@pytest.mark.parametrize("name, pulled", [
-    (IMAGE, False), ("hummingbot-nonkyc", False), ("hummingbot-nonkyc:another-commit", False),
-    (f"hummingbot-nonkyc@sha256:{'cd' * 32}", False), ("docker.io/hummingbot-nonkyc:1", False),
-    ("docker.io/library/hummingbot-nonkyc:1", False), ("index.docker.io/library/hummingbot-nonkyc:1", False),
-    ("postgres:16", True), ("hummingbot-nonkyc-tools:1", True)])
-async def test_the_route_that_pulls_images_never_pulls_one_for_a_bot(daemon, monkeypatch, name, pulled):
+OF_A_REGISTRY = "registry.example/hummingbot-nonkyc:1"
+
+
+@pytest.mark.parametrize("setting, name, pulled", [
+    (IMAGE, IMAGE, False), (IMAGE, "hummingbot-nonkyc", False), (IMAGE, "hummingbot-nonkyc:another-commit", False),
+    (IMAGE, f"hummingbot-nonkyc@sha256:{'cd' * 32}", False), (IMAGE, "docker.io/hummingbot-nonkyc:1", False),
+    (IMAGE, "docker.io/library/hummingbot-nonkyc:1", False), (IMAGE, "index.docker.io/library/hummingbot-nonkyc:1", False),
+    (IMAGE, "postgres:16", True), (IMAGE, "hummingbot-nonkyc-tools:1", True), (IMAGE, OF_A_REGISTRY, True),
+    ("docker.io/library/hummingbot-nonkyc:1", "hummingbot-nonkyc:2", False),
+    ("owner/hummingbot-nonkyc:1", "index.docker.io/owner/hummingbot-nonkyc:2", False),
+    ("owner/hummingbot-nonkyc:1", "hummingbot-nonkyc:1", True),
+    (OF_A_REGISTRY, "registry.example/hummingbot-nonkyc:2", False), (OF_A_REGISTRY, "hummingbot-nonkyc:1", True),
+    # An image of Docker Hub again, whose path only looks like that registry.
+    (OF_A_REGISTRY, f"docker.io/{OF_A_REGISTRY}", True),
+    ("localhost:5000/hummingbot-nonkyc:1", "localhost:5000/hummingbot-nonkyc", False),
+    ("localhost/hummingbot-nonkyc:1", "docker.io/localhost/hummingbot-nonkyc:1", True)])
+async def test_the_route_that_pulls_images_never_pulls_one_for_a_bot(daemon, monkeypatch, setting, name, pulled):
     """Docker would fetch it past the VPN, and a deployment would then find it on the machine."""
+    monkeypatch.setenv("DOCKER_BOT_IMAGE", setting)
     monkeypatch.setattr(docker_service, "threading", SimpleNamespace(Thread=AtOnce))
     service = make_service(daemon)
     service._pull_status = {}
@@ -627,6 +700,75 @@ async def test_a_stopped_bot_does_not_start_without_the_vpn(bots, daemon, monkey
     assert daemon.changes == []
 
 
+@pytest.mark.parametrize("named_by", [VPN_NAME, VPN_ID], ids=["setting_has_the_name", "setting_has_the_id"])
+@pytest.mark.parametrize("happens", [replace_the_vpn, VPN_FAILS["gone"][0], VPN_FAILS["no_answer"][0]],
+                         ids=["replaced", "gone", "no_answer"])
+@pytest.mark.parametrize("stop_fails", [False, True], ids=["stopped", "stop_fails"])
+async def test_a_bot_bound_to_the_name_of_the_vpn_is_stopped_when_that_is_not_the_checked_container(
+        bots, daemon, monkeypatch, caplog, named_by, happens, stop_fails):  # noqa: F811
+    """Docker looks the name up during the start, so the bot can be in the network of a container that nobody checked."""
+    monkeypatch.setenv("DOCKER_BOT_NETWORK_MODE", f"container:{named_by}")
+    (bots / "instances" / NAME).mkdir()
+    bot = daemon.add(NAME, f"container:{VPN_NAME}")
+    start = bot.start
+
+    def start_slowly():
+        start()
+        happens(daemon)
+
+    bot.start = start_slowly
+    if stop_fails:
+        daemon.errors["stop"] = DAEMON_ERROR
+
+    with caplog.at_level(logging.CRITICAL), pytest.raises(HTTPException) as refused:
+        await start_container(NAME, make_service(daemon))
+
+    assert refused.value.status_code == 409
+    message = refused.value.detail
+    assert "not known to be in the network of the VPN container" in message and "http+docker" not in message
+    assert ("could NOT be stopped and may still run" in message) is stop_fails
+    assert ("was stopped again" in message) is not stop_fails
+    assert "on the exchange" in message
+    assert daemon.changes == [("start", NAME), ("stop", NAME, 0)]
+    assert daemon.by_name[NAME] is bot  # an old bot keeps its container and the log in it
+    assert any(record.levelno == logging.CRITICAL for record in caplog.records) is stop_fails
+
+
+async def test_a_bot_that_runs_already_is_not_stopped_by_another_start(bots, daemon):  # noqa: F811
+    """Docker does nothing with such a start, so the bot is still where it was. It trades and can have orders."""
+    (bots / "instances" / NAME).mkdir()
+    bot = daemon.add(NAME, f"container:{VPN_NAME}", status="running")
+    start = bot.start
+
+    def start_slowly():
+        start()
+        VPN_FAILS["no_answer"][0](daemon)
+
+    bot.start = start_slowly
+
+    assert (await start_container(NAME, make_service(daemon)))["success"] is True
+    assert daemon.changes == [("start", NAME)]
+
+
+@pytest.mark.parametrize("stranger", ["gateway", VPN_NAME])
+@pytest.mark.parametrize("length", [4, 64], ids=["beginning_of_the_id", "whole_id"])
+async def test_the_id_of_another_container_is_not_the_name_of_a_bot(bots, daemon, stranger, length):  # noqa: F811
+    """Docker answers to it all the same, and an old folder can have such a name."""
+    daemon.add("gateway", "bridge", "9a" * 32, "running")
+    name = daemon.by_name[stranger].id[:length]
+    (bots / "instances" / name).mkdir()
+    archiver = MagicMock()
+
+    with pytest.raises(HTTPException) as refused:
+        await start_container(name, make_service(daemon))
+    answer = await remove_container(name, docker_service=make_service(daemon), bot_archiver=archiver)
+
+    assert refused.value.status_code == 404
+    assert answer["success"] is False and answer["error"] == "not_found"
+    assert daemon.changes == []
+    archiver.archive_locally.assert_called_once()  # the folder is that of a bot whose container is gone, as before
+
+
 # ---------------------------------------------------------------------------
 # Switched off on the NAS
 # ---------------------------------------------------------------------------
@@ -640,6 +782,7 @@ def api(monkeypatch, tmp_path, own_login):
     main._rate_limiter._requests.clear()
     client = MagicMock()
     client.containers.get.return_value = MagicMock(id="gateway-1", status="running", labels={}, attrs={})
+    client.containers.get.return_value.name = "gateway"
     client.containers.get.return_value.image.tags = ["hummingbot/gateway:development"]
     gateway = GatewayService.__new__(GatewayService)
     gateway.SOURCE_PATH = gateway.BOTS_PATH = str(tmp_path)
@@ -709,6 +852,7 @@ def test_on_the_nas_a_folder_does_not_make_gateway_a_bot(api, tmp_path, monkeypa
 
 def test_on_the_nas_a_bot_can_still_be_removed(api, tmp_path, monkeypatch):
     (tmp_path / "bots/instances" / NAME).mkdir(parents=True)
+    api.docker.containers.get.return_value.name = NAME
     monkeypatch.setattr(settings.security, "deployment", "nas")
 
     assert api.http.post(f"/docker/remove-container/{NAME}").json()["success"] is True

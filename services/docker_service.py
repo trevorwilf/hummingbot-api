@@ -28,7 +28,6 @@ from services.resume_service import (
 )
 from models.bot_orchestration import validate_safe_config_name
 from services.gateway_service import GatewayService
-from utils.compose import _repository
 from utils.file_system import fs_util
 from utils.gateway_certs import ensure_gateway_certs, gateway_certs_dir
 
@@ -70,6 +69,22 @@ def _image_repository(image: str) -> str:
     """
     folder, slash, name = image.split("@")[0].rpartition("/")
     return folder + slash + name.rsplit(":", 1)[0]
+
+
+def _full_repository(image: str) -> str:
+    """The same repository as Docker completes it: the registry first, also when the name leaves Docker Hub's out.
+
+    What is in front of the first slash is a registry when it has a dot or a port, or is ``localhost``. So ``x``,
+    ``docker.io/x`` and ``index.docker.io/library/x`` are one repository, and ``docker.io/r.example/x`` and
+    ``r.example/x`` are two.
+    """
+    repository = _image_repository(image)
+    registry, slash, name = repository.partition("/")
+    if not slash or not ("." in registry or ":" in registry or registry == "localhost"):
+        registry, name = "docker.io", repository
+    if registry in ("docker.io", "index.docker.io"):
+        registry, name = "docker.io", name if "/" in name else f"library/{name}"
+    return f"{registry}/{name}"
 
 
 # ---------------------------------------------------------------------------
@@ -322,10 +337,11 @@ class DockerService:
             )
         return network_mode
 
-    def _ready_vpn_container(self):
+    def _ready_vpn_container(self, expected_id: Optional[str] = None):
         """The container that DOCKER_BOT_NETWORK_MODE names. It runs and, if it has a health check, is healthy.
 
-        Every other answer of Docker is a refusal, and so is no answer or one that cannot be read.
+        Every other answer of Docker is a refusal, and so is no answer or one that cannot be read. With
+        ``expected_id``, so is another container than that one.
 
         Raises:
             ResumeError: ``VPN_NOT_READY``, mapped to 409.
@@ -357,6 +373,8 @@ class DockerService:
         # "none" is an answer only for a container without a health check. With one it means that nobody knows.
         if health != "healthy" and not (health == "none" and check[0] == "NONE"):
             raise refusal(f"is not healthy (health: {health})")
+        if expected_id is not None and vpn.id != expected_id:
+            raise refusal("was replaced meanwhile")
         return vpn
 
     def _find_bot_image(self, requested: Optional[str]) -> str:
@@ -390,11 +408,9 @@ class DockerService:
 
     @staticmethod
     def _is_bot_image(image: str) -> bool:
-        """Whether Docker keeps ``image`` under the repository of the setting DOCKER_BOT_IMAGE. Docker Hub's own names
-        in front of it can be left out: ``docker.io/library/x`` is stored as ``x``."""
+        """Whether ``image`` is of the repository of the setting DOCKER_BOT_IMAGE, however Docker lets one write it."""
         setting = os.environ.get("DOCKER_BOT_IMAGE", "").strip()
-        repository, other = (_repository(name).removeprefix("library/") for name in (setting, image))
-        return bool(repository) and other == repository
+        return bool(setting) and _full_repository(image) == _full_repository(setting)
 
     def check_bot_start(self, requested_image: Optional[str]) -> str:
         """The image for a new bot, when the VPN container is ready. Only asks Docker; nothing is written or started.
@@ -568,6 +584,42 @@ class DockerService:
             logger.error(f"Error stopping container {container_name}: {e}")
             return self._failure(f"Could not stop container '{container_name}'")
 
+    def _container_named(self, container_name):
+        """The container that has this name. Docker answers to an id as well, also to the beginning of one, and would
+        then give Gateway or a container of the stack for an old folder whose name happens to look like that.
+
+        Raises:
+            NotFound: no container has this name.
+        """
+        container = self.client.containers.get(container_name)
+        if container.name != container_name:
+            raise NotFound(f"'{container_name}' is no name, but the id of container '{container.name}'")
+        return container
+
+    def _stop_if_vpn_was_replaced(self, container, container_name, vpn_name, vpn_id) -> Optional[Dict]:
+        """After the start of a bot that was created with ``vpn_name``, the *name* of the VPN container.
+
+        Docker looks that name up during the start. When the name is not known to belong to the checked container
+        ``vpn_id`` afterwards, the bot can be in the network of one that nobody checked. It is stopped at once, and
+        the failure is returned. Its container stays: it is an old bot with its own log.
+        """
+        try:
+            if self.client.containers.get(vpn_name).id == vpn_id:
+                return None
+        except Exception as e:
+            logger.error(f"Could not look for the VPN container '{vpn_name}' after the start of a bot: {e!r}")
+        message = (f"Bot '{container_name}' is not known to be in the network of the VPN container that was checked: "
+                   f"'{vpn_name}' was replaced during the start, or Docker did not answer.")
+        try:
+            container.stop(timeout=0)
+        except Exception as e:
+            logger.critical(f"Bot '{container_name}' could NOT be stopped and may still run: {e!r}")
+            return self._failure(
+                f"{message} It could NOT be stopped and may still run. Stop it by hand at once, then look for its open "
+                f"orders on the exchange.", error="outside_vpn")
+        return self._failure(
+            f"{message} It was stopped again. Look for its open orders on the exchange.", error="outside_vpn")
+
     def start_container(self, container_name):
         """Start a stopped bot again, only behind the VPN like a new one.
 
@@ -575,14 +627,23 @@ class DockerService:
         container was replaced since, is refused and has to be deployed again.
         """
         try:
-            container = self.client.containers.get(container_name)
+            container = self._container_named(container_name)
             vpn = self._ready_vpn_container()
             network_mode = (container.attrs.get("HostConfig") or {}).get("NetworkMode")
             if network_mode not in (f"container:{vpn.id}", f"container:{vpn.name}"):
                 return self._failure(
                     f"Bot '{container_name}' was not created in the network of the VPN container, so it was not "
                     f"started. Deploy it again.", error="outside_vpn")
+            already_runs = (container.attrs.get("State") or {}).get("Status") == "running"
             container.start()
+            # Docker does nothing with the start of a bot that runs, so such a bot has joined no other network and
+            # must not be stopped here: it trades.
+            if network_mode != f"container:{vpn.id}" and not already_runs:
+                # The name as the bot has it: the checked container can have another one by now.
+                vpn_name = network_mode.split(":", 1)[1]
+                failure = self._stop_if_vpn_was_replaced(container, container_name, vpn_name, vpn.id)
+                if failure:
+                    return failure
             return {"success": True, "message": f"Container {container_name} started."}
         except ResumeError as e:
             return self._failure(e.message, error="outside_vpn")
@@ -614,7 +675,7 @@ class DockerService:
 
     def remove_container(self, container_name, force=True):
         try:
-            container = self.client.containers.get(container_name)
+            container = self._container_named(container_name)
             container.remove(force=force)
             return {"success": True, "message": f"Container {container_name} removed successfully."}
         except NotFound:
@@ -847,7 +908,7 @@ class DockerService:
                     config, staging_dir, instance_name, source_credentials_dir
                 )
                 # Asked again: a resume can take long, and the VPN container can have failed or been replaced
-                # meanwhile. From here to the start nothing waits any more, and a refusal still leaves nothing.
+                # meanwhile. A refusal here still leaves nothing. The last look is right before the start.
                 vpn_id = self._ready_vpn_container().id
                 self._promote_staging(staging_dir, instance_dir)
             except BaseException:
@@ -1143,13 +1204,15 @@ class DockerService:
         """Launch the container for an instance that is fully built and promoted, in the network of the
         VPN container ``vpn_id``.
 
-        The new container is read back after its start. One that is not known to be in that network is
+        That container is checked once more between the creation of the new one, which can take long, and its
+        start. The new container is read back after its start. One that is not known to be in that network is
         stopped and removed at once; no setting skips this. The same reading decides when the start gave an
         error: its answer can be lost while the bot runs. A bot that is seen to run in that network is kept,
         because it can have orders by then.
 
         Raises:
-            ResumeError: ``BOT_OUTSIDE_VPN``, mapped to 409.
+            ResumeError: ``VPN_NOT_READY`` or ``BOT_OUTSIDE_VPN``, mapped to 409.
+            RuntimeError: Docker gave no answer to the start, and the bot does not run. Says what came of it.
         """
         # Set up Docker volumes
         instance_conf = os.path.abspath(os.path.join(bots_path, instance_dir, 'conf'))
@@ -1222,6 +1285,17 @@ class DockerService:
         except DockerException as e:
             return {"success": False, "message": str(e)}
 
+        try:
+            self._ready_vpn_container(vpn_id)
+        except ResumeError as refused:
+            try:
+                container.remove(force=True)
+                outcome = "The bot was not started, and its container was removed."
+            except Exception as e:
+                logger.error(f"Could not remove the container of bot '{instance_name}', which was not started: {e!r}")
+                outcome = "The bot was not started, but its container could not be removed. Remove it by hand."
+            raise ResumeError(refused.reason, f"{refused.message} {outcome}") from refused
+
         start_error = None
         try:
             container.start()
@@ -1241,7 +1315,11 @@ class DockerService:
 
         outcome = self._discard_container(container, instance_name)
         if actual_network_mode == network_mode:
-            return {"success": False, "message": f"{start_error} {outcome}"}
+            message = f"{start_error} {outcome}"
+            if isinstance(start_error, DockerException):
+                return {"success": False, "message": message}
+            # No answer at all, for example a timeout. The routes answer 500, as for every other error like it.
+            raise RuntimeError(message) from start_error
         raise ResumeError(
             ResumeAbortReason.BOT_OUTSIDE_VPN,
             f"Bot '{instance_name}' is not known to be in the network of the VPN container. {outcome}",

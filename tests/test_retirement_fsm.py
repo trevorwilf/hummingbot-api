@@ -1357,6 +1357,7 @@ class TestOnlyWhatIsKnown:
         await seed_bot_run(db, run_status="RUNNING")
         await seed_order(db, status="FILLED")
         container = MagicMock(status="exited", attrs={"State": {"ExitCode": 0}})
+        container.name = "bot1"
         lookups = []
 
         def get(name):
