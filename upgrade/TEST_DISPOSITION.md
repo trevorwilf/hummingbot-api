@@ -252,6 +252,12 @@ rehearsal in the Linux image has run them.
 
 ## Known weaknesses, written down and not fixed
 
+- Two commands at the same time, while the API loads a connector (at its start, or since 2026-12-24 when it asks the exchange about a stopped bot): if the keys of that account are replaced in those seconds, the API goes on with the old
+  keys until its next start, and a later bot with the new keys could be called verified after a question to the old account. If the account is deleted in those seconds, the connector stays until the API ends. Do not change keys or accounts
+  while a bot is being stopped, and start the API again after a change of keys.
+- The API starts the parts of a NonKYC connector one by one and not with `start_network`. After an interruption of its stream, that connector places no new orders of the API itself until the API starts again. Questions, balances and bots
+  are not concerned. It belongs to HB-7.
+
 - API-4.1: file names that no one uses, for which no check was built: a state file that is called like the resume manifest
   (`resume.manifest.json`), one whose name ends in a slash, and two state files whose journals get the same name.
 - API-4.1: a bot whose predecessor never ran, because its container could not be started, is told the script configuration of that one
