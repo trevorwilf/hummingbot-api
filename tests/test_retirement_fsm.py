@@ -13,11 +13,11 @@ Covers:
     ack → UNVERIFIED, no quiescence → UNVERIFIED with zero-order confirmation
     never attempted and no state flush despite exit 0 (CDX-R01/R02/R03),
     open orders at timeout → UNVERIFIED, dirty container exit → UNVERIFIED,
-    no order history → fail-closed UNVERIFIED, archive failure → UNVERIFIED,
+    no connector to ask → fail-closed UNVERIFIED, archive failure → UNVERIFIED,
     publish failure → run row untouched, crash at a stage boundary → the
     stage's evidence already persisted (CDX-R06),
-    skip_order_cancellation recorded + independently verifiable to VERIFIED
-    through the terminal write (CDX-R08).
+    skip_order_cancellation recorded + never VERIFIED (API-3.2; CDX-R08).
+    What proves a stop, the open orders and the archive: test_proven_stop.py.
   * The schema migration (the real alembic baseline->head upgrade, which
     replaced the ad-hoc startup ALTERs in phase 9) — legacy STOPPED rows land
     UNVERIFIED (CDX-R09).
@@ -43,11 +43,11 @@ sqlite database. The environment has no async sqlite driver (aiosqlite), so a
 thin adapter awaits the same calls against a synchronous Session — every SQL
 statement, column default and constraint executes for real; only the await
 plumbing is adapted. Mocked things are the unavoidable externals: the docker
-daemon, the MQTT broker, the archiver. Expected values are derived from the
-phase spec and the ENGINE's wire contract (reply envelopes per
+daemon, the MQTT broker, the exchange, the archiver. Expected values are derived
+from the phase spec and the ENGINE's wire contract (reply envelopes per
 remote_iface/mqtt.py:_wrap_response, status codes per messages.py
-MQTT_STATUS_CODE, the no-strategy reply per _on_cmd_status), never from
-running the implementation.
+MQTT_STATUS_CODE, the no-strategy reply per _on_cmd_status, the stop record per
+test_stop_record_contract.py), never from running the implementation.
 """
 
 import asyncio
@@ -60,6 +60,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+import yaml
 from botocore.exceptions import NoCredentialsError
 from docker.errors import DockerException, NotFound
 from fastapi import BackgroundTasks, FastAPI
@@ -67,8 +68,7 @@ from sqlalchemy import create_engine, inspect, select, text, update
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from database import OrderRepository
-from database.models import Base, BotRun, Order
+from database.models import Base, BotRun
 from database.repositories.bot_run_repository import (
     REQUIRED_RETIREMENT_EVIDENCE,
     RETIREMENT_UNVERIFIED,
@@ -164,23 +164,6 @@ async def seed_bot_run(db, bot_name="bot1", account_name="acct", run_status=None
         return run.id
 
 
-async def seed_order(db, account_name="acct", status="FILLED", client_order_id="ord-1"):
-    async with db.get_session_context() as session:
-        session.add(
-            Order(
-                client_order_id=client_order_id,
-                account_name=account_name,
-                connector_name="nonkyc",
-                trading_pair="XMR-USDT",
-                trade_type="BUY",
-                order_type="LIMIT",
-                amount=1,
-                status=status,
-            )
-        )
-        await session.flush()
-
-
 async def fetch_run(db, bot_name="bot1"):
     async with db.get_session_context() as session:
         result = await session.execute(
@@ -209,7 +192,7 @@ SPEC_REQUIRED_EVIDENCE = (
     "skip_order_cancellation",        # cancellation flag recorded (spec req 3)
     "stop_requested_at",              # stop command reached the broker
     "stop_ack_at",                    # bot's validated reply: stop accepted
-    "quiescence_confirmed_at",        # bot reports strategy gone (stop completed)
+    "quiescence_confirmed_at",        # engine's record: the stop of this run is complete
     "zero_open_orders_confirmed_at",  # exchange-confirmed zero open orders
     "fills_drained_at",               # final-fill drain window held at zero
     "state_flushed_at",               # state flush/checkpoint confirmed
@@ -250,9 +233,25 @@ def rpc_reply(status, msg=""):
 RPC_STOP_OK = rpc_reply(200)
 RPC_STOP_ERROR = rpc_reply(400, "stop failed")
 # Engine _on_cmd_status replies exactly this once trading_core.strategy is
-# None — which stop_loop() sets only after the full graceful stop sequence.
+# None. That is in the middle of the shutdown. A bot of an older build says no
+# more than this, also when its shutdown is complete.
 RPC_NO_STRATEGY = rpc_reply(400, "No strategy is currently running!")
 RPC_STRATEGY_RUNNING = rpc_reply(200, "")
+
+
+def booking(result="booked", unresolved_orders=(), **changes):
+    """What the engine's stop record says of the last booking of one controller (upgrade/ENGINE_REFERENCE.md)."""
+    return {"result": result, "reason": None, "unresolved_orders": list(unresolved_orders), **changes}
+
+
+def with_record(reply, **changes):
+    """The same status reply from the engine of today, which adds the fields of its stop record once a stop has begun."""
+    record = {"stop_complete": True, "bot_run_id": "run-1", "cancel_failures": [], "in_flight_orders": [],
+              "errors": [], "bookings": {"ladder": booking()}}
+    return {**reply, "data": {**reply["data"], **record, **changes}}
+
+
+RPC_STOP_COMPLETE = with_record(RPC_NO_STRATEGY)
 
 
 # ===========================================================================
@@ -310,10 +309,10 @@ class TestFinalizeRetirementGates:
 
     @pytest.mark.asyncio
     async def test_cancellation_marker_required_unless_skipped(self, db):
-        """skip=False without a cancellation request marker cannot verify;
-        skip=True CAN reach VERIFIED through the terminal repository write
-        (CDX-R08) — its verification rides on the INDEPENDENT zero-open-orders
-        confirmation, which stays required."""
+        """skip=False without a cancellation request marker cannot verify, and
+        since API-3.2 skip=True cannot either: the terminal write is where that
+        is decided. A row that an older build verified with skip=True still
+        reads as complete (``missing_retirement_evidence``)."""
         await seed_bot_run(db, bot_name="bot-noskip")
         await seed_bot_run(db, bot_name="bot-skip")
 
@@ -335,10 +334,10 @@ class TestFinalizeRetirementGates:
             row = await BotRunRepository(session).finalize_bot_run_retirement(
                 "bot-skip", skipped
             )
-        assert row.retirement_status == RETIREMENT_VERIFIED
+        assert row.retirement_status == RETIREMENT_UNVERIFIED
         ev = json.loads(row.retirement_evidence)
         assert ev["skip_order_cancellation"] is True
-        assert ev["zero_open_orders_confirmed_at"] is not None
+        assert ev["missing_evidence"] == ["cancellation_requested_at"]
 
     @pytest.mark.asyncio
     async def test_new_rows_default_unverified(self, db):
@@ -419,11 +418,13 @@ FAST = RetirementTimeouts(
 
 class StubMQTT:
     """The MQTT broker/bot boundary — the unavoidable external. Replies are
-    engine-shaped envelopes (see rpc_reply); per-command so the stop reply and
-    the status (quiescence) reply are independently controllable."""
+    engine-shaped envelopes (see rpc_reply); the reply to the stop and those to
+    the status ``before`` it and after it are independently controllable."""
 
-    def __init__(self, published=True, stop_response=RPC_STOP_OK, status_response=RPC_NO_STRATEGY):
+    def __init__(self, published=True, stop_response=RPC_STOP_OK, status_response=RPC_STOP_COMPLETE,
+                 before=RPC_STRATEGY_RUNNING):
         self.published = published
+        self.before = before
         self.stop_response = stop_response
         self.status_response = status_response
         self.commands = []
@@ -437,7 +438,12 @@ class StubMQTT:
             return {"published": False, "response": None}
         if on_published is not None:
             await on_published()
-        response = self.stop_response if command == "stop" else self.status_response
+        if command == "stop":
+            response = self.stop_response
+        elif any(sent == "stop" for _, sent, _ in self.commands):
+            response = self.status_response
+        else:
+            response = self.before
         return {"published": True, "response": response}
 
     def clear_bot_controller_reports(self, bot_id):
@@ -466,10 +472,49 @@ class CrashDuringAckWaitMQTT(StubMQTT):
     async def publish_command_with_ack(
         self, bot_id, command, data, timeout=30.0, qos=1, on_published=None
     ):
-        self.commands.append((bot_id, command, dict(data)))
-        if on_published is not None:
-            await on_published()
-        raise asyncio.CancelledError()
+        answer = await super().publish_command_with_ack(bot_id, command, data, timeout, qos, on_published)
+        if command == "stop":
+            raise asyncio.CancelledError()
+        return answer
+
+
+def open_order(client_order_id, order_id="1", symbol="XMR/USDT"):
+    """An open order as NonKYC lists it."""
+    return {"id": order_id, "userProvidedId": client_order_id, "status": "Active", "market": {"symbol": symbol}}
+
+
+class StubExchange:
+    """The API's own connector of the account, at the boundary to the exchange. ``open_orders`` is what
+    NonKYC shows, and ``error`` what it answers instead."""
+
+    client_order_id_prefix = "HBOT"
+
+    def __init__(self, open_orders=(), error=None):
+        self.open_orders = list(open_orders)
+        self.error = error
+        self.asked = []
+
+    async def exchange_symbol_associated_to_pair(self, trading_pair):
+        return trading_pair.replace("-", "/")
+
+    async def _api_get(self, path_url, params, is_auth_required):
+        assert (path_url, params["status"], is_auth_required) == ("/account/orders", "active", True)
+        if self.error is not None:
+            raise self.error
+        first = int(params["skip"])
+        if first == 0:
+            self.asked.append(params["symbol"])
+        return self.open_orders[first:first + int(params["limit"])]
+
+
+class StubConnectorService:
+    """Only what the retirement may use: the connectors that the API already has."""
+
+    def __init__(self, exchange):
+        self.exchange = exchange
+
+    def get_account_connectors(self, account_name):
+        return {"nonkyc": self.exchange} if account_name == "acct" and self.exchange else {}
 
 
 class StubDockerManager:
@@ -560,8 +605,9 @@ class StubDockerClient:
         return self.by_key[key]
 
 
-def make_orchestrator(db, mqtt, containers=("bot1",)):
-    """An orchestrator with one active bot in each of ``containers`` (names or containers)."""
+def make_orchestrator(db, mqtt, containers=("bot1",), exchange=None):
+    """An orchestrator with one active bot in each of ``containers`` (names or containers). Without
+    another ``exchange`` no order is open."""
     containers = [docker_container(c) if isinstance(c, str) else c for c in containers]
     with patch("docker.from_env", return_value=MagicMock()):
         orch = BotsOrchestrator(
@@ -570,6 +616,7 @@ def make_orchestrator(db, mqtt, containers=("bot1",)):
             broker_username="u",
             broker_password="p",
             db_manager=db,
+            connector_service=StubConnectorService(exchange or StubExchange()),
         )
     orch.docker_client = StubDockerClient(containers)
     orch.mqtt_manager = mqtt
@@ -600,10 +647,17 @@ def bots_dir(tmp_path, monkeypatch):
     return tmp_path / "bots"
 
 
+def make_instance(bots_dir, name):
+    """The instance folder that the container ``name`` runs on, with a controller that trades XMR-USDT."""
+    folder = bots_dir / "instances" / name / "conf" / "controllers"
+    folder.mkdir(parents=True)
+    (folder / "ladder.yml").write_text(yaml.safe_dump({
+        "id": "ladder", "controller_name": "pmm_simple", "connector_name": "nonkyc", "trading_pair": "XMR-USDT"}))
+
+
 @pytest.fixture
 def bot1_folder(bots_dir):
-    """The instance folder that the container "bot1" runs on."""
-    (bots_dir / "instances" / "bot1").mkdir()
+    make_instance(bots_dir, "bot1")
 
 
 @pytest.mark.usefixtures("bot1_folder")
@@ -613,7 +667,6 @@ class TestStopAndArchiveStateMachine:
         """All postconditions confirmable → STOPPED + ARCHIVED + VERIFIED with
         every SPEC evidence stage stamped."""
         await seed_bot_run(db)
-        await seed_order(db, status="FILLED")  # history exists, zero active
         mqtt = StubMQTT()
         orch = make_orchestrator(db, mqtt)
         dockermgr = StubDockerManager(exit_code=0)
@@ -631,12 +684,16 @@ class TestStopAndArchiveStateMachine:
         assert ev["cancellation_requested_at"] is not None
         assert ev["skip_order_cancellation"] is False
         assert ev["container_exit_code"] == 0
-        # The stop command actually carried the cancellation flag; quiescence
-        # was confirmed via subsequent status polls.
-        assert mqtt.commands[0] == (
-            "bot1", "stop", {"skip_order_cancellation": False, "async_backend": True}
-        )
-        assert any(c[1] == "status" for c in mqtt.commands[1:])
+        # The status is asked for before the stop, which tells its record from an older one. The stop
+        # carried the cancellation flag, and a later status confirmed that it is complete.
+        assert mqtt.commands == [
+            ("bot1", "status", {"async_backend": True}),
+            ("bot1", "stop", {"skip_order_cancellation": False, "async_backend": True}),
+            ("bot1", "status", {"async_backend": True}),
+        ]
+        assert ev["stop_record"] == {
+            "stop_complete": True, "bot_run_id": "run-1", "cancel_failures": 0, "in_flight_orders": 0}
+        assert orch.connector_service.exchange.asked == ["XMR/USDT"] * 2  # and again after the drain
         assert archiver.archived == ["bot1"]
 
     @pytest.mark.asyncio
@@ -644,9 +701,8 @@ class TestStopAndArchiveStateMachine:
         """Published but never acknowledged: publish success is not evidence
         (CDX-005) — the run must finalize UNVERIFIED."""
         await seed_bot_run(db)
-        await seed_order(db, status="FILLED")
         # Broker took it; bot fully silent (stop AND status).
-        orch = make_orchestrator(db, StubMQTT(stop_response=None, status_response=None))
+        orch = make_orchestrator(db, StubMQTT(before=None, stop_response=None, status_response=None))
 
         await run_fsm(orch, StubDockerManager(), StubArchiver())
 
@@ -663,7 +719,6 @@ class TestStopAndArchiveStateMachine:
         """CDX-R01: a bot reply with an ERROR status (the engine's stop
         handler raised) is NOT a stop acknowledgement."""
         await seed_bot_run(db)
-        await seed_order(db, status="FILLED")
         orch = make_orchestrator(db, StubMQTT(stop_response=RPC_STOP_ERROR))
 
         await run_fsm(orch, StubDockerManager(), StubArchiver())
@@ -679,7 +734,6 @@ class TestStopAndArchiveStateMachine:
         """CDX-R01: a reply that is not the engine's envelope (bare dict, no
         'data') is malformed and never an acknowledgement."""
         await seed_bot_run(db)
-        await seed_order(db, status="FILLED")
         orch = make_orchestrator(db, StubMQTT(stop_response={"status": 200, "msg": ""}))
 
         await run_fsm(orch, StubDockerManager(), StubArchiver())
@@ -693,11 +747,10 @@ class TestStopAndArchiveStateMachine:
     async def test_no_quiescence_never_verifies(self, db):
         """CDX-R01/R02/R03: the bot accepts the stop (scheduling ack) but
         never reports the strategy gone. Quiescence stays unconfirmed, the
-        zero-open-orders stage is NEVER stamped (even though the DB shows zero
-        active orders), and a clean exit code does NOT become state-flush
+        zero-open-orders stage is NEVER stamped (even though the exchange would
+        show no open order), and a clean exit code does NOT become state-flush
         evidence. UNVERIFIED."""
         await seed_bot_run(db)
-        await seed_order(db, status="FILLED")  # zero active in the DB!
         orch = make_orchestrator(
             db, StubMQTT(stop_response=RPC_STOP_OK, status_response=RPC_STRATEGY_RUNNING)
         )
@@ -719,13 +772,13 @@ class TestStopAndArchiveStateMachine:
 
     @pytest.mark.asyncio
     async def test_open_orders_timeout_is_unverified(self, db):
-        """Active orders that never clear within the bounded poll → the
-        zero-open-orders stage stays unconfirmed → UNVERIFIED, with the
-        remaining count recorded. Archival still proceeds (spec: allowed,
-        just never verified)."""
+        """The exchange keeps showing an order of the bot for the whole bounded
+        poll → the zero-open-orders stage stays unconfirmed → UNVERIFIED, with
+        the remaining count recorded. Archival still proceeds (spec: allowed,
+        just never verified). The API's own order table is empty all the time:
+        a bot writes its orders elsewhere."""
         await seed_bot_run(db)
-        await seed_order(db, status="OPEN")
-        orch = make_orchestrator(db, StubMQTT())
+        orch = make_orchestrator(db, StubMQTT(), exchange=StubExchange([open_order("HBOT-1")]))
 
         await run_fsm(orch, StubDockerManager(), StubArchiver())
 
@@ -739,11 +792,12 @@ class TestStopAndArchiveStateMachine:
         assert "zero_open_orders_confirmed_at" in ev["missing_evidence"]
 
     @pytest.mark.asyncio
-    async def test_no_order_history_fails_closed(self, db):
-        """An account with NO recorded orders proves nothing (a disconnected
-        recorder looks identical) — silence is never read as zero."""
-        await seed_bot_run(db)  # no orders seeded at all
+    async def test_an_account_without_a_connector_fails_closed(self, db):
+        """Without a connector of the account the exchange cannot be asked at
+        all — silence is never read as zero."""
+        await seed_bot_run(db)
         orch = make_orchestrator(db, StubMQTT())
+        orch.connector_service.exchange = None
 
         await run_fsm(orch, StubDockerManager(), StubArchiver())
 
@@ -751,14 +805,13 @@ class TestStopAndArchiveStateMachine:
         assert run.retirement_status == RETIREMENT_UNVERIFIED
         ev = evidence_of(run)
         assert ev.get("zero_open_orders_confirmed_at") is None
-        assert ev["zero_open_orders_basis"] == "no_order_history"
+        assert "no connector 'nonkyc' for the account 'acct'" in ev["zero_open_orders_basis"]
 
     @pytest.mark.asyncio
     async def test_dirty_container_exit_is_unverified(self, db):
         """Exit code != 0: the process died dirty — state_flush stays
         unconfirmed even though quiescence was confirmed."""
         await seed_bot_run(db)
-        await seed_order(db, status="FILLED")
         orch = make_orchestrator(db, StubMQTT())
 
         await run_fsm(orch, StubDockerManager(exit_code=137), StubArchiver())
@@ -816,7 +869,6 @@ class TestStopAndArchiveStateMachine:
         archive, before finalization) must not lose the archive evidence —
         archived_at is persisted before the removal stage."""
         await seed_bot_run(db)
-        await seed_order(db, status="FILLED")
         orch = make_orchestrator(db, StubMQTT())
 
         with pytest.raises(asyncio.CancelledError):
@@ -829,29 +881,29 @@ class TestStopAndArchiveStateMachine:
         assert ev.get("archived_at") is not None  # persisted BEFORE removal
 
     @pytest.mark.asyncio
-    async def test_skip_order_cancellation_recorded_and_independently_verifiable(self, db):
-        """skip=True is recorded in the evidence; verification is still
-        possible because zero-open-orders is confirmed INDEPENDENTLY from the
-        API's own order records (spec §3)."""
+    async def test_skip_order_cancellation_is_recorded_and_never_verified(self, db):
+        """skip=True is recorded in the evidence. The caller asked the bot to
+        leave its orders, so the run is not verified, not even when the exchange
+        shows none (API-3.2)."""
         await seed_bot_run(db)
-        await seed_order(db, status="CANCELLED")
         mqtt = StubMQTT()
         orch = make_orchestrator(db, mqtt)
 
         await run_fsm(orch, StubDockerManager(), StubArchiver(), skip_order_cancellation=True)
 
         run = await fetch_run(db)
-        assert run.retirement_status == RETIREMENT_VERIFIED
+        assert run.retirement_status == RETIREMENT_UNVERIFIED
         ev = evidence_of(run)
         assert ev["skip_order_cancellation"] is True
         assert ev.get("cancellation_requested_at") is None  # never requested
         assert ev.get("zero_open_orders_confirmed_at") is not None
-        assert mqtt.commands[0][2]["skip_order_cancellation"] is True
+        assert ev["missing_evidence"] == ["cancellation_requested_at"]  # the only reason
+        [stop] = [data for _, command, data in mqtt.commands if command == "stop"]
+        assert stop["skip_order_cancellation"] is True
 
     @pytest.mark.asyncio
     async def test_archive_failure_is_unverified(self, db):
         await seed_bot_run(db)
-        await seed_order(db, status="FILLED")
         orch = make_orchestrator(db, StubMQTT())
 
         await run_fsm(orch, StubDockerManager(), StubArchiver(fail=True))
@@ -866,7 +918,6 @@ class TestStopAndArchiveStateMachine:
     @pytest.mark.asyncio
     async def test_remove_failure_finalizes_error_unverified(self, db):
         await seed_bot_run(db)
-        await seed_order(db, status="FILLED")
         orch = make_orchestrator(db, StubMQTT())
 
         await run_fsm(orch, StubDockerManager(remove_success=False), StubArchiver())
@@ -879,7 +930,6 @@ class TestStopAndArchiveStateMachine:
     @pytest.mark.asyncio
     async def test_serialized_run_exposes_retirement_fields(self, db):
         await seed_bot_run(db)
-        await seed_order(db, status="FILLED")
         orch = make_orchestrator(db, StubMQTT())
         await run_fsm(orch, StubDockerManager(), StubArchiver())
 
@@ -916,7 +966,6 @@ class TestOneName:
 
         build_instance(bots_dir.parent, name=container, purse_payload=comprehensive_purse())
         run_id = await seed_bot_run(db, bot_name=container)
-        await seed_order(db, status="FILLED")
         mqtt, dockermgr = StubMQTT(), StubDockerManager()
         orch = make_orchestrator(db, mqtt, containers=[container])
 
@@ -1008,14 +1057,13 @@ class TestOneName:
     async def test_the_route_retires_the_bot_that_its_answer_names(self, db, bots_dir, no_sleep):
         """The name is resolved once. Between the answer and the task a container turns up that has
         exactly the given name: a second look would take that one, which nobody asked to stop."""
-        (bots_dir / "instances" / "hummingbot-bot1").mkdir()
+        make_instance(bots_dir, "hummingbot-bot1")
         await seed_bot_run(db, bot_name="hummingbot-bot1")
-        await seed_order(db, status="FILLED")
         mqtt, dockermgr = StubMQTT(), StubDockerManager()
         orch = make_orchestrator(db, mqtt, containers=["hummingbot-bot1"])
         tasks = BackgroundTasks()
         answer = await stop_and_archive_endpoint(
-            bot_name="bot1", background_tasks=tasks, skip_order_cancellation=True, archive_locally=True,
+            bot_name="bot1", background_tasks=tasks, archive_locally=True,
             s3_bucket=None, bots_manager=orch, docker_manager=dockermgr, bot_archiver=StubArchiver())
         assert answer["details"]["container_name"] == "hummingbot-bot1"
 
@@ -1028,6 +1076,8 @@ class TestOneName:
         assert {bot_id for bot_id, _, _ in mqtt.commands} == {"hummingbot-bot1"}
         assert (dockermgr.stop_calls, dockermgr.remove_calls) == (["hummingbot-bot1"], [("hummingbot-bot1", False)])
         assert list(orch.active_bots) == ["bot1"]
+        # The caller said nothing about the orders, so the bot cancels them (API-3.2).
+        assert [data["skip_order_cancellation"] for _, command, data in mqtt.commands if command == "stop"] == [False]
         run = await fetch_run(db, "hummingbot-bot1")
         assert run.retirement_status == RETIREMENT_VERIFIED
         ev = evidence_of(run)
@@ -1073,9 +1123,8 @@ class TestOneName:
         retirement still has something to write after each. A request that comes then finds only
         "hummingbot-bot1", which nobody asked to stop."""
         for name in ("bot1", "hummingbot-bot1"):
-            (bots_dir / "instances" / name).mkdir()
+            make_instance(bots_dir, name)
             await seed_bot_run(db, bot_name=name, run_status="RUNNING")
-        await seed_order(db, status="FILLED")
         mqtt = StubMQTT()
         orch = make_orchestrator(db, mqtt, containers=["bot1", "hummingbot-bot1"])
 
@@ -1244,7 +1293,6 @@ class TestOnlyWhatIsKnown:
     @pytest.mark.asyncio
     async def test_an_exception_after_the_exit_ends_the_run_unverified(self, db):
         await seed_bot_run(db)
-        await seed_order(db, status="FILLED")
         mqtt = StubMQTT()
         orch = make_orchestrator(db, mqtt)
 
@@ -1262,7 +1310,6 @@ class TestOnlyWhatIsKnown:
     @pytest.mark.asyncio
     async def test_a_failed_archive_keeps_the_container(self, db):
         await seed_bot_run(db)
-        await seed_order(db, status="FILLED")
         orch = make_orchestrator(db, StubMQTT())
         dockermgr = StubDockerManager()
 
@@ -1298,7 +1345,6 @@ class TestOnlyWhatIsKnown:
         """Only the write after the archive fails. The retirement goes on, and the next write says
         what happened, without the text of the error: that can contain an address."""
         await seed_bot_run(db, run_status="RUNNING")
-        await seed_order(db, status="FILLED")
         real_write = BotRunRepository.update_bot_run_retirement_evidence
 
         async def write(repo_self, bot_name, evidence):
@@ -1321,22 +1367,21 @@ class TestOnlyWhatIsKnown:
         assert "private detail" not in run.retirement_evidence
 
     @pytest.mark.asyncio
-    async def test_a_failed_read_of_the_orders_leaves_the_run_unverified(self, db, monkeypatch):
-        """Only the first look at the orders fails. The next one confirms that none is open, so the
-        evidence is complete, but an exception anywhere ends unverified."""
+    async def test_a_failed_read_of_the_orders_leaves_the_run_unverified(self, db):
+        """Only the first question about the orders fails. The next one confirms that none is open, so
+        the evidence is complete, but an exception anywhere ends unverified."""
         await seed_bot_run(db, run_status="RUNNING")
-        await seed_order(db, status="FILLED")
-        real_summary = OrderRepository.get_orders_summary
         errors = [RuntimeError("private detail")]
 
-        async def summary(repo_self, *args, **kwargs):
-            if errors:
-                raise errors.pop()
-            return await real_summary(repo_self, *args, **kwargs)
+        class Exchange(StubExchange):
+            async def _api_get(self, *args, **kwargs):
+                if errors:
+                    raise errors.pop()
+                return await super()._api_get(*args, **kwargs)
 
-        monkeypatch.setattr(OrderRepository, "get_orders_summary", summary)
+        orch = make_orchestrator(db, StubMQTT(), exchange=Exchange())
 
-        await run_fsm(make_orchestrator(db, StubMQTT()), StubDockerManager(), StubArchiver())
+        await run_fsm(orch, StubDockerManager(), StubArchiver())
 
         run = await fetch_run(db)
         assert (run.run_status, run.deployment_status) == ("STOPPED", "ARCHIVED")
@@ -1355,7 +1400,6 @@ class TestOnlyWhatIsKnown:
         """The real DockerService catches the exception of the daemon and answers with a failure. The
         next attempt succeeds, so the evidence is complete, but an exception anywhere ends unverified."""
         await seed_bot_run(db, run_status="RUNNING")
-        await seed_order(db, status="FILLED")
         container = MagicMock(status="exited", attrs={"State": {"ExitCode": 0}})
         container.name = "bot1"
         lookups = []
@@ -1392,7 +1436,6 @@ class TestOnlyWhatIsKnown:
         """Somebody started it with Docker itself after it was seen to exit. That exit says nothing about
         the bot that runs now: it was archived while it ran, killed by force, and called verified."""
         await seed_bot_run(db, run_status="RUNNING")
-        await seed_order(db, status="FILLED")
         mqtt, dockermgr = StubMQTT(), RestartableDocker(silent_from=silent_from)
         orch = make_orchestrator(db, mqtt)
 
@@ -1431,7 +1474,6 @@ class TestOnlyWhatIsKnown:
         """Somebody started the container with Docker itself after its clean exit, and it has ended again.
         It is stopped, so it is archived, but the clean exit is not the last thing the bot did."""
         await seed_bot_run(db, run_status="RUNNING")
-        await seed_order(db, status="FILLED")
         dockermgr, archiver = StubDockerManager(exit_code=0), StubArchiver()
         orch = make_orchestrator(db, StubMQTT())
 
@@ -1461,7 +1503,6 @@ class TestOnlyWhatIsKnown:
         reads the run as it was before, and only then is the first one committed. A status that looks
         unchanged was left out of the second write, and VERIFIED stayed next to the failure."""
         run_id = await seed_bot_run(db, run_status="RUNNING")
-        await seed_order(db, status="FILLED")
         real_context, real_read = db.get_session_context, BotRunRepository.get_bot_run_by_id
         real_finalize = BotRunRepository.finalize_bot_run_retirement
         table = BotRun.__table__
@@ -1504,7 +1545,6 @@ class TestOnlyWhatIsKnown:
         """The database commits the final write, but the answer is lost. The run is then archived, and
         the second write has to find it all the same."""
         run_id = await seed_bot_run(db, run_status="RUNNING")
-        await seed_order(db, status="FILLED")
         real_context, real_finalize = db.get_session_context, BotRunRepository.finalize_bot_run_retirement
         finalized, committed = [], []
 
@@ -1545,7 +1585,6 @@ class TestOnlyWhatIsKnown:
         """They were two transactions. A failure of one left a run that is archived and running, or
         one that is verified and still deployed."""
         await seed_bot_run(db, run_status="RUNNING")
-        await seed_order(db, status="FILLED")
         real_finalize = BotRunRepository.finalize_bot_run_retirement
         errors = [RuntimeError("injected crash") for _ in range(failures)]
 
@@ -1672,7 +1711,6 @@ class TestDuringARetirement:
         start then let the retirement archive and kill a bot that runs; a removal or the cleanup took
         the container away before the archive had succeeded."""
         await seed_bot_run(db)
-        await seed_order(db, status="FILLED")
         dockermgr, archiver = RestartableDocker(), StubArchiver()
         orch = make_orchestrator(db, StubMQTT())
         app = FastAPI()
@@ -1714,7 +1752,6 @@ class TestDuringARetirement:
     async def test_two_requests_retire_the_bot_once(self, db):
         """The second one would find the folder gone and turn a verified run into an error."""
         await seed_bot_run(db)
-        await seed_order(db, status="FILLED")
         mqtt, dockermgr, archiver = StubMQTT(), StubDockerManager(), StubArchiver()
         orch = make_orchestrator(db, mqtt)
 

@@ -412,7 +412,7 @@ async def delete_bot_run(
 async def stop_and_archive_bot(
     bot_name: str,
     background_tasks: BackgroundTasks,
-    skip_order_cancellation: bool = True,
+    skip_order_cancellation: bool = False,
     archive_locally: bool = True,
     s3_bucket: str = None,
     bots_manager: BotsOrchestrator = Depends(get_bots_orchestrator),
@@ -422,11 +422,16 @@ async def stop_and_archive_bot(
     """
     Gracefully stop a bot and archive its data in the background.
     This initiates a background task that will:
-    1. Stop the bot trading process via MQTT
-    2. Wait for the bot's own confirmation, for zero open orders and for late fills
+    1. Stop the bot trading process via MQTT; the bot cancels its open orders
+    2. Wait for the bot's own record that the stop is complete, for an exchange that shows no open
+       order of the bot, and for late fills
     3. Monitor and stop the Docker container
-    4. Archive the bot data (locally or to S3)
-    5. Remove the container, unless the archive failed
+    4. Archive the bot data (locally or to S3) and read the archive back
+    5. Remove the container, unless the archive failed or is not complete
+
+    The run is VERIFIED only when all of this is confirmed. A bot of an older build sends no record of a
+    complete stop, so its run is archived but not verified. With skip_order_cancellation the bot leaves
+    its orders on the exchange, and the run cannot be verified.
 
     The bot name is the name of its container. If this API manages no container of that name, the
     only one that matches with the older "hummingbot-" prefix added or removed is used. If none or

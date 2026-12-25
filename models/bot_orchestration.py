@@ -101,7 +101,8 @@ class AllBotsStatusResponse(BaseModel):
 
 class StopAndArchiveRequest(BaseModel):
     """Request for stopping and archiving a bot"""
-    skip_order_cancellation: bool = Field(default=True, description="Skip order cancellation")
+    skip_order_cancellation: bool = Field(
+        default=False, description="Leave the bot's open orders on the exchange. The run is then not verified")
     async_backend: bool = Field(default=True, description="Use async backend")
     archive_locally: bool = Field(default=True, description="Archive locally")
     s3_bucket: Optional[str] = Field(None, description="S3 bucket for archiving")

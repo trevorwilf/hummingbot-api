@@ -313,7 +313,8 @@ async def lifespan(app: FastAPI):
         broker_username=settings.broker.username,
         broker_password=settings.broker.password,
         db_manager=db_manager,
-        performance_dump_interval=settings.broker.performance_dump_interval
+        performance_dump_interval=settings.broker.performance_dump_interval,
+        connector_service=connector_service
     )
 
     backtesting_service = BacktestingService()

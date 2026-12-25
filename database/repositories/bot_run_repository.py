@@ -14,8 +14,8 @@ from database.models import BotRun
 # A bot run is VERIFIED-retired only when every postcondition below carries
 # persisted evidence. Anything less — legacy rows, timeouts, missing acks,
 # dirty exits — stays UNVERIFIED. Evidence comes from confirmed data only
-# (bot RPC response messages, the API's own order records, Docker container
-# state); MQTT publish success is never evidence (utils/mqtt_manager.py:
+# (bot RPC response messages, the open orders that the exchange shows, Docker
+# container state); MQTT publish success is never evidence (utils/mqtt_manager.py:
 # publish proves broker delivery, not that the bot did anything).
 RETIREMENT_VERIFIED = "VERIFIED"
 RETIREMENT_UNVERIFIED = "UNVERIFIED"
@@ -31,32 +31,32 @@ RETIREMENT_UNVERIFIED = "UNVERIFIED"
 #                                   RECEIVED AND ACCEPTED — with async_backend
 #                                   this is scheduling, not completion; error,
 #                                   malformed or absent replies are never acks)
-#   quiescence_confirmed_at       — the bot's status RPC reports that no
-#                                   strategy is running. The engine clears
-#                                   trading_core.strategy only at the END of
-#                                   stop_loop() — after StrategyV2Base.on_stop()
-#                                   (controllers stopped, executors stored),
-#                                   exchange-acknowledged cancel_all, connector
-#                                   removal and markets-recorder shutdown — so
-#                                   this reply is the bot's own confirmation
-#                                   that the graceful stop ran to COMPLETION
-#                                   (engine client/command/stop_command.py,
-#                                   remote_iface/mqtt.py:_on_cmd_status)
-#   zero_open_orders_confirmed_at — the API's order records show zero active
-#                                   orders for the run's account, observed
-#                                   AFTER quiescence (before the bot confirms
-#                                   its stop finished a momentary zero proves
-#                                   nothing; independent of cancellation —
-#                                   see fill drain below)
-#   fills_drained_at              — zero active orders still held after the
-#                                   final-fill drain window
+#   quiescence_confirmed_at       — the engine's record of this stop says that
+#                                   it is COMPLETE (services/
+#                                   stop_record_contract.py). That no strategy
+#                                   runs is not enough: the engine clears
+#                                   trading_core.strategy in the middle of its
+#                                   shutdown, before leftover orders are
+#                                   cancelled and the records are written. A bot
+#                                   of an older build sends no such record. Its
+#                                   text only gives strategy_stopped_at, which
+#                                   lets the retirement go on. Rows from before
+#                                   API-3.2 have this key on the text alone
+#   zero_open_orders_confirmed_at — the exchange, asked through the API's own
+#                                   connector, shows no open order of the bot,
+#                                   observed AFTER its strategy stopped (before
+#                                   that a momentary zero proves nothing).
+#                                   Before API-3.2 the API's order table was
+#                                   counted
+#   fills_drained_at              — the same answer again after the final-fill
+#                                   drain window
 #   state_flushed_at              — quiescence confirmed AND container exited
 #                                   with code 0: the durable-state shutdown
 #                                   path completed and the process did not die
 #                                   dirty afterwards (exit 0 ALONE is never
 #                                   flush evidence)
 #   process_exited_at             — container observed in the exited state
-#   archived_at                   — bot data archive completed
+#   archived_at                   — bot data archive written and read back
 REQUIRED_RETIREMENT_EVIDENCE = (
     "initiated_at",
     "skip_order_cancellation",
@@ -71,9 +71,11 @@ REQUIRED_RETIREMENT_EVIDENCE = (
 )
 
 # Evidence keys that list what failed during the retirement: a write to or a read from the
-# database, a call to Docker. A later attempt may have succeeded and completed the evidence
-# above, but an exception anywhere ends the retirement UNVERIFIED.
-RETIREMENT_FAILURES = ("failed_writes", "failed_reads", "failed_docker_calls")
+# database, a question to the exchange, a call to Docker. A later attempt may have succeeded and
+# completed the evidence above, but an exception anywhere ends the retirement UNVERIFIED.
+# stop_problems is what the engine's stop record says of a stop that was not clean, complete or not:
+# cancellations that failed, orders still in flight, errors, a booking that failed or left orders open.
+RETIREMENT_FAILURES = ("failed_writes", "failed_reads", "failed_docker_calls", "stop_problems")
 
 
 def missing_retirement_evidence(evidence: Dict[str, Any]) -> List[str]:
@@ -81,9 +83,11 @@ def missing_retirement_evidence(evidence: Dict[str, Any]) -> List[str]:
 
     ``is None`` (not falsy) — ``skip_order_cancellation=False`` is present
     evidence. When cancellation was NOT skipped, the request marker
-    ``cancellation_requested_at`` is additionally required; when it WAS
-    skipped, verification remains possible only through the independent
-    zero-open-orders confirmation, which is already in the required set.
+    ``cancellation_requested_at`` is additionally required.
+
+    This also reads rows of older builds, which could be verified although the
+    cancellation was skipped. That a retirement of today cannot is decided when
+    it is written (``finalize_bot_run_retirement``).
     """
     missing = [k for k in REQUIRED_RETIREMENT_EVIDENCE if evidence.get(k) is None]
     if evidence.get("skip_order_cancellation") is False and evidence.get("cancellation_requested_at") is None:
@@ -222,7 +226,8 @@ class BotRunRepository:
         (exchange-confirmed zero open orders included) carries evidence.
         Missing evidence or an error → UNVERIFIED, with the missing keys
         recorded in the persisted evidence for the operator. The same holds for
-        evidence with one of the RETIREMENT_FAILURES.
+        evidence with one of the RETIREMENT_FAILURES, and for a stop that was asked
+        to leave the orders on the exchange (``skip_order_cancellation``).
 
         ``archived`` sets the deployment status in the same write: the data is
         archived and the container is gone.
@@ -238,6 +243,8 @@ class BotRunRepository:
             return None
 
         missing = missing_retirement_evidence(evidence)
+        if evidence.get("skip_order_cancellation"):
+            missing.append("cancellation_requested_at")
         failed = any(evidence.get(key) for key in RETIREMENT_FAILURES)
         verified = not missing and error_message is None and not failed
 

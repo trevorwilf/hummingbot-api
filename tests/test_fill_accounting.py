@@ -84,6 +84,7 @@ from services import unified_connector_service
 from services.bots_orchestrator import BotsOrchestrator, RetirementTimeouts
 from services.orders_recorder import OrdersRecorder
 from services.unified_connector_service import UnifiedConnectorService
+from test_retirement_fsm import StubExchange, make_instance, open_order
 
 
 # ---------------------------------------------------------------------------
@@ -1133,19 +1134,23 @@ class TestActiveOrderStates:
         assert (summary["active_orders"], summary["total_orders"]) == (4, 7)
 
     @pytest.mark.asyncio
-    async def test_retirement_does_not_confirm_while_an_order_waits_for_cancellation(self, db):
+    async def test_retirement_does_not_confirm_while_an_order_waits_for_cancellation(self, db, tmp_path):
+        """It does not go by this table: a bot writes its orders elsewhere (API-3.2). The table shows no
+        active order, and the exchange still has one whose cancellation is under way."""
         await seed_order(db, client_order_id="ord-done", status="FILLED")
-        await seed_order(db, client_order_id="ord-cancelling", status="PENDING_CANCEL")
+        make_instance(tmp_path, "bot1")
+        exchange = StubExchange([open_order("HBOT-cancelling")])
         orchestrator = BotsOrchestrator.__new__(BotsOrchestrator)
         orchestrator.db_manager = db
+        orchestrator.connector_service = SimpleNamespace(
+            get_account_connectors=lambda account: {CONNECTOR: exchange} if account == ACCOUNT else {})
         evidence = {}
 
         await orchestrator._await_zero_open_orders(
-            ACCOUNT, evidence, RetirementTimeouts(zero_open_orders_timeout=0, poll_interval=0))
+            ACCOUNT, str(tmp_path / "instances" / "bot1"), evidence,
+            RetirementTimeouts(zero_open_orders_timeout=0, poll_interval=0))
 
-        assert "zero_open_orders_confirmed_at" not in evidence
-        assert evidence["open_orders_remaining"] == 1
-        assert await orchestrator._active_order_count(ACCOUNT) == 1
+        assert evidence == {"open_orders_remaining": 1, "zero_open_orders_basis": "timeout"}
 
     @pytest.mark.asyncio
     async def test_every_active_state_survives_a_restart(self, db):

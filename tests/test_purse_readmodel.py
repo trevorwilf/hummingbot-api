@@ -68,13 +68,14 @@ from database.repositories.bot_run_repository import (
 )
 from test_retirement_fsm import (  # noqa: F401
     FAST,
+    StubExchange,
     StubMQTT,
     fetch_run,
     host_bots_path,
     make_orchestrator,
+    open_order,
     run_fsm,
     seed_bot_run,
-    seed_order,
 )
 
 
@@ -752,8 +753,8 @@ class TestEndpointsASGI:
 # ===========================================================================
 
 class RmtreeArchiver:
-    """An archiver that MOVES/DELETES the instance dir, like the real
-    ``archive_locally`` (shutil.move) / ``archive_and_upload`` (rmtree). Records whether
+    """An archiver that DELETES the instance dir, like the real ``archive_locally`` /
+    ``archive_and_upload`` after they have read the archive back. Records whether
     the dir was still present when archive ran — proving the harvest did not consume it."""
 
     def __init__(self):
@@ -781,7 +782,7 @@ class TestHarvestOrdering:
                        purse_payload=comprehensive_purse())
         await seed_bot_run(db, bot_name="bot1", account_name="acct")
 
-        orch = make_orchestrator(db, StubMQTT())
+        orch = make_orchestrator(db, StubMQTT(), exchange=StubExchange([open_order("HBOT-1")]))
         archiver = RmtreeArchiver()
         # StubDockerManager default exits the container so the FSM reaches the archive.
         from test_retirement_fsm import StubDockerManager
@@ -798,7 +799,7 @@ class TestHarvestOrdering:
         assert rows[0].sequence == 5
         assert rows[0].source_bot_run_id is not None  # lineage link resolved
 
-        # CDX-R01/R02: this fixture seeds NO order history, so the retirement finalizes
+        # CDX-R01/R02: the exchange still shows an order of the bot, so the retirement finalizes
         # UNVERIFIED — yet the purse was STILL harvested. That is by design (required
         # change #9): the archive destroys the data/ dir whether or not the retirement
         # verifies, so the mirror must be captured regardless; a dirty/unverified
@@ -809,8 +810,8 @@ class TestHarvestOrdering:
     @pytest.mark.asyncio
     async def test_harvest_runs_on_verified_retirement_too(self, tmp_path, db, monkeypatch):
         """The mirror image of the above: a fully-evidenced VERIFIED retirement also
-        harvests (seeding a FILLED order lets the zero-open-orders + fill-drain stages
-        confirm). Together the two tests pin harvesting as verification-AGNOSTIC — it
+        harvests (an exchange without open orders lets the zero-open-orders + fill-drain
+        stages confirm). Together the two tests pin harvesting as verification-AGNOSTIC — it
         happens on the verified path AND the unverified path, never gated on the verdict
         (which, being computed only at finalization AFTER the archive, cannot even be
         known at the pre-archive harvest point)."""
@@ -818,7 +819,6 @@ class TestHarvestOrdering:
         build_instance(tmp_path, name="bot1", controller_id="ctrl_a",
                        purse_payload=comprehensive_purse())
         await seed_bot_run(db, bot_name="bot1", account_name="acct")
-        await seed_order(db, account_name="acct", status="FILLED")  # history + zero active
 
         orch = make_orchestrator(db, StubMQTT())
         archiver = RmtreeArchiver()

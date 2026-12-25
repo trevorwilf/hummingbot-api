@@ -503,9 +503,8 @@ def _looks_like_instance(directory: Path) -> bool:
 def _resolve_archive_instance_dir(archive_base: Path, name: str) -> Optional[Path]:
     """Resolve the instance directory inside a local-move archive.
 
-    ``BotArchiver.archive_locally`` has no same-name collision handling
-    (utils/bot_archiver.py:52-53 ``shutil.move`` into an existing dir), so
-    archiving a name twice nests ``bots/archived/<name>/<name>``. We consider
+    ``BotArchiver.archive_locally`` puts a second archive of a name into the
+    first one, so archiving a name twice nests ``bots/archived/<name>/<name>``. We consider
     the base level and one level of same-name nesting:
 
         * exactly one plausible level  -> return it

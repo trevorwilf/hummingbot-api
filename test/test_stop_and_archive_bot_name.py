@@ -9,7 +9,7 @@ destructive step (stop container, archive directory, remove container) is the
 path parameter, unmodified.
 
 The steps are those of the fork's retirement, so the stand-ins answer its MQTT
-commands, its order check and its evidence writes. The one exception to "unmodified"
+commands and its evidence writes. The one exception to "unmodified"
 is the older ``hummingbot-`` prefix: when no container has the given name, the
 endpoint accepts the only one that differs by it, and refuses everything else.
 
@@ -159,15 +159,7 @@ def run_writes(monkeypatch):
                 seen.append(("archived", bot_name))
             return SimpleNamespace(id=1, run_status="STOPPED", retirement_status="VERIFIED")
 
-    class _StubOrderRepo:
-        def __init__(self, session):
-            pass
-
-        async def get_orders_summary(self, account_name):
-            return {"total_orders": 1, "active_orders": 0}
-
     monkeypatch.setattr(orchestrator_module, "BotRunRepository", _StubRunRepo)
-    monkeypatch.setattr(orchestrator_module, "OrderRepository", _StubOrderRepo)
     return seen
 
 
@@ -187,9 +179,9 @@ async def test_every_step_uses_the_bot_name_verbatim(no_sleep, run_writes):
     )
 
     instance_dir = os.path.join("bots", "instances", BOT_NAME)
-    # Steps 1-3: MQTT-side identity
+    # Steps 1-3: MQTT-side identity. The status is asked for before the stop and after it.
     assert orch.calls["get_bot_status"] == [BOT_NAME]
-    assert orch.mqtt_manager.commands == [(BOT_NAME, "stop"), (BOT_NAME, "status")]
+    assert orch.mqtt_manager.commands == [(BOT_NAME, "status"), (BOT_NAME, "stop"), (BOT_NAME, "status")]
     # Steps 5 and 7: container identity
     assert docker_manager.stopped == [BOT_NAME]
     assert docker_manager.status_checked == [BOT_NAME, BOT_NAME]  # it exited, and it is still stopped at the archive
@@ -256,6 +248,7 @@ async def test_endpoint_schedules_the_background_task_with_the_path_name():
     assert task.kwargs["bot_name"] == BOT_NAME
     assert task.kwargs["docker_manager"] is docker_manager
     assert task.kwargs["bot_archiver"] is bot_archiver
+    assert task.kwargs["skip_order_cancellation"] is False  # nobody asked to leave the orders open
     # The three aliases are gone: the name is passed exactly once.
     assert [k for k in task.kwargs if "name" in k] == ["bot_name"]
 

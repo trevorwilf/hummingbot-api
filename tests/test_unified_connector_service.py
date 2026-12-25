@@ -113,6 +113,8 @@ class TestApplicationStartUp:
         assert connectors._sync_orders_to_database.await_args_list == [
             call(mock_connector, "acct-1", "nonkyc")
         ] * 2
+        # Without them a retirement cannot ask the exchange for open orders, and none is ever verified.
+        assert main.BotsOrchestrator.call_args.kwargs["connector_service"] is connectors
 
     @pytest.mark.asyncio
     async def test_lifespan_stops_before_any_service_when_the_core_lacks_a_requirement(self, monkeypatch):

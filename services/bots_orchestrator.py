@@ -11,11 +11,23 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 import docker
+import yaml
 from docker.errors import NotFound
 
-from database import AsyncDatabaseManager, BotRunRepository, ControllerPerformanceRepository, OrderRepository
+from database import AsyncDatabaseManager, BotRunRepository, ControllerPerformanceRepository
 from services.docker_service import DockerService
+from services.open_orders_source import OpenOrdersNotAskable, open_orders_on_exchange
 from services.purse_harvest import harvest_instance_purses
+from services.stop_record_contract import (
+    CANCEL_FAILURES,
+    IN_FLIGHT_ORDERS,
+    RUN_ID,
+    STOP_COMPLETE,
+    is_of_the_stop,
+    number_of,
+    stop_problems,
+    stop_record,
+)
 from utils.bot_archiver import BotArchiver
 from utils.mqtt_manager import MQTTManager
 
@@ -27,11 +39,14 @@ logger = logging.getLogger(__name__)
 MQTT_RPC_SUCCESS = 200
 MQTT_RPC_ERROR = 400
 # The engine's status handler replies ERROR with exactly this message once
-# trading_core.strategy is None (remote_iface/mqtt.py:_on_cmd_status) — and
-# stop_loop() clears the strategy only after the ENTIRE graceful shutdown
-# (on_stop with executor store, exchange-acked cancel_all, connector removal,
-# markets-recorder stop) has completed (client/command/stop_command.py).
+# trading_core.strategy is None (remote_iface/mqtt.py:_on_cmd_status). The
+# strategy has stopped then, the shutdown has not: the engine clears the strategy
+# in the middle of it, before leftover orders are cancelled and the records are
+# written. Only its stop record proves the end (services/stop_record_contract.py).
 _NO_STRATEGY_RUNNING = "no strategy is currently running"
+
+# The longest wait for one answer of the exchange about open orders.
+_EXCHANGE_ANSWER_TIMEOUT = 30.0
 
 # The prefix by which the container name of an older deployment can differ from the name a caller gives.
 LEGACY_CONTAINER_PREFIX = "hummingbot-"
@@ -88,8 +103,13 @@ class RetirementTimeouts:
 class BotsOrchestrator:
     """Orchestrates Hummingbot instances using Docker and MQTT communication."""
 
+    # The UnifiedConnectorService with the API's own connectors. Without it the exchange
+    # cannot be asked for open orders, and no retirement is verified.
+    connector_service = None
+
     def __init__(self, broker_host, broker_port, broker_username, broker_password,
-                 db_manager: AsyncDatabaseManager, performance_dump_interval: int = 5):
+                 db_manager: AsyncDatabaseManager, performance_dump_interval: int = 5, connector_service=None):
+        self.connector_service = connector_service
         self.broker_host = broker_host
         self.broker_port = broker_port
         self.broker_username = broker_username
@@ -913,7 +933,7 @@ class BotsOrchestrator:
     def _note_database_failure(self, evidence: Dict[str, Any], key: str, error: Exception):
         """Keep a failed read or write (``key``: failed_reads, failed_writes) in the evidence, so that
         the next write stores it and the repository does not verify the run. Only the type of the
-        error: its text can contain an address."""
+        error: its text can contain an address. A question to the exchange is a read too."""
         evidence.setdefault(key, []).append({"at": self._utc_iso(), "error": type(error).__name__})
 
     def _note_docker_failure(self, evidence: Dict[str, Any], call: str, result: Any):
@@ -1058,103 +1078,172 @@ class BotsOrchestrator:
                 return data
         return None
 
-    async def _await_strategy_quiescence(
-        self, bot_id: str, evidence: Dict[str, Any], timeouts: RetirementTimeouts
-    ):
-        """Bounded poll of the bot's status RPC for strategy quiescence.
+    async def _ask_status(self, bot_id: str, timeouts: RetirementTimeouts) -> Optional[Dict[str, Any]]:
+        """The payload of the bot's status reply. None for silence and for a reply that cannot be read."""
+        result = await self.mqtt_manager.publish_command_with_ack(
+            bot_id,
+            "status",
+            {"async_backend": True},
+            timeout=max(timeouts.poll_interval, 5.0),
+        )
+        return self._rpc_response_data(result.get("response")) if result.get("published") else None
 
-        The engine clears ``trading_core.strategy`` only at the END of
-        ``stop_loop()`` — after ``StrategyV2Base.on_stop()`` (controllers
-        stopped, executors stored), exchange-acknowledged ``cancel_all``,
-        connector removal and markets-recorder shutdown. Once cleared, the
-        status RPC replies ERROR / 'No strategy is currently running!': that
-        reply is the bot's OWN confirmation that the graceful shutdown ran to
-        completion — unlike the stop ack, which (async_backend) only proves
-        the command was accepted. Silence, unrelated errors, or malformed
-        replies are never quiescence; on timeout the stage stays unconfirmed.
+    @staticmethod
+    def _no_strategy_runs(status: Dict[str, Any]) -> bool:
+        """True when the bot says so. Silence, other errors and malformed replies never mean this."""
+        return (
+            status.get("status") == MQTT_RPC_ERROR
+            and _NO_STRATEGY_RUNNING in str(status.get("msg", "")).lower()
+        )
+
+    async def _await_strategy_quiescence(
+        self, bot_id: str, before: Optional[Dict[str, Any]], evidence: Dict[str, Any], timeouts: RetirementTimeouts
+    ):
+        """Bounded poll of the bot's status RPC until the bot reports its shutdown as complete.
+
+        Two different things are recorded:
+
+        * ``strategy_stopped_at``: the bot says that no strategy runs. The engine clears the
+          strategy in the middle of its shutdown, before leftover orders are cancelled and the
+          records are written. So the retirement can go on, but nothing is proven.
+        * ``quiescence_confirmed_at``: the engine's stop record says that the shutdown is complete,
+          and it is the record of this stop and not of another run. ``before`` is the bot's
+          status from before the stop, which tells the two apart.
+
+        What went wrong during the shutdown is kept as ``stop_problems``, and the run is then not
+        verified. That is also kept when the stop is not complete in time: a step that failed can be
+        the reason.
+
+        A bot of an older build sends no stop record. Its text ends the wait, the retirement goes
+        on, and the evidence says why it is not verified. On timeout the stage stays unconfirmed.
         """
+        strategy_ran = before is not None and before.get("status") == MQTT_RPC_SUCCESS
+        if before is not None and not strategy_ran and not self._no_strategy_runs(before):
+            before = None  # an error that says nothing about the run
+
         deadline = time.monotonic() + timeouts.quiescence_timeout
         while True:
-            result = await self.mqtt_manager.publish_command_with_ack(
-                bot_id,
-                "status",
-                {"async_backend": True},
-                timeout=max(timeouts.poll_interval, 5.0),
-            )
-            data = self._rpc_response_data(result.get("response")) if result.get("published") else None
-            if (
-                data is not None
-                and data.get("status") == MQTT_RPC_ERROR
-                and _NO_STRATEGY_RUNNING in str(data.get("msg", "")).lower()
-            ):
+            status = await self._ask_status(bot_id, timeouts)
+            record = stop_record(status)
+            if status is not None and self._no_strategy_runs(status):
+                evidence.setdefault("strategy_stopped_at", self._utc_iso())
+                if record is None:
+                    evidence["quiescence_basis"] = (
+                        "the strategy has stopped, but this build of the bot sends no record of a completed stop"
+                    )
+                    logger.warning(f"Bot {bot_id} sends no stop record — retirement cannot be verified")
+                    return
+            if record is not None:
+                # Only the numbers: the texts of the errors can contain an address. The bot's log has them.
+                evidence["stop_record"] = {
+                    STOP_COMPLETE: record[STOP_COMPLETE],
+                    RUN_ID: record[RUN_ID],
+                    CANCEL_FAILURES: number_of(record, CANCEL_FAILURES),
+                    IN_FLIGHT_ORDERS: number_of(record, IN_FLIGHT_ORDERS),
+                }
+            complete = record is not None and record[STOP_COMPLETE] is True
+            of_this_stop = record is not None and is_of_the_stop(record, before, strategy_ran)
+            confirmed = complete and of_this_stop
+            if confirmed:
                 evidence["quiescence_confirmed_at"] = self._utc_iso()
-                evidence["quiescence_basis"] = "bot status RPC reports no strategy running"
-                return
-            if time.monotonic() >= deadline:
-                evidence["quiescence_basis"] = "timeout"
+                evidence.setdefault("strategy_stopped_at", evidence["quiescence_confirmed_at"])
+                evidence["quiescence_basis"] = "the bot's stop record says that the stop is complete"
+            elif time.monotonic() >= deadline:
+                evidence["quiescence_basis"] = (
+                    "the complete stop that the bot reports is not known to be the one of this run"
+                    if complete else "timeout"
+                )
                 logger.warning(
-                    f"Bot {bot_id} did not report strategy quiescence within "
+                    f"Bot {bot_id} did not report the end of this stop within "
                     f"{timeouts.quiescence_timeout}s — retirement cannot be verified"
                 )
-                return
-            await asyncio.sleep(timeouts.poll_interval)
+            else:
+                await asyncio.sleep(timeouts.poll_interval)
+                continue
+
+            problems = stop_problems(record) if of_this_stop else []
+            if problems:
+                evidence["stop_problems"] = problems
+                logger.warning(
+                    f"The stop of bot {bot_id} was not clean ({'; '.join(problems)}) — "
+                    f"retirement cannot be verified"
+                )
+            return
+
+    def _markets_of_bot(self, account_name: str, instance_dir: str) -> List[Tuple[Any, str, str]]:
+        """The API's own connector, its name and the pair, for each market of the bot's controllers.
+
+        Raises OpenOrdersNotAskable unless every controller file names a market that can be asked for."""
+        folder = os.path.join(instance_dir, "conf", "controllers")
+        files = sorted(os.listdir(folder)) if os.path.isdir(folder) else []
+        markets = set()
+        for name in files:
+            if not name.endswith(".yml"):
+                continue
+            try:
+                with open(os.path.join(folder, name), encoding="utf-8") as file:
+                    config = yaml.safe_load(file)
+                markets.add((config["connector_name"], config["trading_pair"]))
+            except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError) as e:
+                raise OpenOrdersNotAskable(
+                    f"The controller file '{name}' names no connector and pair ({type(e).__name__})") from e
+        if not markets:
+            raise OpenOrdersNotAskable("The bot has no controller file that names a pair")
+
+        connectors = self.connector_service.get_account_connectors(account_name) if self.connector_service else {}
+        for connector_name, _ in markets:
+            if connectors.get(connector_name) is None:
+                raise OpenOrdersNotAskable(
+                    f"This API has no connector '{connector_name}' for the account '{account_name}'")
+        return [(connectors[connector_name], connector_name, pair) for connector_name, pair in sorted(markets)]
+
+    async def _open_orders_of_bot(self, account_name: str, instance_dir: str) -> int:
+        """How many orders with the client id prefix of a bot the exchange shows as open, on the pairs of
+        the bot's controllers. It is only asked, nothing is cancelled. Raises when it cannot be asked or
+        gives no answer that can be read; never zero instead."""
+        count = 0
+        for connector, connector_name, pair in self._markets_of_bot(account_name, instance_dir):
+            client_ids = await asyncio.wait_for(
+                open_orders_on_exchange(connector, connector_name, pair), timeout=_EXCHANGE_ANSWER_TIMEOUT)
+            prefix = connector.client_order_id_prefix
+            count += sum(client_id is not None and client_id.startswith(prefix) for client_id in client_ids)
+        return count
 
     async def _await_zero_open_orders(
-        self, account_name: Optional[str], evidence: Dict[str, Any], timeouts: RetirementTimeouts
+        self, account_name: Optional[str], instance_dir: str, evidence: Dict[str, Any], timeouts: RetirementTimeouts
     ):
-        """Bounded poll of the API's own order records for zero active orders.
+        """Bounded poll of the exchange, through the API's own connector, for zero open orders of the bot.
 
-        Confirmation requires the account to HAVE order history: an account
-        with no recorded orders at all proves nothing about the exchange
-        (a disconnected recorder looks identical), so silence is never read
-        as zero (fail-closed). On timeout the remaining count is recorded and
-        the stage stays unconfirmed. A poll that fails is repeated like any other,
-        but it stays in the evidence, and the run is then not verified.
+        The API's order table is not asked: a bot writes its orders elsewhere. On timeout the last count
+        is recorded and the stage stays unconfirmed. A question that fails is repeated, but it stays in
+        the evidence, and the run is then not verified. One that cannot be asked at all is not repeated.
         """
         if not account_name:
             evidence["zero_open_orders_basis"] = "no_bot_run_row"
             return
 
         deadline = time.monotonic() + timeouts.zero_open_orders_timeout
-        last_summary = None
+        remaining = None
         while True:
             try:
-                async with self.db_manager.get_session_context() as session:
-                    summary = await OrderRepository(session).get_orders_summary(account_name=account_name)
+                remaining = await self._open_orders_of_bot(account_name, instance_dir)
+            except OpenOrdersNotAskable as e:
+                logger.warning(f"The exchange cannot be asked for open orders of account {account_name}: {e}")
+                evidence["zero_open_orders_basis"] = f"the exchange cannot be asked: {e}"
+                return
             except Exception as e:
-                logger.warning(f"Order summary poll failed for account {account_name}: {e}")
+                logger.warning(f"The exchange gave no answer about open orders of account {account_name}: {type(e).__name__}")
                 self._note_database_failure(evidence, "failed_reads", e)
-                summary = None
-
-            if summary is not None:
-                last_summary = summary
-                if summary.get("total_orders", 0) == 0:
-                    evidence["zero_open_orders_basis"] = "no_order_history"
-                    return
-                if summary.get("active_orders", 0) == 0:
-                    evidence["zero_open_orders_confirmed_at"] = self._utc_iso()
-                    evidence["zero_open_orders_basis"] = (
-                        f"orders_recorded_total={summary.get('total_orders')}"
-                    )
-                    return
+            if remaining == 0:
+                evidence["zero_open_orders_confirmed_at"] = self._utc_iso()
+                evidence["zero_open_orders_basis"] = "the exchange shows no open order of the bot"
+                return
 
             if time.monotonic() >= deadline:
-                evidence["open_orders_remaining"] = (
-                    last_summary.get("active_orders") if last_summary is not None else None
-                )
-                evidence["zero_open_orders_basis"] = "timeout"
+                evidence["open_orders_remaining"] = remaining
+                evidence["zero_open_orders_basis"] = "timeout" if remaining is not None else "no answer from the exchange"
                 return
             await asyncio.sleep(timeouts.poll_interval)
-
-    async def _active_order_count(self, account_name: str) -> Optional[int]:
-        """One-shot active-order count for the fill-drain recheck (None on error)."""
-        try:
-            async with self.db_manager.get_session_context() as session:
-                summary = await OrderRepository(session).get_orders_summary(account_name=account_name)
-                return summary.get("active_orders")
-        except Exception as e:
-            logger.warning(f"Fill-drain recheck failed for account {account_name}: {e}")
-            return None
 
     async def stop_and_archive_bot(
         self,
@@ -1174,14 +1263,18 @@ class BotsOrchestrator:
         FastAPI-agnostic and can be invoked/tested directly.
 
         Each stage persists evidence gathered from CONFIRMED data only — the
-        bot's own validated RPC replies (stop accepted; strategy quiescent —
-        the bot reporting "no strategy running", which the engine sets only
-        after its full graceful stop sequence), the API's order records, and
-        Docker container state. MQTT publish success is never evidence. Where
-        confirmation is impossible (silent bot, timeout, dirty exit) the stage
+        bot's own validated RPC replies (stop accepted; the engine's record that
+        the stop of this run is complete), the open orders that the exchange
+        shows, and Docker container state. That no strategy runs is no proof of a
+        complete stop: the engine clears the strategy in the middle of it. MQTT
+        publish success is never evidence. Where confirmation is impossible
+        (silent bot, a bot of an older build, timeout, dirty exit) the stage
         stays unconfirmed and the run finalizes UNVERIFIED — never fabricated,
-        never defaulted to verified. Archival proceeds regardless; only the
-        VERIFIED marker is withheld. The bot_runs row is flipped to STOPPED
+        never defaulted to verified. The same holds for a stop that is complete
+        but not clean, and for one with ``skip_order_cancellation``. Archival
+        proceeds regardless; only the VERIFIED marker is withheld. The container
+        is removed only after the archive was read back; when that fails, the
+        container and the folder stay. The bot_runs row is flipped to STOPPED
         or ERROR only after the container has actually exited — never before
         the stop is even requested (the old code wrote STOPPED first). Until
         then a failure is stored in the evidence, the run status stays, and the
@@ -1242,6 +1335,9 @@ class BotsOrchestrator:
                 await self._persist_retirement_evidence(bot_name, evidence)
                 return
 
+            # What the bot reports before the stop tells the record of this stop from an older one.
+            status_before = await self._ask_status(bot_name, timeouts)
+
             logger.info(f"Stopping bot trading process for {bot_name}")
 
             async def _on_stop_published():
@@ -1296,21 +1392,26 @@ class BotsOrchestrator:
                 )
             await self._persist_retirement_evidence(bot_name, evidence)
 
-            # Step 3: Strategy quiescence — the bot itself must report that no
-            # strategy is running (the engine sets that only at the END of its
-            # graceful stop sequence). Everything downstream keys off this.
-            await self._await_strategy_quiescence(bot_name, evidence, timeouts)
+            # Step 3: The bot itself must report that its stop is complete. That no
+            # strategy runs is recorded too, but it only means that the bot places
+            # no new orders: the rest of the shutdown comes after it.
+            await self._await_strategy_quiescence(bot_name, status_before, evidence, timeouts)
             await self._persist_retirement_evidence(bot_name, evidence)
 
             # Step 4: Zero open orders + final-fill drain (bounded polling
-            # replaces the old fixed 15 s sleep). Only meaningful AFTER
-            # quiescence: until the bot confirms its stop sequence finished it
-            # may still be trading, so a momentary zero proves nothing.
-            if evidence.get("quiescence_confirmed_at"):
-                await self._await_zero_open_orders(account_name, evidence, timeouts)
+            # replaces the old fixed 15 s sleep). Only meaningful once the
+            # strategy has stopped: until then the bot may still be trading,
+            # so a momentary zero proves nothing.
+            instance_dir = os.path.join('bots', 'instances', bot_name)
+            if evidence.get("strategy_stopped_at"):
+                await self._await_zero_open_orders(account_name, instance_dir, evidence, timeouts)
                 if evidence.get("zero_open_orders_confirmed_at"):
                     await asyncio.sleep(timeouts.fill_drain_seconds)
-                    remaining = await self._active_order_count(account_name)
+                    try:
+                        remaining = await self._open_orders_of_bot(account_name, instance_dir)
+                    except Exception as e:
+                        self._note_database_failure(evidence, "failed_reads", e)
+                        remaining = None
                     if remaining == 0:
                         evidence["fills_drained_at"] = self._utc_iso()
                     else:
@@ -1354,13 +1455,14 @@ class BotsOrchestrator:
             evidence["process_exited_at"] = self._utc_iso()
             evidence["container_exit_code"] = exit_code
             if exit_code == 0 and evidence.get("quiescence_confirmed_at"):
-                # State flush/checkpoint evidence requires BOTH: the bot's own
-                # confirmation that stop_loop() completed (which runs the
-                # durable-state shutdown — executor store, markets-recorder
-                # stop; the ladder controller additionally write-throughs its
-                # state ledger on every mutation) AND a clean process exit
-                # afterwards. Exit code 0 ALONE is never flush evidence — a
-                # container can exit 0 without ever running that path.
+                # State flush/checkpoint evidence requires BOTH: the engine's
+                # record that the stop is complete (which runs the durable-state
+                # shutdown — executor store, markets-recorder stop; the ladder
+                # controller additionally write-throughs its state ledger on
+                # every mutation) AND a clean process exit afterwards. Exit
+                # code 0 ALONE is never flush evidence — a container can exit 0
+                # without ever running that path. A booking that failed is one
+                # of the stop_problems, which leave the run unverified.
                 evidence["state_flushed_at"] = self._utc_iso()
                 evidence["state_flush_basis"] = "quiescence_confirmed+clean_exit"
             else:
@@ -1373,15 +1475,13 @@ class BotsOrchestrator:
 
             # Step 5.5 (hbpurseapi P3, required change #9): harvest the purse
             # journal(s) into the DERIVED read-model. This MUST run BEFORE Step 6 —
-            # archive_locally moves (or archive_and_upload rmtrees) the instance dir,
-            # so a harvest after it would find nothing. The container has already
+            # both ways to archive delete the instance dir, so a harvest after it
+            # would find nothing. The container has already
             # exited here (process_exited_at set above), so the on-disk purse is
             # final. Harvesting is OBSERVATION-ONLY: it never blocks or fails the
             # retirement, and it runs whether the retirement will verify or not (the
             # archive runs regardless, so the inception history must be captured
-            # regardless). instance_dir is computed here and REUSED by Step 6 so the
-            # harvest and the archive see the exact same directory.
-            instance_dir = os.path.join('bots', 'instances', bot_name)
+            # regardless). The harvest and the archive get the same instance_dir.
             purse_outcomes = await self._harvest_purses(
                 instance_dir, source_instance_name=bot_name, bot_name=bot_name,
                 final_status=final_status,
@@ -1397,10 +1497,14 @@ class BotsOrchestrator:
             logger.info(f"Archiving bot data from {instance_dir}")
 
             try:
+                # The archiver returns only after it has read the archive back. That reads every
+                # file several times, so it runs in a thread.
                 if archive_locally:
-                    bot_archiver.archive_locally(bot_name, instance_dir)
+                    archive = await asyncio.to_thread(bot_archiver.archive_locally, bot_name, instance_dir)
                 else:
-                    bot_archiver.archive_and_upload(bot_name, instance_dir, bucket_name=s3_bucket)
+                    archive = await asyncio.to_thread(
+                        bot_archiver.archive_and_upload, bot_name, instance_dir, bucket_name=s3_bucket)
+                evidence["archive"] = archive
                 evidence["archived_at"] = self._utc_iso()
                 logger.info(f"Successfully archived bot data for {bot_name}")
             except Exception as e:

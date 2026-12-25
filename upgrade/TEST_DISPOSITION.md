@@ -120,6 +120,22 @@ API-3.4 changes no entry; the lock file test waits for the operator. New: `tests
 and `scripts/build_image.sh` with stand-ins for Docker and uv on the search path, and `scripts/check_engine.py` with the engine that
 the tests run on. It needs a working bash, like the tests of the migration script.
 
+API-3.2 changes no entry. A stop is only verified when the engine's own record says that it is complete, the exchange shows no open order
+of the bot, and the archive was read back. New: `tests/test_proven_stop.py`, and `tests/test_stop_record_contract.py`, which compares the
+names that this API reads (from `upgrade/ENGINE_REFERENCE.md`) with the engine that is installed. The start-up test of
+`tests/test_unified_connector_service.py` also demands that the retirement gets the API's connectors. Tests that changed with the rule:
+
+- The bot of `test_retirement_fsm` (`StubMQTT`) sends the stop record of the present engine after the stop and shows a running strategy
+  before it. The text alone, which it sent before, is now the case of the old build. The status is asked for once more, before the stop.
+- The retirement asks the exchange and no longer counts rows of the API's order table. The tests that seeded orders for it have a
+  stand-in for the connector, and an instance folder with a controller that names the pair: `test_retirement_fsm`,
+  `test_purse_readmodel` (`TestHarvestOrdering`), `test_stop_and_archive_bot_name`, and
+  `test_retirement_does_not_confirm_while_an_order_waits_for_cancellation` in `test_fill_accounting`.
+- `test_no_order_history_fails_closed` is now `test_an_account_without_a_connector_fails_closed`: without a connector there is nobody to ask.
+- A stop with `skip_order_cancellation` could be verified and no longer can: `test_cancellation_marker_required_unless_skipped`, and
+  `test_skip_order_cancellation_is_recorded_and_never_verified`, which said `..._and_independently_verifiable`. The route's default is
+  now false; `test_the_route_retires_the_bot_that_its_answer_names` leaves the argument out.
+
 ## What only PostgreSQL can prove
 
 - The comparison with the baseline (`database/baseline_adoption.py`) runs here on SQLite. On PostgreSQL it goes through asyncpg
@@ -159,7 +175,34 @@ rehearsal in the Linux image has run them.
   `wheels` with one line, `{ filename = ..., hash = "sha256:..." }`). If uv writes it in another form, both scripts refuse and
   change nothing. Also that the wheel of the engine fits the glibc 2.36 of Debian Bookworm: only uv finds that out, in the build.
 
+## What only the real exchange and a real bot can prove
+
+- API-3.2 asks NonKYC for `GET /account/orders` with `symbol`, `status=active`, `limit` and `skip` (`services/open_orders_source.py`). That
+  `active` includes orders that are filled in part, and that `skip` counts orders, is read from no document here. To be checked once,
+  with one open order of a bot and one that is filled in part: both have to be in the answer.
+- That a bot's orders come back with their client id in `userProvidedId`. An answer without that field is taken for no answer.
+- How the answer writes the pair in `market.symbol`. Capitals and separators do not matter, and an order whose market cannot be read
+  counts for the pair that was asked for. Only one that names two other assets is left out.
+- The stop record of a real bot over MQTT, from the first status after the stop to `stop_complete`. Here a stand-in sends it, with the
+  format of `upgrade/ENGINE_REFERENCE.md`; that the engine's reply takes that format is tested with its own class.
+
 ## Known weaknesses, written down and not fixed
+
+- API-3.2: only NonKYC can be asked for open orders. A bot with a controller on another exchange, or with one whose file does not name
+  `connector_name` and `trading_pair` (arbitrage, for example), is retired but never verified. The evidence names the reason.
+- API-3.2: the client id prefix is the one of the engine, so an order of another bot, or one that this API placed itself, counts as the
+  bot's when it is on the same account and pair. The retirement is then not verified although the bot left nothing open.
+- API-3.2: a bot that does not answer the status request before the stop is not verified, also when its record is clean afterwards: nothing
+  then ties the record to the run (`is_of_the_stop` in `services/stop_record_contract.py`). The retirement waits its full time for that.
+- API-3.2: a step of the shutdown that failed keeps `stop_complete` false until another stop tries it again. The retirement sends one stop, waits
+  `RETIREMENT_QUIESCENCE_TIMEOUT_S`, and goes on unverified as before (`BotsOrchestrator._await_strategy_quiescence`). The evidence has
+  the problems that the record named.
+- API-3.2: the list `unavailable_fees` of a booking (a fee that the engine had to estimate) is not read. Such a booking counts as done.
+- API-3.2: a question to the exchange that fails leaves the run unverified, also when the next one is answered. That is the rule of API-2.1
+  for every read (`RETIREMENT_FAILURES` in `database/repositories/bot_run_repository.py`).
+- API-3.2: an archive is a copy that is read back, so it needs the space of the instance folder a second time until the folder is deleted. When
+  the API is ended in the middle, `bots/archived/.<name>.partial` or `bots/instances/.<name>.archived` can stay. The first is not an
+  archive and the next attempt replaces it; the second is the rest of a folder whose archive is complete.
 
 - The rate limiter (`main.py`, `_ORDER_COUNTERS`) counts a new executor as placing an order, but the stop of one
   (`POST /executors/{executor_id}/stop`) as an ordinary request, 120 a minute, although it cancels what the executor has open. It also
@@ -190,7 +233,7 @@ rehearsal in the Linux image has run them.
 - An order that completed after a lost fill keeps its status until something asks the exchange again.
   `UnifiedConnectorService._sync_orders_to_database` only looks at the orders the connector still tracks; for one that it has let go,
   that is the reconciliation at the next start, also when the first status poll of that start retires the order again. It settles the
-  status, not the missing fill. Until then the order counts as active, so a retirement of its account is not confirmed. A connector
+  status, not the missing fill. Until then the order counts as active in the API's own table. A connector
   that is created later, for example after a change of its keys, is not reconciled before the next start.
 - `OrderRepository.update_order_fill` derives the status from the amounts. A partial fill that is recorded after the cancellation of
   its order (`OrdersRecorder._handle_order_cancelled` does not wait for fills) turns CANCELLED into PARTIALLY_FILLED. The amounts are
@@ -219,7 +262,9 @@ rehearsal in the Linux image has run them.
   retired by its route, nor can one on Docker Desktop when that reports the host path in another form. The refusal touches nothing.
 - A container that is started again with Docker itself between the bot's confirmation of the stop and its exit: the exit of the new
   process is taken for that of the confirmed one (`BotsOrchestrator.stop_and_archive_bot`, steps 3 to 5). The API refuses such a start
-  while the retirement runs, and a start after the exit is noticed. The rest belongs to the confirmation of the stop (API-3).
+  while the retirement runs, and a start after the exit is noticed. API-3.2 does not change this: the stop record is read before the
+  container is stopped, and nothing ties the exit to the process that sent it. A start while the archive is being read back is
+  noticed when the bot changes a file before the comparison; after that the folder is deleted and only the container stays.
 - A deployment whose container cannot be started, or that has no configuration password, answers `success: false` after the instance has
   got its name (`DockerService._run_instance_container`). The folder is complete, but no container runs on it, and it stays under
   `bots/instances` with the script config of the route. The same folder stays when Docker does not answer the start and the bot does
@@ -249,6 +294,7 @@ rehearsal in the Linux image has run them.
   lock file names it. The image of the owner's stack comes from `scripts/build_image.sh` only.
 - `scripts/set_engine.sh` runs uv in an image that is named by its tag, not by a digest. What it writes is checked for the engine
   only; the versions of the other packages are printed for the owner to read before the commit.
-- `POST /docker/remove-container` (`routers/docker.py`, `remove_container`) removes the container before it archives. When the archive
-  fails, the instance folder stays, but the container's own log is gone. The retirement keeps the container in that case; its
-  bot has exited and left the active list, so the retirement cannot be repeated by its route, and this route is what is left.
+- `POST /docker/remove-container` (`routers/docker.py`, `remove_container`) does not look whether the container runs. It archives the folder
+  and then asks Docker to remove the container, which Docker refuses for one that runs. The bot then goes on without its folder. Since
+  API-3.2 a failed archive keeps the container. This route is what is left after a retirement whose archive failed: the bot has
+  exited and left the active list, so the retirement cannot be repeated by its own route.

@@ -1,3 +1,4 @@
+import asyncio
 import os
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -218,23 +219,24 @@ async def remove_container(
     """
     instance_dir = _require_api_managed_container(container_name)
 
+    try:
+        # Archive the data. The archiver reads the archive back; without a complete one the
+        # container and the folder stay.
+        if archive_locally:
+            await asyncio.to_thread(bot_archiver.archive_locally, container_name, instance_dir)
+        else:
+            await asyncio.to_thread(
+                bot_archiver.archive_and_upload, container_name, instance_dir, bucket_name=s3_bucket)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
     # Remove the container
     # Deliberately not mapped to a status code the way stop/start are: this route also
     # archives, and a container that is already gone is a bot whose data still needs
     # archiving -- a removal that finds nothing to remove has reached the end state the
     # caller asked for. The response carries `success` for a caller that wants to know
     # which of the two happened.
-    response = docker_service.remove_container(container_name)
-    try:
-        # Archive the data
-        if archive_locally:
-            bot_archiver.archive_locally(container_name, instance_dir)
-        else:
-            bot_archiver.archive_and_upload(container_name, instance_dir, bucket_name=s3_bucket)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-    return response
+    return docker_service.remove_container(container_name)
 
 
 @router.post("/stop-container/{container_name}")
