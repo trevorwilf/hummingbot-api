@@ -252,6 +252,9 @@ rehearsal in the Linux image has run them.
 
 ## Known weaknesses, written down and not fixed
 
+- Two bots, one named X and one named `hummingbot-X`, and somebody has replaced a folder of X by hand: a request to stop X then finds no bot of this name that is sound, and takes `hummingbot-X`. Do not use both names.
+- If the newest run of a bot is deleted through the API, its purse snapshot loses the number of the run (`ON DELETE SET NULL`), and the page shows the snapshot of the run before as the newest. Do not delete runs.
+- `run_tracking`: if the row of a deployment in `bot_runs` cannot be written, the deployment still counts as successful. After each deployment, look whether the run is listed.
 - Two commands at the same time, while the API loads a connector (at its start, or since 2026-12-24 when it asks the exchange about a stopped bot): if the keys of that account are replaced in those seconds, the API goes on with the old
   keys until its next start, and a later bot with the new keys could be called verified after a question to the old account. If the account is deleted in those seconds, the connector stays until the API ends. Do not change keys or accounts
   while a bot is being stopped, and start the API again after a change of keys.

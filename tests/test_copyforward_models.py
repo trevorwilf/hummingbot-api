@@ -300,3 +300,22 @@ class TestBackwardCompat:
         d = m.model_dump()
         assert "resume_mode" in d
         assert d["resume_mode"] == "off"
+
+
+# ---------------------------------------------------------------------------
+# The name of the container
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("model, make", [(V2ControllerDeployment, make_ctrl), (V2ScriptDeployment, make_script)])
+class TestDeploymentName:
+    """The API adds 30 characters to it, and the whole becomes the name of a container. A name that Docker or its policy
+    refuses has to be refused before the first file is written."""
+
+    @pytest.mark.parametrize("name", ["A", "9-LADDER_V1", "L" * 150])
+    def test_a_name_that_a_container_can_have(self, model, make, name):
+        assert model(**make(instance_name=name)).instance_name == name
+
+    @pytest.mark.parametrize("name", ["_ladder", "-ladder", "L" * 151, "", "a.b", "a/b"])
+    def test_a_name_that_no_container_can_have(self, model, make, name):
+        with pytest.raises(ValidationError, match="instance_name"):
+            model(**make(instance_name=name))

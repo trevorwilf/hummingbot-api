@@ -18,6 +18,19 @@ def _validate_safe_name(name: str, label: str) -> str:
     return name
 
 
+# The name that a bot is deployed under. The API adds 30 characters to it. The whole is the name of a container, which begins
+# with a letter or a digit, and of folders and files. The Docker policy of the stack takes up to 200 characters.
+DEPLOYMENT_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,149}")
+
+
+def _validate_deployment_name(name: str) -> str:
+    """Refuse a name that no container can have, before any file is written for it."""
+    _validate_safe_name(name, "instance_name")
+    if not DEPLOYMENT_NAME_PATTERN.fullmatch(name):
+        raise ValueError("Invalid instance_name: it must begin with a letter or a number and have at most 150 characters.")
+    return name
+
+
 def validate_safe_config_name(name: str, label: str) -> str:
     """Validate a config file name, ignoring an optional .yml extension before checking the base name."""
     base_name = name[:-4] if name.endswith(".yml") else name
@@ -183,7 +196,7 @@ class V2ScriptDeployment(BaseModel):
     @field_validator("instance_name")
     @classmethod
     def _validate_instance_name(cls, v: str) -> str:
-        return _validate_safe_name(v, "instance_name")
+        return _validate_deployment_name(v)
 
     @field_validator("credentials_profile")
     @classmethod
@@ -265,7 +278,7 @@ class V2ControllerDeployment(BaseModel):
     @field_validator("instance_name")
     @classmethod
     def _validate_instance_name(cls, v: str) -> str:
-        return _validate_safe_name(v, "instance_name")
+        return _validate_deployment_name(v)
 
     @field_validator("credentials_profile")
     @classmethod
