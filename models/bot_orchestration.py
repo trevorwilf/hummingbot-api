@@ -35,6 +35,8 @@ def validate_safe_config_name(name: str, label: str) -> str:
     """Validate a config file name, ignoring an optional .yml extension before checking the base name."""
     base_name = name[:-4] if name.endswith(".yml") else name
     _validate_safe_name(base_name, label)
+    if len(base_name) > 200:  # the engine makes the names of its log files of it, and these have to fit too
+        raise ValueError(f"Invalid {label}: at most 200 characters are allowed.")
     return name
 
 

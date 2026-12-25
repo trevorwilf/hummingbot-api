@@ -315,6 +315,12 @@ class TestDeploymentName:
     def test_a_name_that_a_container_can_have(self, model, make, name):
         assert model(**make(instance_name=name)).instance_name == name
 
+    def test_a_script_config_whose_log_files_could_not_be_named(self, model, make):
+        if model is V2ScriptDeployment:
+            assert model(**make(script_config="s" * 200 + ".yml")).script_config == "s" * 200 + ".yml"
+            with pytest.raises(ValidationError, match="script_config"):
+                model(**make(script_config="s" * 201 + ".yml"))
+
     @pytest.mark.parametrize("name", ["_ladder", "-ladder", "L" * 151, "", "a.b", "a/b"])
     def test_a_name_that_no_container_can_have(self, model, make, name):
         with pytest.raises(ValidationError, match="instance_name"):
