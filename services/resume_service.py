@@ -128,6 +128,9 @@ class ResumeAbortReason(str, Enum):
     # source that lost its journal is a data-loss event, not a fresh first run —
     # resuming would silently drop inception accounting, so it aborts.
     PURSE_MISSING = "PURSE_MISSING"
+    # API-3.3: a purse journal does not have the SHA-256 that it had when its bot was retired, or its copy
+    # does not have the one of the source. The totals inside it can change without its sequence number.
+    PURSE_CHANGED = "PURSE_CHANGED"
     # API-2.2: refusals of every deployment, with or without a resume. The bot would start without a
     # controller that its script names: the entry is not one safe file name, the file does not exist,
     # or the script configuration that names the controllers cannot be read.
@@ -1356,7 +1359,9 @@ RANGE_LADDER_CONTROLLER_NAME = "range_inventory_ladder"
 # only on these). ``absolute_skipped`` is an audit marker, never copied.
 # ``purse`` (hbpurseapi P1, F14) is the controller-owned money journal, carried
 # forward byte-exact alongside its ledger.
-_COPYABLE_KINDS = frozenset({"ledger", "owner", "sqlite", "sqlite_journal", "extra", "purse"})
+_COPYABLE_KINDS = frozenset(
+    {"ledger", "owner", "sqlite", "sqlite_journal", "sqlite_wal", "sqlite_shm", "extra", "purse"}
+)
 
 # Never copied, regardless of source (§6): session-stamped diagnostics, atomic-
 # write remnants, logs. Matched by ``fnmatch`` against the file *name*. The
@@ -1387,14 +1392,17 @@ class CopyItem:
         controller_id: The owning controller id, or ``None`` for instance-level
             files (sqlite, extra paths).
         kind: One of ``ledger`` / ``owner`` / ``sqlite`` / ``sqlite_journal`` /
-            ``extra`` / ``purse`` (copyable), or ``absolute_skipped`` (audit
-            marker).
+            ``sqlite_wal`` / ``sqlite_shm`` / ``extra`` / ``purse`` (copyable), or
+            ``absolute_skipped`` (audit marker).
+        sha256: What the copy must have (API-3.3). Only set for a ``purse``: the hash
+            of the source as it was validated.
     """
 
     src: Path
     dst: Optional[Path]
     controller_id: Optional[str]
     kind: str
+    sha256: Optional[str] = None
 
     @property
     def copyable(self) -> bool:
@@ -1417,8 +1425,9 @@ class CopyPlan:
         purse_decisions: hbpurseapi P1 (F14) — one entry per range-ladder
             controller whose purse journal was considered: ``{"controller_id",
             "kind": "purse", "decision": "copied" | "bootstrap_pending",
-            "purse_name", "sha256"?}``. A ``copied`` purse also rides ``items`` as
-            a copyable file; ``bootstrap_pending`` records that no journal was
+            "purse_name", "sha256"?, "retired_sha256"?}``. The last one is there when
+            the retirement stored a hash, which is then the same (API-3.3). A
+            ``copied`` purse also rides ``items`` as a copyable file; ``bootstrap_pending`` records that no journal was
             carried (with a structured warning). An INVALID purse or a
             marker-declared-but-absent purse never reaches here — it aborts.
         orphan_notes: hbpurseapi P1 (F14) — one entry per source ``*.json`` /
@@ -1566,6 +1575,48 @@ def _record_skipped_not_flagged(
         source_instance=source.instance_name,
         ledger_present=present,
     )
+    if present:
+        _warn_orders_of_ledger_left_behind(source.data_dir / ledger_name, controller_id, ledger_name, plan)
+
+
+_ORDER_AMOUNTS = ("filled_base", "filled_quote", "booked_base", "booked_quote", "booked_fees")
+
+
+def _warn_orders_left_open(state, controller_id: str, ledger_name: str, plan: CopyPlan) -> None:
+    """API-3.3: show each order that the old bot could not resolve when it stopped (``unresolved_orders`` in the
+    ladder's state file). It does not block the resume. The engine does not check this field when it loads the
+    file, so an entry of another form is shown as it is."""
+    orders = state.get("unresolved_orders") if isinstance(state, dict) else None
+    if not orders:
+        return
+    # json.loads reads NaN, but a response cannot carry it. It becomes a text.
+    pair, orders = json.loads(json.dumps([state.get("trading_pair"), orders]), parse_constant=str)
+    for order in orders if isinstance(orders, list) else [orders]:
+        if isinstance(order, dict):
+            amounts = ", ".join(f"{name} {order.get(name, 'unknown')}" for name in _ORDER_AMOUNTS)
+            what = f"order '{order.get('order_id')}' on '{order.get('connector')}' ({pair}): {amounts}"
+        else:
+            what = f"an entry for {pair} that cannot be read: {order!r}"
+        plan._warn_structured(
+            "ORDER_LEFT_OPEN",
+            f"Controller '{controller_id}': the old bot stopped with an order that could still be open, {what}. What "
+            f"it has filled after that is not in the ledger '{ledger_name}'. Look for it on the exchange.",
+            controller_id=controller_id,
+            ledger_name=ledger_name,
+            trading_pair=pair,
+            order=order,
+        )
+
+
+def _warn_orders_of_ledger_left_behind(path: Path, controller_id: str, ledger_name: str, plan: CopyPlan) -> None:
+    """The same for a ledger that is not copied. Nobody else reads that file, so one that cannot be read is logged
+    and stops nothing."""
+    try:
+        state = json.loads(path.read_bytes())
+    except (OSError, ValueError, RecursionError) as exc:
+        logger.warning("Ledger '%s' cannot be read, so it is not known whether it names an open order: %s", path, exc)
+        return
+    _warn_orders_left_open(state, controller_id, ledger_name, plan)
 
 
 _DB_ENGINE_SQLITE = "sqlite"
@@ -1955,6 +2006,22 @@ def _state_declares_purse(state_payload) -> bool:
     return isinstance(state_payload, dict) and state_payload.get("purse_initialized") is True
 
 
+def _retired_purse_sha256(evidence: Optional[dict], controller_id: str, purse_name: str) -> Optional[str]:
+    """The SHA-256 that a purse journal had when its bot was retired (API-3.3), or None if none is stored.
+
+    The archive has the hash of every file below ``data/`` (API-3.2). A retirement whose archive failed has
+    only the one of the harvest, which counts for nothing when the container ran again after it
+    (``earlier_exit``)."""
+    evidence = evidence or {}
+    archived = (evidence.get("archive") or {}).get("sha256") or {}
+    stored = archived.get(f"data/{Path(purse_name).as_posix()}")
+    if stored is None and "earlier_exit" not in evidence:
+        for snapshot in evidence.get("purse_snapshots") or []:
+            if snapshot.get("controller_id") == controller_id:
+                stored = snapshot.get("sha256")
+    return stored
+
+
 def _plan_purse(
     controller_id: str,
     ledger_name: str,
@@ -1965,18 +2032,22 @@ def _plan_purse(
     new_data_dir: Path,
     plan: CopyPlan,
     config: dict,
+    retirement_evidence: Optional[dict],
 ) -> None:
     """Plan the purse journal for one range-ladder controller; mutate ``plan``.
 
-    All four cases fail CLOSED (PINNED contract v1 / required change #3):
+    All five cases fail CLOSED (PINNED contract v1 / required change #3):
 
     * purse PRESENT + envelope-valid -> copy it byte-exact (kind ``purse``),
       record a ``copied`` manifest entry with sha256.
     * purse PRESENT + INVALID -> ABORT (``PURSE_INVALID``): never copy a doubtful
       money journal, the same posture as an invalid ledger.
-    * purse ABSENT + the state file declares ``purse_initialized: true`` -> ABORT
-      (``PURSE_MISSING``): a post-bootstrap source that lost its journal is a
-      data-loss event, not a first run.
+    * purse PRESENT, but not the one that the retirement of the bot recorded ->
+      ABORT (``PURSE_CHANGED``, API-3.3). ``resume_accept_ungraceful`` does not
+      change that: it accepts how the bot stopped, not another journal.
+    * purse ABSENT + the state file declares ``purse_initialized: true``, or the
+      retirement recorded one -> ABORT (``PURSE_MISSING``): a post-bootstrap
+      source that lost its journal is a data-loss event, not a first run.
     * purse ABSENT + no marker -> allowed (pre-purse source / first migration):
       record ``bootstrap_pending`` and a STRUCTURED warning (F12 — the operator
       must see that no inception accounting is carried).
@@ -1996,28 +2067,43 @@ def _plan_purse(
     _assert_contained(src_purse, source.data_dir, "source purse path", controller_id)
     _assert_contained(dst_purse, new_data_dir, "purse destination", controller_id)
 
+    retired_sha256 = _retired_purse_sha256(retirement_evidence, controller_id, purse_name)
+
     if src_purse.exists():
         sha256 = _validate_purse(src_purse, controller_id, config)  # PURSE_INVALID on failure
+        if retired_sha256 not in (None, sha256):
+            raise ResumeError(
+                ResumeAbortReason.PURSE_CHANGED,
+                f"Controller '{controller_id}': the purse journal '{src_purse}' is not the one that was "
+                f"recorded when its bot was retired (SHA-256 {sha256} now, {retired_sha256} then). It was "
+                f"changed after the retirement, or the bot ran again. Refusing to deploy: put the recorded "
+                f"journal back, or retire the bot again if it ran again.",
+            )
         plan.items.append(
-            CopyItem(src=src_purse, dst=dst_purse, controller_id=controller_id, kind="purse")
+            CopyItem(src=src_purse, dst=dst_purse, controller_id=controller_id, kind="purse", sha256=sha256)
         )
-        plan.purse_decisions.append(
-            {
-                "controller_id": controller_id,
-                "kind": "purse",
-                "decision": "copied",
-                "purse_name": purse_name,
-                "sha256": sha256,
-            }
-        )
+        decision = {
+            "controller_id": controller_id,
+            "kind": "purse",
+            "decision": "copied",
+            "purse_name": purse_name,
+            "sha256": sha256,
+        }
+        if retired_sha256 is not None:
+            decision["retired_sha256"] = retired_sha256
+        plan.purse_decisions.append(decision)
         return
 
     # Purse ABSENT.
-    if ledger_present and _state_declares_purse(state_payload):
+    declared = ledger_present and _state_declares_purse(state_payload)
+    if declared or retired_sha256 is not None:
+        evidence = (
+            f"its state file '{src_ledger.name}' declares 'purse_initialized: true'" if declared
+            else "its bot had a purse journal when it was retired"
+        )
         raise ResumeError(
             ResumeAbortReason.PURSE_MISSING,
-            f"Controller '{controller_id}': its state file '{src_ledger.name}' declares "
-            f"'purse_initialized: true', but the purse journal '{purse_name}' is absent from "
+            f"Controller '{controller_id}': {evidence}, but the purse journal '{purse_name}' is absent from "
             f"source '{source.data_dir}'. A post-bootstrap source that lost its money journal "
             f"is a DATA-LOSS event, not a fresh first run — resuming would silently drop this "
             f"controller's inception accounting. Refusing to deploy (hbpurseapi P1, fail-closed). "
@@ -2053,6 +2139,7 @@ def _plan_controller(
     new_data_dir: Path,
     plan: CopyPlan,
     allow_absolute_state_file_name: bool = False,
+    retirement_evidence: Optional[dict] = None,
 ) -> Optional[str]:
     """Plan the copy for one range-ladder controller; mutate ``plan`` in place.
 
@@ -2076,6 +2163,7 @@ def _plan_controller(
             Rescues ABSOLUTE names ONLY (they take the old skip path, with a
             structured warning in the response) — never traversal, never
             drive-/root-relative forms.
+        retirement_evidence: See :func:`compute_copy_plan`.
 
     Returns:
         The expected ledger *filename* handled for this controller (so the
@@ -2165,7 +2253,8 @@ def _plan_controller(
         # Purse (F14): with no state file there is no marker, so an absent purse is
         # a legitimate bootstrap and a present-but-stray purse still validates/copies.
         _plan_purse(
-            controller_id, ledger_name, src_ledger, False, None, source, new_data_dir, plan, config
+            controller_id, ledger_name, src_ledger, False, None, source, new_data_dir, plan, config,
+            retirement_evidence,
         )
         return ledger_name
 
@@ -2223,12 +2312,14 @@ def _plan_controller(
         CopyItem(src=src_ledger, dst=new_data_dir / ledger_name, controller_id=controller_id, kind="ledger")
     )
     plan.decisions[controller_id] = "copied"
+    _warn_orders_left_open(state_payload, controller_id, ledger_name, plan)
 
     # Purse (F14): carry the money journal forward alongside the state file, all
-    # branches fail-closed (copy valid / abort invalid / abort marker-but-missing /
-    # bootstrap_pending when legitimately absent).
+    # branches fail-closed (copy valid / abort invalid or changed / abort
+    # marker-but-missing / bootstrap_pending when legitimately absent).
     _plan_purse(
-        controller_id, ledger_name, src_ledger, True, state_payload, source, new_data_dir, plan, config
+        controller_id, ledger_name, src_ledger, True, state_payload, source, new_data_dir, plan, config,
+        retirement_evidence,
     )
     return ledger_name
 
@@ -2305,6 +2396,10 @@ def _scan_orphan_source_ledgers(source: "ResolvedSource", deployed_ids: set, han
         if orphan_id in deployed_ids:
             # The controller IS deployed, just under a different (custom) name or as
             # a stale default-named twin: its real ledger was already handled.
+            if plan.decisions.get(orphan_id) == "fresh_seed":
+                # API-3.3: not handled, the source has no ledger of the new name. So
+                # this is the last one that the old bot wrote for the controller.
+                _warn_orders_of_ledger_left_behind(json_path, orphan_id, name, plan)
             continue
         plan.decisions.setdefault(orphan_id, "skipped")
         logger.info(
@@ -2312,52 +2407,111 @@ def _scan_orphan_source_ledgers(source: "ResolvedSource", deployed_ids: set, han
             name,
             orphan_id,
         )
+        _warn_orders_of_ledger_left_behind(json_path, orphan_id, name, plan)
 
 
-def _plan_sqlite(source: "ResolvedSource", new_data_dir: Path, plan: CopyPlan) -> None:
-    """Add ``*.sqlite`` (+ ``-journal`` sidecars) from source ``data/`` for
-    sqlite deployments only (§6.3). Postgres deployments add nothing here."""
+_SQLITE_KINDS = {
+    ".sqlite": "sqlite",
+    ".sqlite-journal": "sqlite_journal",
+    ".sqlite-wal": "sqlite_wal",
+    ".sqlite-shm": "sqlite_shm",
+}
+# What SQLite puts next to a database, by the ending that it adds to the name of the file.
+_SQLITE_COMPANIONS = ("-journal", "-wal", "-shm")
+
+
+def _check_wal(path: Path, name: str, plan: CopyPlan, accept_ungraceful: bool) -> None:
+    """SQLite empties or removes the ``-wal`` file when the database is closed. One that
+    holds something was not closed properly (API-3.3): ``UNGRACEFUL_SOURCE``, unless
+    the caller accepts such a source. ``name`` is the file's path in the source ``data/``."""
+    if path.stat().st_size == 0:
+        return
+    message = f"'{path}' is not empty, so its SQLite database was not closed properly."
+    if not accept_ungraceful:
+        raise ResumeError(
+            ResumeAbortReason.UNGRACEFUL_SOURCE,
+            f"{message} Refusing to resume. Set resume_accept_ungraceful=True to copy the database "
+            f"together with this file.",
+        )
+    if any(w["code"] == "SQLITE_NOT_CLOSED" and w["file"] == name for w in plan.structured_warnings):
+        return  # an extra path that names a database of the bot
+    plan._warn_structured(
+        "SQLITE_NOT_CLOSED",
+        f"{message} It is copied with the database because resume_accept_ungraceful is set.",
+        file=name,
+    )
+
+
+def _plan_sqlite(
+    source: "ResolvedSource", new_data_dir: Path, plan: CopyPlan, accept_ungraceful: bool
+) -> None:
+    """Add ``*.sqlite`` with its companions (``-journal``, ``-wal``, ``-shm``) from
+    source ``data/`` for sqlite deployments only (§6.3). Postgres deployments add
+    nothing here. A database that was not closed: :func:`_check_wal`."""
     if not source.data_dir.is_dir():
         return
     for path in sorted(source.data_dir.iterdir()):
         if not path.is_file() or _is_excluded(path.name):
             continue
-        if path.name.endswith(".sqlite"):
-            plan.items.append(CopyItem(src=path, dst=new_data_dir / path.name, controller_id=None, kind="sqlite"))
-        elif path.name.endswith(".sqlite-journal"):
-            plan.items.append(
-                CopyItem(src=path, dst=new_data_dir / path.name, controller_id=None, kind="sqlite_journal")
-            )
+        kind = next((kind for suffix, kind in _SQLITE_KINDS.items() if path.name.endswith(suffix)), None)
+        if kind is None:
+            continue
+        if kind == "sqlite_wal":
+            _check_wal(path, path.name, plan, accept_ungraceful)
+        plan.items.append(CopyItem(src=path, dst=new_data_dir / path.name, controller_id=None, kind=kind))
 
 
-def _plan_extra_paths(deployment, source: "ResolvedSource", new_data_dir: Path, plan: CopyPlan) -> None:
+def _plan_extra_paths(
+    deployment, source: "ResolvedSource", new_data_dir: Path, plan: CopyPlan, accept_ungraceful: bool
+) -> None:
     """Add ``resume_extra_paths`` after a symlink-safe containment check (§6.4).
 
     Each must resolve (``Path.resolve()``) to a location WITHIN the source
     ``data/`` — else ``EXTRA_PATH_ESCAPE`` (covers a symlink pointing outside);
     and it must exist — else ``EXTRA_PATH_MISSING``.
+
+    An SQLite database goes over as in :func:`_plan_sqlite` (API-3.3): with its
+    companions, and not when it was not closed. A folder has the companions in it.
     """
     extra_paths = getattr(deployment, "resume_extra_paths", None) or []
     if not extra_paths:
         return
     data_root = source.data_dir.resolve()
-    for rel in extra_paths:
-        candidate = (source.data_dir / rel)
-        resolved = candidate.resolve()
+
+    def resolve_contained(path: Path, rel) -> Path:
+        resolved = path.resolve()
         if not resolved.is_relative_to(data_root):
             raise ResumeError(
                 ResumeAbortReason.EXTRA_PATH_ESCAPE,
                 f"resume_extra_paths entry '{rel}' resolves to '{resolved}', outside source data/ "
                 f"'{data_root}' — containment violation, failing closed.",
             )
+        return resolved
+
+    for rel in extra_paths:
+        resolved = resolve_contained(source.data_dir / rel, rel)
         if not resolved.exists():
             raise ResumeError(
                 ResumeAbortReason.EXTRA_PATH_MISSING,
                 f"resume_extra_paths entry '{rel}' does not exist under source data/ '{data_root}'.",
             )
-        plan.items.append(
-            CopyItem(src=resolved, dst=new_data_dir / rel, controller_id=None, kind="extra")
-        )
+        dst = new_data_dir / rel
+        plan.items.append(CopyItem(src=resolved, dst=dst, controller_id=None, kind="extra"))
+        if resolved.is_dir():
+            files = sorted(path for path in resolved.rglob("*-wal") if path.is_file())
+        else:
+            files = [resolved]
+            for suffix in _SQLITE_COMPANIONS:
+                companion = resolved.with_name(resolved.name + suffix)
+                if companion.is_file():
+                    companion = resolve_contained(companion, rel)
+                    plan.items.append(
+                        CopyItem(src=companion, dst=dst.with_name(dst.name + suffix), controller_id=None, kind="extra")
+                    )
+                    files.append(companion)
+        for path in files:
+            if path.name.endswith("-wal"):
+                _check_wal(path, path.relative_to(data_root).as_posix(), plan, accept_ungraceful)
 
 
 # ---------------------------------------------------------------------------
@@ -2370,6 +2524,7 @@ def compute_copy_plan(
     deployment,
     *,
     flagged_config_names: "Optional[set]" = None,
+    retirement_evidence: Optional[dict] = None,
 ) -> CopyPlan:
     """Compute the config-derived copy set for a resume (design §6).
 
@@ -2382,7 +2537,8 @@ def compute_copy_plan(
         new_instance_dir: The new instance's root dir (its ``conf/`` is already
             staged; its ``data/`` is where files will land).
         source: The :class:`ResolvedSource` from :func:`resolve_source` (P2).
-        deployment: The deploy model (reads ``resume_extra_paths`` and the
+        deployment: The deploy model (reads ``resume_extra_paths``,
+            ``resume_accept_ungraceful`` for a database that was not closed, and the
             CONTRACT C1 opt-out ``allow_absolute_state_file_name``).
         flagged_config_names: For a FLAG-DRIVEN resume (§5), the set of staged
             controller YAML filenames that carried ``resume_mode: latest``. A
@@ -2391,6 +2547,9 @@ def compute_copy_plan(
             ``skipped_not_flagged`` with a structured warning. ``None`` (the
             request-level default) copies every staged controller exactly as
             today — zero regression on the ``explicit``/``latest`` paths.
+        retirement_evidence: What the retirement of the source recorded, from the
+            :class:`GuardReport` (API-3.3). A purse journal is compared with the
+            hash in it. ``None``: nothing is known of a retirement.
 
     Returns:
         A :class:`CopyPlan` (items, per-controller decisions, warnings).
@@ -2398,7 +2557,9 @@ def compute_copy_plan(
     Raises:
         ResumeError: fail-closed on ``LEDGER_INVALID`` / ``OWNER_MISMATCH`` /
             ``STATE_FILE_PATH_INVALID`` / ``CONTROLLER_ID_INVALID`` /
-            ``EXTRA_PATH_ESCAPE`` / ``EXTRA_PATH_MISSING`` (§11).
+            ``PURSE_INVALID`` / ``PURSE_MISSING`` / ``PURSE_CHANGED`` /
+            ``UNGRACEFUL_SOURCE`` / ``EXTRA_PATH_ESCAPE`` / ``EXTRA_PATH_MISSING``
+            (§11).
     """
     new_instance_dir = Path(new_instance_dir)
     new_data_dir = new_instance_dir / "data"
@@ -2430,7 +2591,9 @@ def compute_copy_plan(
         if flagged_config_names is not None and config_name not in flagged_config_names:
             _record_skipped_not_flagged(config, controller_id, source, plan)
             continue
-        handled = _plan_controller(config, controller_id, source, new_data_dir, plan, allow_absolute)
+        handled = _plan_controller(
+            config, controller_id, source, new_data_dir, plan, allow_absolute, retirement_evidence
+        )
         if handled:
             handled_names.add(handled)
             handled_names.add(f"{handled}.owner")
@@ -2443,11 +2606,12 @@ def compute_copy_plan(
     _scan_orphan_source_ledgers(source, deployed_ids, handled_names, plan)
 
     # SQLite half — only for sqlite deployments.
+    accept_ungraceful = bool(getattr(deployment, "resume_accept_ungraceful", False))
     if _is_sqlite_deployment(new_instance_dir):
-        _plan_sqlite(source, new_data_dir, plan)
+        _plan_sqlite(source, new_data_dir, plan, accept_ungraceful)
 
     # resume_extra_paths (containment-validated within source data/).
-    _plan_extra_paths(deployment, source, new_data_dir, plan)
+    _plan_extra_paths(deployment, source, new_data_dir, plan, accept_ungraceful)
 
     logger.info(
         "Copy plan for '%s' from '%s': %d file(s) to copy, decisions=%s, %d warning(s).",
@@ -2526,10 +2690,14 @@ class GuardReport:
         checks: Per-guard results, in evaluation order.
         warnings: Loud, operator-facing warnings (e.g. an accepted ungraceful
             source). Also emitted at WARNING level.
+        retirement_evidence: What the retirement of the source recorded, from the
+            same read of its run as the last guard (API-3.3). The copy plan compares
+            the purse journals with it. Not part of the manifest.
     """
 
     checks: List[GuardCheck] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+    retirement_evidence: Optional[dict] = None
 
     @property
     def passed(self) -> bool:
@@ -2797,6 +2965,7 @@ async def _guard_ungraceful_source(
         stopped_at = getattr(run, "stopped_at", None)
         retirement = getattr(run, "retirement_status", None)
         evidence = _parse_retirement_evidence(getattr(run, "retirement_evidence", None))
+        report.retirement_evidence = evidence
         evidence_gaps = missing_retirement_evidence(evidence) if evidence is not None else None
         graceful = (
             status == _GRACEFUL_RUN_STATUS
@@ -3042,7 +3211,8 @@ def _execute_copy_plan(plan: CopyPlan, new_data_dir: Path) -> List[dict]:
     a containment guard mirroring ``docker_service._ensure_contained``: every
     destination must resolve within the new instance's ``data/``. Any I/O
     failure aborts fail-closed (``COPY_IO_ERROR``) so the container never
-    starts on a partial seed.
+    starts on a partial seed. So does a purse journal that did not arrive as it
+    was validated (``PURSE_CHANGED``).
 
     Returns the manifest ``files`` entries ({name, size, sha256}) for every
     file that landed in ``data/``.
@@ -3074,6 +3244,21 @@ def _execute_copy_plan(plan: CopyPlan, new_data_dir: Path) -> List[dict]:
                 ResumeAbortReason.COPY_IO_ERROR,
                 f"I/O error copying '{src}' -> '{dst}': {exc}. Aborting before "
                 f"container start (no half-seeded run).",
+            )
+
+    # API-3.3. After all copies: an extra path can lead to the same file.
+    for item in plan.files_to_copy:
+        if item.sha256 is None:
+            continue
+        try:
+            copied_sha256 = hashlib.sha256(Path(item.dst).read_bytes()).hexdigest()
+        except OSError as exc:
+            raise ResumeError(ResumeAbortReason.COPY_IO_ERROR, f"The copy '{item.dst}' cannot be read back: {exc}.")
+        if copied_sha256 != item.sha256:
+            raise ResumeError(
+                ResumeAbortReason.PURSE_CHANGED,
+                f"The purse journal '{item.src}' did not arrive as it was checked (SHA-256 {item.sha256} then, "
+                f"{copied_sha256} in the copy). Aborting before container start.",
             )
     return entries
 
@@ -3364,7 +3549,8 @@ async def _seed_from_source(
 
     # 2. Config-derived copy set (P3, §6). Flag-driven: only flagged controllers.
     plan = compute_copy_plan(
-        new_instance_dir, source, deployment, flagged_config_names=flagged_config_names
+        new_instance_dir, source, deployment, flagged_config_names=flagged_config_names,
+        retirement_evidence=guard_report.retirement_evidence,
     )
 
     # 3. Execute the copies, containment-guarded, fail-closed on I/O error.
@@ -3758,6 +3944,7 @@ async def preview_resume(
             plan = compute_copy_plan(
                 tmp_instance_dir, source, deployment,
                 flagged_config_names=flagged_config_names,
+                retirement_evidence=guard_report.retirement_evidence,
             )
             # CLA-M01: the same diff the deploy runs, against the same two
             # inputs — the source instance's live YAMLs and the staged templates

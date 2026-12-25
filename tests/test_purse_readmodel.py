@@ -672,13 +672,10 @@ class TestBotRunLineageFK:
 
 @pytest.fixture
 def asgi_main():
-    """The REAL main app (logfire stubbed, per test_migrations) so the purse router's
+    """The REAL main app so the purse router's
     REGISTRATION and AUTH wiring in main.py are actually exercised — the direct-handler
     tests in TestEndpoints cannot see an unregistered route, a wrong prefix, or a dropped
     ``Depends(auth_user)``. dependency_overrides are cleared after each test."""
-    import sys
-    from unittest.mock import MagicMock
-    sys.modules.setdefault("logfire", MagicMock())
     import main
     yield main
     main.app.dependency_overrides.clear()

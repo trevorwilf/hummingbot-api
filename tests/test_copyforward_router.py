@@ -10,35 +10,16 @@ Coverage:
   * 409 + reason on each ResumeAbortReason (parametrized)
   * 422 on bad models (FastAPI / Pydantic validation)
 
-NOTE: routers.bot_orchestration imports deps.py which imports
-``unified_connector_service`` which imports ``hummingbot.connector.gateway.gateway``
-— a module absent on this host. A MagicMock stub is installed in sys.modules
-at collection time (below) so that the router can be imported in test bodies.
-The stub is a no-op if the real module is already loaded.
-
 No real Docker, no DB, no network, no containers started.
 """
 
 import json
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import yaml
-
-# ---------------------------------------------------------------------------
-# Stub hummingbot.connector.gateway.gateway so that deps.py (which imports
-# UnifiedConnectorService which imports Gateway) can be imported in test
-# bodies.  The stub is installed once at module-level, before any test runs.
-# It is a no-op if the module is already present (i.e. if some other test has
-# already successfully loaded it).
-# ---------------------------------------------------------------------------
-_GATEWAY_MOD = "hummingbot.connector.gateway.gateway"
-if _GATEWAY_MOD not in sys.modules:
-    sys.modules[_GATEWAY_MOD] = MagicMock()  # type: ignore[assignment]
-
 
 # ---------------------------------------------------------------------------
 # Module-level imports that are SAFE (no hummingbot chain)

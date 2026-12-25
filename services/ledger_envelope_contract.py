@@ -10,7 +10,7 @@ The engine half is not ours to write — it already exists, and it is the SPEC t
 module mirrors. Every rule below is transcribed from
 ``hummingbot/controllers/market_making/range_inventory_ladder.py``:
 
-  * ``RangeInventoryLadder._validate_loaded_state``  :1962 — the load-time gate
+  * ``RangeInventoryLadderController._validate_loaded_state``  :1962 — the load-time gate
   * ``STATE_SCHEMA_VERSION = 10``                    :1385
   * ``SUPPORTED_STATE_SCHEMA_VERSIONS = {6..10}``    :1386
   * ``STATE_MAX_FUTURE_SKEW_SECONDS = 86400``        :1387
@@ -44,15 +44,15 @@ exactly what follows a bad rebuild, and mutable image tags (CDX-012, accepted
 out-of-scope) make the landing version unpredictable. That interaction is why
 this validator exists.
 
-Deliberate DIVERGENCES from the engine (both strictly stricter)
-----------------------------------------------------------------
-1. ``schema_version`` must be a real ``int``. The engine coerces
-   (``int(raw.get("schema_version"))``, :1995), so the engine would accept the
-   string ``"10"``. The engine's WRITER only ever emits an ``int`` (:2329) — so a
-   string here means the file was not written by the engine, and an envelope of
-   unknown provenance is uncertainty. Uncertainty is ``LEDGER_INVALID``, not a
-   coercion. Stricter than the engine is safe (a false abort costs a deploy);
-   looser is not (it costs the wallet).
+The same answer as the engine, in both directions (API-3.3)
+----------------------------------------------------------
+A ledger that the engine sets aside is refused here, and one that it accepts is
+not refused. ``tests/test_ledger_contract_with_engine.py`` runs the engine's own
+``_validate_loaded_state`` and this module over the same files and compares the
+answers. Two rules that are easy to get wrong:
+
+1. ``schema_version`` goes through ``int()``, as in the engine (:1995): ``"10"``
+   and ``10.0`` are accepted. This module used to refuse them.
 2. The ledger's internal ``controller_id`` is compared EXACTLY, never stripped.
    This is not an oversight — it is the whole point. The engine compares
    ``raw.get("controller_id") != self.config.id`` (:2013) against an id that C2
@@ -90,21 +90,15 @@ field yields an expected value, and every comparison runs:
 
 What this module deliberately does NOT check (honest limits)
 -------------------------------------------------------------
-The API cannot fully replicate the engine's gate, and pretending otherwise would
-be worse than the gap. This validator is NECESSARY, not SUFFICIENT: it proves a
-ledger is known-bad, never that it will load. It does not RUN the v9->v10
-migration (:2531-2545) — it cannot derive a missing ``owned_quote`` — nor touch
-anything requiring live exchange/wallet state. It DOES now validate those v10
-monetary fields when PRESENT (F7, :data:`OPTIONAL_MONETARY_LEDGER_FIELDS`) and the
-``booked_fill_progress`` map (CLA-M03), because both are cases the engine
-quarantines on and the old six-field mirror silently blessed. The other optional
-v10 keys the engine batch added (``purse_initialized``, ``reanchor_events``,
-``reanchor_offset_*``, ``init_unavailable_*``, ``last_flow_token`` …) are
-accept-and-ignored here: unknown-key tolerance is unchanged, so a widened engine
-that quarantines one of THEM is a known residual, not a claim this mirror covers
-it. The controller-owned PURSE journal is a wholly separate contract with its own
-version — see :mod:`services.purse_envelope_contract`; it does NOT ride this
-envelope and is not coupled to :data:`SUPPORTED_LEDGER_SCHEMA_VERSIONS` (F22).
+It mirrors the check that the engine makes when it loads the file, and nothing
+after that. It does not RUN the v9->v10 migration (:2531-2545) — it cannot derive
+a missing ``owned_quote`` — nor touch anything requiring live exchange/wallet
+state. Keys that the engine's check does not look at are accepted whatever they
+hold: ``unresolved_orders``, the orders that the old bot left open (HB-4.3), is
+one of them. ``resume_service`` shows those in the preview. The controller-owned
+PURSE journal is a wholly separate contract with its own version — see
+:mod:`services.purse_envelope_contract`; it does NOT ride this envelope and is
+not coupled to :data:`SUPPORTED_LEDGER_SCHEMA_VERSIONS` (F22).
 
 The clock is the caller's (:2049-2054)
 ---------------------------------------
@@ -122,13 +116,14 @@ Keeping this mirror in sync with the engine is a recorded, permanent obligation 
 listed in the batch's final report. The obligation is not just the version set: it
 now spans :data:`SUPPORTED_LEDGER_SCHEMA_VERSIONS`, :data:`ENGINE_IDENTITY_DEFAULTS`,
 :data:`NUMERIC_LEDGER_FIELDS`, the F7-widened :data:`OPTIONAL_MONETARY_LEDGER_FIELDS`,
-and the ``booked_fill_progress`` rules (CLA-M03) — every rule this module transcribes
+the ``booked_fill_progress`` rules (CLA-M03) and the optional fields of
+:func:`_check_optional_fields` — every rule this module transcribes
 from ``_validate_loaded_state``. The drift is asymmetric in both directions: a
 widened/relaxed engine that is not mirrored here costs a FALSE ABORT (a valid deploy
 refused — a lost deploy, recoverable); a NARROWED/stricter engine that is not mirrored
 here costs a WALLET RE-SEED (the API blesses a ledger the engine quarantines — the F7
-class of defect, unrecoverable accounting loss). The ``test_mirror_matches_engine_*``
-suite is what makes a broken sync loud instead of silent.
+class of defect, unrecoverable accounting loss). The tests with the installed engine
+(``tests/test_ledger_contract_with_engine.py``) make a broken sync loud instead of silent.
 """
 
 from dataclasses import dataclass
@@ -164,18 +159,6 @@ REQUIRED_LEDGER_KEYS = frozenset(
     }
 )
 
-# The identity/string fields the engine compares against its resolved config
-# (range_inventory_ladder.py:2005-2028). Order is the engine's.
-_STRING_LEDGER_FIELDS = (
-    "controller_name",
-    "controller_type",
-    "controller_id",
-    "connector_name",
-    "trading_pair",
-    "base_asset",
-    "quote_asset",
-)
-
 # Mirrors the numeric loop at range_inventory_ladder.py:2507-2521: each is parsed
 # with ``_safe_decimal`` (:167) and must be finite and non-negative (:2519). All
 # six are in :data:`REQUIRED_LEDGER_KEYS`, so by the time the numeric loop runs
@@ -206,6 +189,34 @@ OPTIONAL_MONETARY_LEDGER_FIELDS = (
     "owned_quote",
     "owned_base",
     "seed_value_quote",
+)
+
+# API-3.3 — the optional fields that the engine checks last. Absent or null is fine for all
+# of them. An amount must be finite and not negative, and an empty text counts as 0.
+OPTIONAL_AMOUNT_LEDGER_FIELDS = (
+    "reanchor_offset_quote",
+    "reanchor_offset_base",
+    "reanchor_cut_quote_cum",
+    "reanchor_cut_base_cum",
+    "init_unavailable_quote",
+    "init_unavailable_base",
+    "flow_arm_wallet_quote",
+    "flow_arm_wallet_base",
+    "carried_prune_drift_quote_cum",
+)
+# A time must also not lie in the future, and an empty text is refused.
+OPTIONAL_TIME_LEDGER_FIELDS = ("reanchor_offset_quote_ts", "reanchor_offset_base_ts", "flow_arm_ts")
+OPTIONAL_TOKEN_LEDGER_FIELDS = ("last_flow_token", "flow_arm_token")
+# The numbers of an entry of ``reanchor_events``. One that is there must be finite.
+REANCHOR_EVENT_NUMBERS = (
+    "ts",
+    "old_owned_quote",
+    "old_owned_base",
+    "new_owned_quote",
+    "new_owned_base",
+    "overclaim_quote",
+    "wallet_quote_total",
+    "wallet_base_total",
 )
 
 # The engine's RESOLVED config defaults for the identity fields, mirrored from
@@ -400,6 +411,49 @@ def _check_identity(
     return None
 
 
+def _check_optional_fields(payload: dict, now: Decimal) -> None:
+    """The optional fields that the engine checks after ``booked_fill_progress`` (API-3.3).
+
+    Raises:
+        ValueError: exactly where the engine's raises.
+    """
+    events = payload.get("reanchor_events")
+    if events is not None:
+        if not isinstance(events, list):
+            raise ValueError("reanchor_events must be a list")
+        for index, event in enumerate(events):
+            if not isinstance(event, dict):
+                raise ValueError(f"reanchor_events[{index}] must be a JSON object")
+            for name in REANCHOR_EVENT_NUMBERS:
+                if name in event:
+                    _mirror_safe_decimal(event[name], f"reanchor_events[{index}].{name}")
+
+    for name in OPTIONAL_AMOUNT_LEDGER_FIELDS + OPTIONAL_TIME_LEDGER_FIELDS:
+        if payload.get(name) is None:
+            continue
+        is_time = name in OPTIONAL_TIME_LEDGER_FIELDS
+        parsed = _mirror_safe_decimal(payload[name], name, default=None if is_time else "0")
+        if parsed < Decimal("0"):
+            raise ValueError(f"{name} must be non-negative (got {parsed})")
+        if is_time and parsed > now + STATE_MAX_FUTURE_SKEW_SECONDS:
+            raise ValueError(f"{name} {parsed} is unreasonably far in the future")
+
+    for name in OPTIONAL_TOKEN_LEDGER_FIELDS:
+        if payload.get(name) is not None and not isinstance(payload[name], str):
+            raise ValueError(f"{name} must be a string")
+
+    pending_flow = payload.get("pending_flow_record")
+    if pending_flow is not None:
+        if not isinstance(pending_flow, dict):
+            raise ValueError("pending_flow_record must be a JSON object or null")
+        if not isinstance(pending_flow.get("token"), str) or not pending_flow["token"]:
+            raise ValueError("pending_flow_record must carry a non-empty string token")
+
+    # The only one of them where null is refused.
+    if not isinstance(payload.get("purse_initialized", False), bool):
+        raise ValueError(f"purse_initialized must be a boolean (got {payload['purse_initialized']!r})")
+
+
 def classify_ledger_envelope(
     payload,
     *,
@@ -467,18 +521,16 @@ def classify_ledger_envelope(
             f"(range_inventory_ladder.py:1967-1983).{pre_v6}"
         )
 
-    # 3. schema_version: a real int, in the mirrored supported set.
-    #    ``bool`` is excluded explicitly — ``isinstance(True, int)`` is True in
-    #    Python, so ``schema_version: true`` would otherwise reach the membership
-    #    test as 1. Stricter than the engine's int() coercion, deliberately (see
-    #    the module docstring's DIVERGENCES).
-    version = payload.get("schema_version")
-    if isinstance(version, bool) or not isinstance(version, int):
+    # 3. schema_version: what the engine's int() makes of it, in the mirrored
+    #    supported set. ``true`` becomes 1, which is not in it.
+    raw_version = payload.get("schema_version")
+    try:
+        version = int(raw_version)
+    except (TypeError, ValueError, OverflowError):  # OverflowError: Infinity
         return _invalid(
-            f"ledger's schema_version must be an int (got {type(version).__name__} "
-            f"{version!r}); the engine's writer only ever emits an int "
-            f"(range_inventory_ladder.py:2329), so any other type means this file was "
-            f"not written by the engine — refusing on uncertainty."
+            f"ledger's schema_version is not a number (got {type(raw_version).__name__} "
+            f"{raw_version!r}); the engine rejects it at range_inventory_ladder.py:1995 "
+            f"and quarantines the state."
         )
     if version not in SUPPORTED_LEDGER_SCHEMA_VERSIONS:
         return _invalid(
@@ -490,16 +542,8 @@ def classify_ledger_envelope(
             f"the rollback case this check exists for."
         )
 
-    # 4. Identity/string field types, then the engine's identity comparisons.
-    for field_name in _STRING_LEDGER_FIELDS:
-        value = payload.get(field_name)
-        if not isinstance(value, str) or not value.strip():
-            return _invalid(
-                f"ledger's {field_name} must be a non-empty string (got "
-                f"{type(value).__name__} {value!r}); the engine compares this field "
-                f"against its resolved config (range_inventory_ladder.py:2005-2028)."
-            )
-
+    # 4. The engine's identity comparisons. Every expected value is a string, so a
+    #    field of another type is a mismatch.
     identity_failure = _check_identity(payload, canonical_controller_id, staged_config)
     if identity_failure is not None:
         return identity_failure
@@ -630,5 +674,13 @@ def classify_ledger_envelope(
                         f"non-negative (got {parsed}); the engine rejects it at "
                         f"range_inventory_ladder.py:2598-2601 (CLA-M03)."
                     )
+
+    # 10. API-3.3 — the other optional fields.
+    try:
+        _check_optional_fields(payload, now)
+    except ValueError as exc:
+        return _invalid(
+            f"ledger's {exc}; the engine rejects it in _validate_loaded_state and quarantines the state."
+        )
 
     return LedgerVerdict(True)

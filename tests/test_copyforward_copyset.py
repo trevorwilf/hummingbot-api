@@ -17,8 +17,12 @@ Covers ``services.resume_service.compute_copy_plan``:
 All filesystem via ``tmp_path``. No Docker, no DB, no network.
 """
 
+import contextlib
 import json
 import os
+import sqlite3
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -31,6 +35,7 @@ from services.resume_service import (
     ResolvedSource,
     ResumeAbortReason,
     ResumeError,
+    _execute_copy_plan,
     _is_excluded,
     compute_copy_plan,
 )
@@ -669,6 +674,69 @@ class TestSqlite:
         plan = compute_copy_plan(new, src, make_dep())
         assert "trades.sqlite" in {it.src.name for it in plan.files_to_copy}
 
+    @pytest.fixture
+    def killed(self, tmp_path):
+        """A source whose bot was killed: what it wrote last is only in the ``-wal`` file. And the new instance."""
+        src = make_source(tmp_path)
+        write_ledger(src, "range_inventory_ladder_ctrl_a.json", owner_id="ctrl_a")
+        write = (
+            "import os, sqlite3, sys; db = sqlite3.connect(sys.argv[1]); db.execute('PRAGMA journal_mode=WAL');"
+            "db.execute('CREATE TABLE trades (amount TEXT)'); db.execute(\"INSERT INTO trades VALUES ('1.5')\");"
+            "db.commit(); os._exit(0)"
+        )
+        subprocess.run([sys.executable, "-c", write, str(src.data_dir / "trades.sqlite")], check=True, timeout=60)
+        assert (src.data_dir / "trades.sqlite-wal").stat().st_size > 0
+        new = new_instance(tmp_path)
+        write_controller(new, "c.yml", controller_id="ctrl_a")
+        write_conf_client(new, db_engine="sqlite")
+        return src, new
+
+    def test_a_database_that_was_not_closed_is_refused(self, killed):
+        src, new = killed
+
+        with pytest.raises(ResumeError) as exc:
+            compute_copy_plan(new, src, make_dep())
+
+        assert exc.value.reason is ResumeAbortReason.UNGRACEFUL_SOURCE
+        assert "trades.sqlite-wal" in exc.value.message
+
+    def test_a_database_that_was_not_closed_is_copied_whole_when_the_caller_accepts_it(self, killed):
+        src, new = killed
+        deployment = make_dep()
+        deployment.resume_accept_ungraceful = True
+
+        plan = compute_copy_plan(new, src, deployment)
+        _execute_copy_plan(plan, new / "data")
+
+        assert [w["file"] for w in plan.structured_warnings if w["code"] == "SQLITE_NOT_CLOSED"] == ["trades.sqlite-wal"]
+        for name in ("trades.sqlite", "trades.sqlite-wal", "trades.sqlite-shm"):
+            assert (new / "data" / name).read_bytes() == (src.data_dir / name).read_bytes()
+        with contextlib.closing(sqlite3.connect(new / "data" / "trades.sqlite")) as db:
+            assert db.execute("SELECT amount FROM trades").fetchall() == [("1.5",)]
+
+    def test_an_empty_wal_file_is_copied_with_its_database(self, tmp_path):
+        """SQLite can leave the companions behind when the database is closed. Nothing is in them then."""
+        src = make_source(tmp_path)
+        for name, content in (("trades.sqlite", b"db"), ("trades.sqlite-wal", b""), ("trades.sqlite-shm", b"index")):
+            (src.data_dir / name).write_bytes(content)
+        new = new_instance(tmp_path)
+        write_controller(new, "c.yml", controller_id="ctrl_a")
+        write_conf_client(new, db_engine="sqlite")
+
+        plan = compute_copy_plan(new, src, make_dep())
+
+        assert {it.kind: it.dst for it in plan.files_to_copy} == {
+            "sqlite": new / "data" / "trades.sqlite",
+            "sqlite_wal": new / "data" / "trades.sqlite-wal",
+            "sqlite_shm": new / "data" / "trades.sqlite-shm",
+        }
+
+    def test_a_postgres_deployment_does_not_look_at_the_companions(self, killed):
+        src, new = killed
+        write_conf_client(new, db_engine="postgresql")
+
+        assert {it.kind for it in compute_copy_plan(new, src, make_dep()).files_to_copy} == {"ledger", "owner"}
+
 
 # ---------------------------------------------------------------------------
 # resume_extra_paths
@@ -688,6 +756,56 @@ class TestExtraPaths:
         extras = kinds(plan, "extra")
         assert len(extras) == 1
         assert extras[0].dst == new / "data" / "sub" / "extra.bin"
+
+    @pytest.fixture
+    def with_database(self, tmp_path):
+        """A database in a subfolder of the source, and a new instance on Postgres: only an extra path copies it."""
+        src, new = make_source(tmp_path), new_instance(tmp_path)
+        (src.data_dir / "sub").mkdir()
+        for name, content in (("x.sqlite", b"db"), ("x.sqlite-wal", b""), ("x.sqlite-shm", b"index")):
+            (src.data_dir / "sub" / name).write_bytes(content)
+        write_controller(new, "c.yml", controller_id="ctrl_a")
+        write_conf_client(new, db_engine="postgresql")
+        return src, new
+
+    @pytest.mark.parametrize("extra_path", ["sub/x.sqlite", "sub"])
+    def test_a_database_goes_over_with_its_companions(self, with_database, extra_path):
+        src, new = with_database
+
+        plan = compute_copy_plan(new, src, make_dep(extra_paths=[extra_path]))
+        files = _execute_copy_plan(plan, new / "data")
+
+        assert sorted(entry["name"] for entry in files) == ["sub/x.sqlite", "sub/x.sqlite-shm", "sub/x.sqlite-wal"]
+        assert (new / "data" / "sub" / "x.sqlite-shm").read_bytes() == b"index"
+
+    @pytest.mark.parametrize("extra_path", ["sub/x.sqlite", "sub", "sub/x.sqlite-wal"])
+    def test_a_database_that_was_not_closed_is_refused_unless_accepted(self, with_database, extra_path):
+        src, new = with_database
+        (src.data_dir / "sub" / "x.sqlite-wal").write_bytes(b"not in the database yet")
+        deployment = make_dep(extra_paths=[extra_path])
+
+        with pytest.raises(ResumeError) as exc:
+            compute_copy_plan(new, src, deployment)
+        assert exc.value.reason is ResumeAbortReason.UNGRACEFUL_SOURCE
+        assert "x.sqlite-wal" in exc.value.message
+
+        deployment.resume_accept_ungraceful = True
+        plan = compute_copy_plan(new, src, deployment)
+        _execute_copy_plan(plan, new / "data")
+        assert [w["file"] for w in plan.structured_warnings if w["code"] == "SQLITE_NOT_CLOSED"] == ["sub/x.sqlite-wal"]
+        assert (new / "data" / "sub" / "x.sqlite-wal").read_bytes() == b"not in the database yet"
+
+    def test_a_database_that_is_planned_twice_is_reported_once(self, with_database):
+        src, new = with_database
+        write_conf_client(new, db_engine="sqlite")
+        (src.data_dir / "trades.sqlite").write_bytes(b"db")
+        (src.data_dir / "trades.sqlite-wal").write_bytes(b"not in the database yet")
+        deployment = make_dep(extra_paths=["trades.sqlite"])
+        deployment.resume_accept_ungraceful = True
+
+        plan = compute_copy_plan(new, src, deployment)
+
+        assert [w["file"] for w in plan.structured_warnings if w["code"] == "SQLITE_NOT_CLOSED"] == ["trades.sqlite-wal"]
 
     def test_extra_path_escape_via_dotdot(self, tmp_path):
         src = make_source(tmp_path)

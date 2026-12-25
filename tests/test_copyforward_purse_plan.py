@@ -32,10 +32,12 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 from contextlib import asynccontextmanager
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import yaml
@@ -47,6 +49,8 @@ from ledger_fixtures import (
     checkpoint_record,
     opening_epoch_record,
     reseed_epoch_record,
+    running_build_journal,
+    running_build_ledger,
     valid_ledger_payload,
     valid_purse_payload,
 )
@@ -62,6 +66,7 @@ from services.resume_service import (
     preview_resume,
     _execute_copy_plan,
 )
+from utils.bot_archiver import BotArchiver
 
 # The staged config a purse fixture's identity agrees with — controller_name /
 # trading_pair resolve to these engine-compared values (see the P2 purse envelope
@@ -865,3 +870,278 @@ class TestE2EPurseDeploy:
         assert exc.value.reason is ResumeAbortReason.PURSE_MISSING
         # Fail-closed: no container ever started.
         client.containers.create.assert_not_called()
+
+
+# ===========================================================================
+# 11. API-3.3 — the journal in the source, in the copy and at the retirement
+# ===========================================================================
+
+def sha256_of(content):
+    return hashlib.sha256(content).hexdigest()
+
+
+# The same sequence and the same records, but another total in one of them.
+OTHER_PURSE_BYTES = json.dumps(
+    valid_purse_payload(CID, records=[opening_epoch_record(owned_quote="999")])
+).encode("utf-8")
+
+
+def archived_with(sha256, name=PURSE):
+    return {"archive": {"files": 3, "bytes": 1, "sha256": {f"data/{name}": sha256}}}
+
+
+def harvested_with(sha256, controller_id=CID):
+    return {"purse_snapshots": [{"controller_id": controller_id, "decision": "harvested", "sha256": sha256}]}
+
+
+def repo_with_evidence(**evidence):
+    repo = graceful_repo(SRC_NAME)
+    repo.get_bot_runs.return_value[0].retirement_evidence = json.dumps({**json.loads(_VERIFIED_EVIDENCE_JSON), **evidence})
+    return repo
+
+
+async def preview(bots, repo, **deployment):
+    return await preview_resume(
+        deployment=make_deployment(**deployment), bots_path=bots, docker_client=make_docker_client(), bot_run_repo=repo)
+
+
+async def deploy(client, repo):
+    """A deployment that finds the run of the source in the database."""
+    @asynccontextmanager
+    async def session():
+        yield MagicMock()
+
+    service = make_service(client)
+    service.db_manager = MagicMock(get_session_context=session)
+    with patch("database.BotRunRepository", return_value=repo):
+        return await service.create_hummingbot_instance(make_deployment())
+
+
+class TestJournalOfTheRetirement:
+    @pytest.mark.asyncio
+    async def test_the_archive_of_a_retired_bot_is_resumed_until_its_journal_changes(self, tmp_path, monkeypatch):
+        """The hash that the real archiver returns, as the retirement stores it."""
+        bots = _build_bots_tree(tmp_path, monkeypatch, with_purse=True)
+        archive = BotArchiver().archive_locally(SRC_NAME, str(bots / "instances" / SRC_NAME))
+        repo = repo_with_evidence(archive=archive)
+        request = dict(resume_from_archive=True, resume_accept_ungraceful=False)
+
+        result = await preview(bots, repo, **request)
+
+        assert result["purse"] == [{
+            "controller_id": CID, "kind": "purse", "decision": "copied", "purse_name": PURSE,
+            "sha256": sha256_of(PURSE_BYTES), "retired_sha256": sha256_of(PURSE_BYTES)}]
+
+        (bots / "archived" / SRC_NAME / "data" / PURSE).write_bytes(OTHER_PURSE_BYTES)
+        with pytest.raises(ResumeError) as exc:
+            await preview(bots, repo, **request)
+        assert exc.value.reason is ResumeAbortReason.PURSE_CHANGED
+
+    @pytest.mark.parametrize("stored", [archived_with, harvested_with])
+    @pytest.mark.asyncio
+    async def test_another_journal_than_at_the_retirement_is_refused(
+            self, tmp_path, monkeypatch, patched_security, stored):
+        """Also when the caller accepts an ungraceful source, as these requests do."""
+        bots = _build_bots_tree(tmp_path, monkeypatch, with_purse=True)
+        repo = repo_with_evidence(**stored(sha256_of(OTHER_PURSE_BYTES)))
+        client = make_run_docker_client()
+
+        with pytest.raises(ResumeError) as of_the_preview:
+            await preview(bots, repo)
+        with pytest.raises(ResumeError) as of_the_deployment:
+            await deploy(client, repo)
+
+        for exc in (of_the_preview, of_the_deployment):
+            assert exc.value.reason is ResumeAbortReason.PURSE_CHANGED
+            assert PURSE in exc.value.message
+        client.containers.create.assert_not_called()
+        assert (bots / "instances" / SRC_NAME / "data" / PURSE).read_bytes() == PURSE_BYTES
+
+    @pytest.mark.parametrize("evidence", [
+        pytest.param(harvested_with(sha256_of(OTHER_PURSE_BYTES), controller_id="another"), id="another controller"),
+        pytest.param({"purse_snapshots": [{"controller_id": CID, "decision": "io_error", "reason": "locked"}]},
+                     id="the harvest could not read it"),
+        pytest.param({**harvested_with(sha256_of(OTHER_PURSE_BYTES)), "earlier_exit": {}}, id="the bot ran after the harvest"),
+        pytest.param(archived_with(sha256_of(OTHER_PURSE_BYTES), name="another.purse.json"), id="another file"),
+    ])
+    @pytest.mark.asyncio
+    async def test_a_hash_that_is_not_of_this_journal_is_not_compared(self, tmp_path, monkeypatch, evidence):
+        bots = _build_bots_tree(tmp_path, monkeypatch, with_purse=True)
+
+        result = await preview(bots, repo_with_evidence(**evidence))
+
+        assert result["purse"][0]["decision"] == "copied"
+        assert "retired_sha256" not in result["purse"][0]
+
+    @pytest.mark.asyncio
+    async def test_the_archive_counts_before_the_harvest(self, tmp_path, monkeypatch):
+        bots = _build_bots_tree(tmp_path, monkeypatch, with_purse=True)
+        repo = repo_with_evidence(**archived_with(sha256_of(PURSE_BYTES)), **harvested_with(sha256_of(OTHER_PURSE_BYTES)))
+
+        result = await preview(bots, repo)
+
+        assert result["purse"][0]["retired_sha256"] == sha256_of(PURSE_BYTES)
+
+    @pytest.mark.asyncio
+    async def test_a_journal_that_is_gone_since_the_retirement_is_missing(self, tmp_path, monkeypatch):
+        """The state file does not declare one here, so only the retirement knows of it."""
+        bots = _build_bots_tree(tmp_path, monkeypatch, with_purse=False)
+
+        with pytest.raises(ResumeError) as exc:
+            await preview(bots, repo_with_evidence(**archived_with(sha256_of(PURSE_BYTES))))
+
+        assert exc.value.reason is ResumeAbortReason.PURSE_MISSING
+        assert PURSE in exc.value.message
+
+    def test_the_journal_of_a_state_file_in_a_subfolder_is_compared(self, tmp_path):
+        src, new = make_source(tmp_path), new_instance(tmp_path)
+        (src.data_dir / "sub").mkdir()
+        write_ledger(src, "sub/x.json", owner_id="ctrl_a")
+        purse = write_purse(src, "sub/x.purse.json")
+        write_controller(new, "c.yml", controller_id="ctrl_a", state_file_name="sub/x.json")
+
+        def plan(sha256):
+            return compute_copy_plan(
+                new, src, make_dep(), retirement_evidence=archived_with(sha256, name="sub/x.purse.json"))
+
+        assert plan(sha256_of(purse)).purse_decisions[0]["retired_sha256"] == sha256_of(purse)
+        with pytest.raises(ResumeError) as exc:
+            plan(sha256_of(OTHER_PURSE_BYTES))
+        assert exc.value.reason is ResumeAbortReason.PURSE_CHANGED
+
+    @pytest.mark.asyncio
+    async def test_a_copy_that_differs_from_the_source_starts_no_bot(self, tmp_path, monkeypatch, patched_security):
+        bots = _build_bots_tree(tmp_path, monkeypatch, with_purse=True)
+        client = make_run_docker_client()
+        copy2 = shutil.copy2
+
+        def copy_another(src, dst, **kwargs):
+            copy2(src, dst, **kwargs)
+            if Path(dst).name == PURSE:
+                Path(dst).write_bytes(OTHER_PURSE_BYTES)
+
+        with patch("services.resume_service.shutil.copy2", side_effect=copy_another):
+            with pytest.raises(ResumeError) as exc:
+                await make_service(client).create_hummingbot_instance(make_deployment())
+
+        assert exc.value.reason is ResumeAbortReason.PURSE_CHANGED
+        assert PURSE in exc.value.message
+        client.containers.create.assert_not_called()
+        assert not (bots / "instances" / NEW_NAME).exists()
+
+
+# ===========================================================================
+# 12. API-3.3 — an order that the old bot left open
+# ===========================================================================
+
+ORDER = {"connector": "kraken", "order_id": "HBOT-1", "executor_id": "executor-1", "filled_base": "0.5", "filled_quote": "75",
+         "trade_ids": ["trade-1"], "booked_base": "0.25", "booked_quote": "37.5", "booked_fees": "0.1"}
+
+
+def orders_left_open(warnings):
+    return [warning for warning in warnings if warning["code"] == "ORDER_LEFT_OPEN"]
+
+
+class TestOrderLeftOpen:
+    @pytest.mark.asyncio
+    async def test_it_is_shown_with_its_pair_and_amounts_and_blocks_nothing(self, tmp_path, monkeypatch, patched_security):
+        bots = _build_bots_tree(tmp_path, monkeypatch, ledger_overrides={"unresolved_orders": [ORDER]})
+
+        result = await preview(bots, graceful_repo(SRC_NAME))
+        response = await make_service(make_run_docker_client()).create_hummingbot_instance(make_deployment())
+
+        assert result["would_succeed"] is True
+        assert result["decisions"] == {CID: "copied"}
+        assert response["success"] is True
+        for warnings in (result["warnings"], response["resume_warnings"], read_manifest(bots)["warnings"]):
+            [warning] = orders_left_open(warnings)
+            assert (warning["controller_id"], warning["ledger_name"]) == (CID, LEDGER)
+            assert (warning["trading_pair"], warning["order"]) == ("XMR-USDT", ORDER)
+            for part in ("HBOT-1", "kraken", "XMR-USDT", "filled_base 0.5", "filled_quote 75", "booked_base 0.25",
+                         "booked_quote 37.5", "booked_fees 0.1"):
+                assert part in warning["message"]
+
+    @pytest.mark.parametrize("orders, shown", [
+        ([{"order_id": "HBOT-1", "filled_base": float("nan")}], {"order_id": "HBOT-1", "filled_base": "NaN"}),
+        ([5], 5),
+        ("text", "text"),
+    ])
+    @pytest.mark.asyncio
+    async def test_an_entry_of_another_form_is_shown_as_it_is(self, tmp_path, monkeypatch, orders, shown):
+        """The engine loads such a file. An amount that is not there is not shown as zero."""
+        bots = _build_bots_tree(tmp_path, monkeypatch, ledger_overrides={"unresolved_orders": orders})
+
+        result = await preview(bots, graceful_repo(SRC_NAME))
+
+        [warning] = orders_left_open(json.loads(json.dumps(result["warnings"], allow_nan=False)))  # as in the response
+        assert warning["order"] == shown
+        if isinstance(shown, dict):
+            assert "filled_quote unknown" in warning["message"]
+
+    @pytest.mark.parametrize("orders", [None, []])
+    @pytest.mark.asyncio
+    async def test_without_one_there_is_no_warning(self, tmp_path, monkeypatch, orders):
+        bots = _build_bots_tree(tmp_path, monkeypatch, ledger_overrides={"unresolved_orders": orders})
+
+        assert orders_left_open((await preview(bots, graceful_repo(SRC_NAME)))["warnings"]) == []
+
+    @pytest.mark.parametrize("deployed, flagged", [("ctrl_a", set()), ("ctrl_b", None)], ids=["not flagged", "not deployed"])
+    def test_it_is_shown_when_its_state_file_stays_behind(self, tmp_path, deployed, flagged):
+        src, new = make_source(tmp_path), new_instance(tmp_path)
+        write_ledger(src, "range_inventory_ladder_ctrl_a.json", ledger_overrides={"unresolved_orders": [ORDER]})
+        write_controller(new, "c.yml", controller_id=deployed)
+
+        plan = compute_copy_plan(new, src, make_dep(), flagged_config_names=flagged)
+
+        [warning] = orders_left_open(plan.structured_warnings)
+        assert (warning["controller_id"], warning["trading_pair"], warning["order"]) == ("ctrl_a", "XMR-USDT", ORDER)
+        assert plan.files_to_copy == []
+
+    @pytest.mark.parametrize("has_the_new_name_too, shown", [(False, [ORDER]), (True, [])])
+    def test_it_is_shown_when_the_state_file_has_another_name_now(self, tmp_path, has_the_new_name_too, shown):
+        """Without a file of the new name the controller starts fresh, and the old file is the last word of the old bot. With
+        one, the file of the default name is older than that and says nothing about today."""
+        src, new = make_source(tmp_path), new_instance(tmp_path)
+        write_ledger(src, "range_inventory_ladder_ctrl_a.json", ledger_overrides={"unresolved_orders": [ORDER]})
+        if has_the_new_name_too:
+            write_ledger(src, "renamed.json", owner_id="ctrl_a")
+        write_controller(new, "c.yml", controller_id="ctrl_a", state_file_name="renamed.json")
+
+        plan = compute_copy_plan(new, src, make_dep())
+
+        assert plan.decisions == {"ctrl_a": "copied" if has_the_new_name_too else "fresh_seed"}
+        assert [warning["order"] for warning in orders_left_open(plan.structured_warnings)] == shown
+
+    def test_a_state_file_that_stays_behind_and_cannot_be_read_is_logged(self, tmp_path, caplog):
+        src, new = make_source(tmp_path), new_instance(tmp_path)
+        (src.data_dir / "range_inventory_ladder_ctrl_a.json").write_text("{", encoding="utf-8")
+        write_controller(new, "c.yml", controller_id="ctrl_b")
+
+        plan = compute_copy_plan(new, src, make_dep())
+
+        assert plan.decisions == {"ctrl_a": "skipped", "ctrl_b": "fresh_seed"}
+        assert any("range_inventory_ladder_ctrl_a.json' cannot be read" in r.getMessage() for r in caplog.records)
+
+
+# ===========================================================================
+# 13. API-3.3 — the files of the build that runs today
+# ===========================================================================
+
+@pytest.mark.asyncio
+async def test_the_files_of_the_running_build_go_over_byte_for_byte(tmp_path, monkeypatch, patched_security):
+    bots = _build_bots_tree(tmp_path, monkeypatch, with_purse=True)
+    files = {
+        LEDGER: json.dumps(running_build_ledger(CID, connector_name="kraken"), indent=2).encode("utf-8"),
+        PURSE: json.dumps(running_build_journal(CID), indent=2).encode("utf-8"),
+    }
+    for name, content in files.items():
+        (bots / "instances" / SRC_NAME / "data" / name).write_bytes(content)
+
+    result = await preview(bots, graceful_repo(SRC_NAME))
+    response = await make_service(make_run_docker_client()).create_hummingbot_instance(make_deployment())
+
+    assert result["decisions"] == {CID: "copied"}
+    assert orders_left_open(result["warnings"]) == []
+    assert response["success"] is True
+    for name, content in files.items():
+        assert (bots / "instances" / NEW_NAME / "data" / name).read_bytes() == content

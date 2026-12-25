@@ -301,3 +301,58 @@ def checkpoint_record(seq=2, ts=1700000100.0, *, epoch_id="epoch-1", **overrides
     }
     record.update(overrides)
     return record
+
+
+# ---------------------------------------------------------------------------
+# What the build that runs today writes (API-3.3)
+# ---------------------------------------------------------------------------
+#
+# Put together from the fields that the engine checks (``upgrade/ENGINE_REFERENCE.md``)
+# and the journal contract above. NOT copied from a running bot: nobody who works on
+# this repository has such a file.
+
+
+def running_build_ledger(controller_id="ctrl_a", **overrides):
+    """A state file with every optional field of that build. ``unresolved_orders`` is
+    not one of them, it came with HB-4.3."""
+    fields = {
+        "owned_quote": "62.43",
+        "owned_base": "0.25",
+        "seed_value_quote": "100",
+        "tracked_fill_executor_ids": ["executor-1"],
+        "booked_fill_progress": {"executor-1": {"base": "0.25", "quote": "37.5", "fees": "0.07"}},
+        "reanchor_events": [{
+            "ts": 1700000100.0, "old_owned_quote": "72.43", "old_owned_base": "0.25",
+            "new_owned_quote": "62.43", "new_owned_base": "0.25", "overclaim_quote": "10",
+            "wallet_quote_total": "62.43", "wallet_base_total": "0.25", "classification": "undeclared_outflow",
+        }],
+        "reanchor_offset_quote": "10",
+        "reanchor_offset_base": "0",
+        "reanchor_offset_quote_ts": 1700000100.0,
+        "reanchor_offset_base_ts": None,
+        "reanchor_cut_quote_cum": "10",
+        "reanchor_cut_base_cum": "0",
+        "init_unavailable_quote": "0",
+        "init_unavailable_base": "0",
+        "last_flow_token": "flow-token-1",
+        "flow_arm_token": None,
+        "flow_arm_wallet_quote": None,
+        "flow_arm_wallet_base": None,
+        "flow_arm_ts": None,
+        "pending_flow_record": None,
+        "carried_prune_drift_quote_cum": "0",
+        "purse_initialized": True,
+    }
+    return valid_ledger_payload(controller_id, **{**fields, **overrides})
+
+
+def running_build_journal(controller_id="ctrl_a", **overrides):
+    """A purse journal with one record of every kind."""
+    return valid_purse_payload(controller_id, records=[
+        opening_epoch_record(seq=1),
+        flow_record(seq=2),
+        fills_rollup_record(seq=3),
+        reanchor_record(seq=4),
+        reseed_epoch_record(seq=5),
+        checkpoint_record(seq=6, epoch_id="epoch-2"),
+    ], **overrides)

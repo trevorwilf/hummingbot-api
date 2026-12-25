@@ -147,6 +147,21 @@ names that this API reads (from `upgrade/ENGINE_REFERENCE.md`) with the engine t
   `test/test_clean_exited_containers_is_api_managed.py` and `test/test_docker_routes_report_failure.py` can be read again and have `attrs`.
   `test_every_step_uses_the_name_of_the_container` expects a third look at the container.
 
+API-3.3 changes no entry. The copied check of the ladder's state file gives the engine's answer, a purse journal is compared with the
+one of the retirement, and an SQLite database goes over with its companions. New: `tests/test_ledger_contract_with_engine.py`, which gives
+the same files to the engine's own check and to the copy and compares the copied constants, and `tests/test_files_stand_alone.py`. The
+other new tests are in `test_copyforward_purse_plan` (sections 11 to 13) and `test_copyforward_copyset` (`TestSqlite`, and `TestExtraPaths`
+for a database that `resume_extra_paths` names). Tests that changed:
+
+- `test_non_int_version_rejected` demanded that a `schema_version` of `"10"` or `10.0` is refused. The engine accepts both, and a file that
+  it accepts must not be refused. `test_a_version_that_the_engine_reads_as_a_number_is_accepted` demands that; the other values stay refused.
+- `test_copyforward_router.py` put a stand-in for the engine's Gateway connector into `sys.modules` and left it there. It was not needed:
+  `services/unified_connector_service.py` manages without that module. The stand-in is gone, no assertion changed.
+- `test_purse_readmodel.py` (`asgi_main`) and `test_lifespan_aborts_when_schema_not_at_head` of `test_migrations` loaded the application with a
+  stand-in for `logfire`, which then stayed in it for the files after them. `logfire` is a declared dependency; both load the real one.
+- `test_packaging.py` leaves nothing behind: it reads files and imports none of them. Whoever runs it together with another file sees a failed
+  run because of its lock file test, which is in the quarantine. `test_files_stand_alone` leaves that one out.
+
 ## What only PostgreSQL can prove
 
 - The comparison with the baseline (`database/baseline_adoption.py`) runs here on SQLite. On PostgreSQL it goes through asyncpg
@@ -199,8 +214,19 @@ rehearsal in the Linux image has run them.
   counts for the pair that was asked for. Only one that names two other assets is left out.
 - The stop record of a real bot over MQTT, from the first status after the stop to `stop_complete`. Here a stand-in sends it, with the
   format of `upgrade/ENGINE_REFERENCE.md`; that the engine's reply takes that format is tested with its own class.
+- API-3.3: the state file and the journal "of the build that runs today" (`tests/ledger_fixtures.py`, `running_build_ledger` and
+  `running_build_journal`) are put together from the fields that the engine checks. Nobody here has a file of a real bot. To be run once
+  before the first deployment: the preview (`POST /bot-orchestration/deploy-v2-controllers/resume-preview`) with each bot that runs today.
 
 ## Known weaknesses, written down and not fixed
+
+- API-3.3: a purse journal that differs from the one of the retirement refuses the resume, and `resume_accept_ungraceful` does not change that
+  (`_plan_purse` in `services/resume_service.py`). A bot that was started again after its retirement has such a journal. It has to be
+  retired again, or the journal of the retirement put back.
+- API-3.3: the hash of the retirement is compared only when the run is found in the database. Without a database, or for a bot that was
+  retired before API-3.2 without a harvest, there is none, and the preview then has no `retired_sha256` at the journal.
+- API-3.3: a database in a folder below `data/` is only copied when `resume_extra_paths` names it or its folder, as before. The preview does not
+  say that it stays behind.
 
 - API-3.2, closed by the operator after its second fix round (15 of 17 points verified; last review V002, V003, R2-001, R2-002). What is left:
   - A controller file that is changed to another market, traded with, and changed back before the retirement: the check for open orders asks only about the market of today. Do not edit the files of a deployed bot.

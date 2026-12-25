@@ -354,23 +354,23 @@ class TestSchemaVersion:
         assert not verdict.is_valid
         assert "schema_version" in verdict.reason
 
+    @pytest.mark.parametrize("version", [pytest.param("10", id="str_10"), pytest.param(10.0, id="float_10")])
+    def test_a_version_that_the_engine_reads_as_a_number_is_accepted(self, version):
+        """:1995 — the engine takes ``int()`` of the version. API-3.3: a file that the
+        engine accepts must not be refused. These two were refused before."""
+        verdict = classify(valid_ledger_payload(CANON_ID, schema_version=version))
+        assert verdict.is_valid, verdict.reason
+
     @pytest.mark.parametrize(
         "version",
         [
-            pytest.param("10", id="str_10"),
-            pytest.param(10.0, id="float_10"),
             pytest.param(True, id="bool_true"),
             pytest.param(None, id="none"),
             pytest.param([10], id="list"),
         ],
     )
     def test_non_int_version_rejected(self, version):
-        """The API is deliberately STRICTER than the engine's int() coercion
-        (:1995): the engine's writer only ever emits an int (:2329), so any other
-        type means the file was not written by the engine. Uncertainty is a
-        refusal. ``True`` matters specifically because isinstance(True, int) is
-        True in Python — without the explicit bool exclusion it would reach the
-        membership test as 1."""
+        """``int()`` raises for the last two. ``True`` becomes 1, which is not supported."""
         verdict = classify(
             valid_ledger_payload(CANON_ID, schema_version=version),
             canonical_controller_id=CANON_ID,

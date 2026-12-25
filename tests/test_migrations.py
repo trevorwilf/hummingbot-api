@@ -720,14 +720,8 @@ class TestDeadCodeRemoved:
         MigrationStateError is raised, and this test fails (the older
         substring/helper tests kept passing under exactly that mutation).
         """
-        import sys
         from unittest.mock import AsyncMock, MagicMock
 
-        # logfire is an optional runtime dep not installed in this test env, and
-        # main.py configures it at import. Stub it so the REAL main module (and
-        # its real lifespan) can be imported; everything else in main imports
-        # normally here.
-        monkeypatch.setitem(sys.modules, "logfire", MagicMock())
         import main
 
         # Neutralise the pre-check startup side effects (main.py:108-141).
