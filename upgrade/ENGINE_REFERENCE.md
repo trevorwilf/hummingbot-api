@@ -29,6 +29,10 @@ class StatusAfterStopResponse(StatusCommandMessage.Response):   # status: Option
 
 ## The ladder's state file
 
+The classes in `controllers/market_making/range_inventory_ladder.py` are **`RangeInventoryLadderController`** (a `ControllerBase`) and `RangeInventoryLadderConfig` (a `ControllerConfigBase`). There is no `RangeInventoryLadder`.
+`_validate_loaded_state` and the version constants belong to the controller class. For a test, a subclass whose `__init__` sets only `config`, `market_data_provider` (with `time()`) and `state_path` is enough; do not call the real
+`__init__`. The purse journal is `controllers/_shared/purse_ledger.py`.
+
 `STATE_SCHEMA_VERSION = 10`, `SUPPORTED_STATE_SCHEMA_VERSIONS = {6, 7, 8, 9, 10}`. `unresolved_orders` is optional and new in HB-4.3; `_load_state` calls `_validate_loaded_state` and sets the file aside when it raises.
 
 ```python
