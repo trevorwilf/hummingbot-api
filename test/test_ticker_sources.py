@@ -179,6 +179,25 @@ async def test_bybit_perpetual_passes_dict_path_and_no_limit_id():
 
 
 @pytest.mark.asyncio
+async def test_nonkyc_names_its_markets_with_an_underscore_only_here():
+    """The rows say XMR_USDT and `last_price`; the symbol map of the connector has XMR/USDT."""
+    connector = FakeConnector(
+        {"XMR/USDT": "XMR-USDT", "SAL/USDT": "SAL-USDT"},
+        get_payload=[
+            {"ticker_id": "XMR_USDT", "type": "market", "base_currency": "XMR", "target_currency": "USDT",
+             "last_price": "401.01", "base_volume": "3238.9586", "target_volume": "1261489.9753", "bid": "400",
+             "ask": "402"},
+            {"ticker_id": "SAL_USDT", "last_price": "0.00064383", "base_volume": "10", "target_volume": "0.0064",
+             "bid": "", "ask": ""}])
+    tickers = await run_spec("nonkyc", connector)
+    assert set(tickers) == {"XMR-USDT", "SAL-USDT"}
+    assert tickers["XMR-USDT"].price == Decimal("401")
+    assert tickers["XMR-USDT"].base_volume == Decimal("3238.9586")
+    assert tickers["XMR-USDT"].quote_volume == Decimal("1261489.9753")
+    assert tickers["SAL-USDT"].price == Decimal("0.00064383")
+
+
+@pytest.mark.asyncio
 async def test_kraken_keyed_dict_and_24h_base_volume():
     # `v` and `p` are [today, last_24h] pairs, so the 24h figure is index 1.
     connector = FakeConnector(

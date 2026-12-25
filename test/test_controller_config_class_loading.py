@@ -159,3 +159,32 @@ def test_a_base_class_rejects_controller_specific_fields(base):
 
 def test_unknown_controller_still_returns_none():
     assert fs_util.load_controller_config_class("directional_trading", "no_such_controller") is None
+
+
+def test_a_controller_that_shares_code_the_way_a_bot_sees_it(tmp_path, monkeypatch):
+    """In a bot the folder is the package `controllers`, so a controller of the owner imports `controllers._shared`."""
+    import sys
+
+    import bots.controllers
+    import bots.controllers.market_making
+
+    (tmp_path / "_shared_test").mkdir()
+    (tmp_path / "_shared_test" / "__init__.py").write_text("")
+    (tmp_path / "_shared_test" / "rules.py").write_text("STEP = 7\n")
+    (tmp_path / "with_shared_code.py").write_text(
+        "from controllers._shared_test.rules import STEP\n"
+        "from hummingbot.strategy_v2.controllers.controller_base import ControllerConfigBase\n\n\n"
+        "class WithSharedCodeConfig(ControllerConfigBase):\n"
+        "    controller_name: str = 'with_shared_code'\n"
+        "    step: int = STEP\n")
+    monkeypatch.setattr(bots.controllers, "__path__", [*bots.controllers.__path__, str(tmp_path)])
+    monkeypatch.setattr(
+        bots.controllers.market_making, "__path__", [*bots.controllers.market_making.__path__, str(tmp_path)])
+    monkeypatch.delitem(sys.modules, "controllers", raising=False)
+
+    config_class = fs_util.load_controller_config_class("market_making", "with_shared_code")
+
+    assert config_class is not None and config_class.__name__ == "WithSharedCodeConfig"
+    assert config_class.model_fields["step"].default == 7
+    for name in [name for name in sys.modules if name.startswith(("controllers", "bots.controllers.market_making.with_"))]:
+        monkeypatch.delitem(sys.modules, name)

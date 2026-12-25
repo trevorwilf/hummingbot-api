@@ -327,6 +327,13 @@ class FileSystemUtil:
             MarketMakingControllerConfigBase,
         )
 
+        # In a bot the folder of the controllers is the package `controllers`, and a controller can import what it shares
+        # with others from there (`controllers._shared`). Here the same folder is `bots.controllers`.
+        try:
+            sys.modules.setdefault("controllers", importlib.import_module("bots.controllers"))
+        except ImportError:
+            pass
+
         errors: list[str] = []
         for module_name in module_paths:
             try:

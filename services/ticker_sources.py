@@ -146,6 +146,11 @@ def _rows_list(payload: Any) -> List[Dict[str, Any]]:
     return [r for r in payload if isinstance(r, dict)] if isinstance(payload, list) else []
 
 
+def _rows_nonkyc(payload: Any) -> List[Dict[str, Any]]:
+    """NonKYC names a market XMR_USDT here and XMR/USDT everywhere else, also in the symbol map."""
+    return [{**row, "ticker_id": str(row.get("ticker_id")).replace("_", "/")} for row in _rows_list(payload)]
+
+
 def _rows_at(*keys: str) -> Callable[[Any], List[Dict[str, Any]]]:
     """The rows live at a nested key path, e.g. ``data`` or ``result.list``."""
 
@@ -283,6 +288,11 @@ TICKER_SPECS: Dict[str, TickerSpec] = {
     # Kraken returns a symbol-keyed dict of dicts, already unwrapped from `result` by the
     # connector's REST post-processor. `v` and `p` are [today, last_24h] pairs, so the 24h
     # base volume is v[1]. Kraken reports no quote volume, so it is derived.
+    "nonkyc": TickerSpec(
+        path="/tickers", rows=_rows_nonkyc,
+        symbol="ticker_id", bid="bid", ask="ask", last="last_price",
+        base_volume="base_volume", quote_volume="target_volume",
+    ),
     "kraken": TickerSpec(
         path="/0/public/Ticker", rows=_rows_keyed_dict(),
         symbol="_key", bid=("b", 0), ask=("a", 0), last=("c", 0),
