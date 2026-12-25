@@ -236,7 +236,14 @@ rehearsal in the Linux image has run them.
 - API-3.3: the harvest of an older build does not name the journal, only the controller id. When two controllers of a bot share an id, every
   hash that was stored has to be there still, as often as it was stored (`_compare_purse_with_retirement`). Two journals that changed
   places are not noticed there. When that harvest has no hash of one of them, it is not known which one, and a journal without a stored
-  hash is copied without `retired_sha256` as long as the stored ones are all there. The archive names each file.
+  hash is copied without `retired_sha256` as long as the stored ones are all there. The archive names each file. Which id a journal had is read
+  from the controller files of the old bot (`_purses_of_source`). When one of them cannot be read and there is such a hash, the resume is refused.
+- API-3.3: a controller file to be deployed that cannot be read, or is no valid YAML, refuses the resume (`_validate_staged_controller_ids`). Before,
+  it was passed over with a log line, and nobody compared that controller with the state file that it finds. A deployment without a resume does
+  not look at it, as before.
+- API-3.3: a journal that `resume_extra_paths` reaches through a link to another folder in `data/` has another name there than at the
+  retirement, so a changed one is not noticed (`_check_purse_of_extra_path`). Neither the engine nor the API makes such a link, and
+  a bot with one has no archive (see API-3.2 below). Name the real folder.
 - API-3.3: a controller without `resume_mode: latest` starts fresh, but not when `resume_extra_paths` names its state file or the folder of it
   (`compute_copy_plan`). The bot would load that file in any case. So the controller is then resumed like one with the flag, with every check,
   and the answer says `RESUMED_BY_EXTRA_PATH`. To let it start fresh, name the other files one by one.
@@ -246,6 +253,8 @@ rehearsal in the Linux image has run them.
   `data/` (`_refuse_linked_database`). So does a link in a folder of `resume_extra_paths` that leads out of the source. Put the file itself there.
 - API-3.3: a database in a folder below `data/` is only copied when `resume_extra_paths` names it or its folder, as before. The preview does not
   say that it stays behind.
+- API-3.3: a state file that no controller file names, whose name does not give its controller and whose `.owner` file cannot be read or leads
+  out of `data/`, is not searched for open orders. The preview says so with `ORDERS_NOT_KNOWN` and the name of the file.
 - API-3.3: `resume_mode: latest` in a request looks for its source among the newest 1,000 runs, as before (`_collect_latest_candidates`). An older
   one is not found, and the resume is refused. `resume_mode: explicit` finds it.
 

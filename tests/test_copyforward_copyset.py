@@ -953,6 +953,25 @@ class TestExtraPaths:
         plan = compute_copy_plan(new, src, deployment)
         assert {item.dst.name for item in plan.files_to_copy} == {"history.db", "history.db-wal"}
 
+    def test_a_database_whose_own_name_ends_like_a_companion_is_none(self, tmp_path):
+        """Its content is not what another database has still to take over. Its own companions are looked at."""
+        src, new = make_source(tmp_path), new_instance(tmp_path)
+        with contextlib.closing(sqlite3.connect(src.data_dir / "history-wal")) as db:
+            db.execute("CREATE TABLE trades (amount TEXT)")
+            db.commit()
+        write_controller(new, "c.yml", controller_id="ctrl_a")
+        deployment = make_dep(extra_paths=["history-wal"])
+
+        plan = compute_copy_plan(new, src, deployment)
+        assert [item.dst for item in plan.files_to_copy] == [new / "data" / "history-wal"]
+        assert "SQLITE_NOT_CLOSED" not in [w["code"] for w in plan.structured_warnings]
+
+        (src.data_dir / "history-wal-wal").write_bytes(b"not in the database yet")
+        with pytest.raises(ResumeError) as exc:
+            compute_copy_plan(new, src, deployment)
+        assert exc.value.reason is ResumeAbortReason.UNGRACEFUL_SOURCE
+        assert "history-wal-wal" in exc.value.message
+
     def test_a_database_that_is_planned_twice_is_reported_once(self, with_database):
         src, new = with_database
         write_conf_client(new, db_engine="sqlite")

@@ -58,16 +58,18 @@ from ledger_fixtures import (
 from models import V2ControllerDeployment
 from services.docker_service import DockerService
 from services.resume_service import (
+    CopyPlan,
     ResolvedSource,
     ResumeAbortReason,
     ResumeError,
     _expected_purse_name,
+    _show_orders_left_open,
     _validate_purse,
     compute_copy_plan,
     preview_resume,
     _execute_copy_plan,
 )
-from test_copyforward_copyset import link_dir_out_of_tree
+from test_copyforward_copyset import link_dir_out_of_tree, put_a_link_to_a_file
 from test_retirement_fsm import RealSqliteDBManager
 from utils.bot_archiver import BotArchiver
 
@@ -1208,6 +1210,48 @@ class TestJournalInAnExtraPath:
         assert "x.purse.json" in exc.value.message
 
     @pytest.mark.parametrize("extra_path", ["sub/x.purse.json", "sub"])
+    @pytest.mark.parametrize("now", [{"payload": valid_purse_payload("ctrl_b")}, {"raw": "{"}],
+                             ids=["the one of another controller", "nothing that can be read"])
+    def test_whose_it_was_is_known_from_the_old_bot_and_not_from_the_journal(self, tmp_path, extra_path, now):
+        """An older build stored the hash for the id only. The controller is not deployed again."""
+        src, new = make_source(tmp_path), new_instance(tmp_path)
+        (src.data_dir / "sub").mkdir()
+        recorded = sha256_of(write_purse(src, "sub/x.purse.json"))
+        write_controller(src.instance_dir, "old.yml", controller_id="ctrl_a", state_file_name="sub/x.json")
+        write_controller(new, "c.yml", controller_id="ctrl_b")
+
+        def plan():
+            return compute_copy_plan(
+                new, src, make_dep([extra_path]), retirement_evidence=harvested_with(recorded, controller_id="ctrl_a"))
+
+        assert plan().purse_sha256 == {new / "data" / "sub" / "x.purse.json": recorded}
+
+        write_purse(src, "sub/x.purse.json", **now)
+        with pytest.raises(ResumeError) as exc:
+            plan()
+        assert exc.value.reason is ResumeAbortReason.PURSE_CHANGED
+        assert "x.purse.json" in exc.value.message
+        assert recorded in exc.value.message
+
+    def test_it_is_refused_when_nobody_can_say_whose_it_was(self, tmp_path):
+        """Only when there is a hash that was stored for an id only."""
+        src, new = make_source(tmp_path), new_instance(tmp_path)
+        recorded = sha256_of(write_purse(src, "x.purse.json"))
+        write_controller(src.instance_dir, "old.yml", controller_id="ctrl_a", state_file_name="x.json")
+        (src.instance_dir / "conf" / "controllers" / "old.yml").write_text("id: [", encoding="utf-8")
+        write_controller(new, "c.yml", controller_id="ctrl_b")
+
+        with pytest.raises(ResumeError) as exc:
+            compute_copy_plan(new, src, make_dep(["x.purse.json"]),
+                              retirement_evidence=harvested_with(recorded, controller_id="ctrl_a"))
+        assert exc.value.reason is ResumeAbortReason.COPY_IO_ERROR
+        assert "old.yml" in exc.value.message
+
+        plan = compute_copy_plan(new, src, make_dep(["x.purse.json"]),
+                                 retirement_evidence=archived_with(recorded, name="x.purse.json"))
+        assert plan.purse_sha256 == {new / "data" / "x.purse.json": recorded}
+
+    @pytest.mark.parametrize("extra_path", ["sub/x.purse.json", "sub"])
     def test_a_copy_that_is_not_the_one_that_was_checked_is_refused(self, tmp_path, extra_path):
         src, new, plan = self.planned(tmp_path, extra_path)
         checked = plan()
@@ -1295,6 +1339,49 @@ class TestStateFileInAnExtraPath:
             plan(extra_path)
 
         assert exc.value.reason is reason
+
+    @pytest.mark.parametrize("extra_path", ["sub", "sub/x.json"])
+    @pytest.mark.parametrize("unreadable", ["c.yml", "controllers"], ids=["the file", "its folder"])
+    def test_a_controller_file_that_cannot_be_read_once_refuses_the_resume(
+            self, not_flagged, monkeypatch, extra_path, unreadable):
+        """The controller trades another pair now. Passed over, nobody would compare it with the state file that it finds."""
+        _src, new, plan = not_flagged
+        write_controller(new, "c.yml", controller_id="ctrl_a", state_file_name="sub/x.json", trading_pair="ETH-USDT")
+        failures = [PermissionError("locked for a moment")]
+
+        def fails_once(function):
+            def read(path, *args, **kwargs):
+                if path.name == unreadable and failures:
+                    raise failures.pop()
+                return function(path, *args, **kwargs)
+            return read
+
+        monkeypatch.setattr(Path, "open", fails_once(Path.open))
+        monkeypatch.setattr(Path, "iterdir", fails_once(Path.iterdir))
+        with pytest.raises(ResumeError) as exc:
+            plan(extra_path)
+
+        assert failures == []
+        assert exc.value.reason is ResumeAbortReason.CONTROLLER_ID_INVALID
+        assert unreadable in exc.value.message
+
+    def test_a_file_that_goes_over_is_not_said_to_stay_behind(self, tmp_path):
+        src, new = make_source(tmp_path), new_instance(tmp_path)
+        names = ["range_inventory_ladder_ctrl_a.json", "range_inventory_ladder_ctrl_a.purse.json", "mystery.json"]
+        write_ledger(src, names[0])
+        write_purse(src, names[1])
+        (src.data_dir / names[2]).write_text("{}", encoding="utf-8")
+        write_controller(new, "c.yml", controller_id="ctrl_b")
+
+        without = compute_copy_plan(new, src, make_dep())
+        assert {note["name"] for note in without.orphan_notes} == set(names[1:])
+        assert without.decisions == {"ctrl_a": "skipped", "ctrl_b": "fresh_seed"}
+
+        plan = compute_copy_plan(new, src, make_dep(names))
+        assert plan.orphan_notes == []
+        assert plan.decisions == {"ctrl_b": "fresh_seed"}
+        assert [item.dst.name for item in plan.files_to_copy] == names
+        assert "PURSE_IN_EXTRA_PATH" in [warning["code"] for warning in plan.structured_warnings]
 
     def test_one_that_stays_behind_is_not_checked(self, not_flagged):
         src, _new, plan = not_flagged
@@ -1435,6 +1522,47 @@ class TestOrderLeftOpen:
         [warning] = [w for w in plan.structured_warnings if w["code"] == "ORDERS_NOT_KNOWN"]
         assert (warning["controller_id"], warning["ledger_name"]) == ("ctrl_a", "sub/x.json")
         assert "HBOT-1" not in json.dumps(plan.structured_warnings)
+
+    def test_a_sidecar_outside_of_the_source_is_not_read(self, tmp_path, monkeypatch):
+        """It can be the one of another bot, and would give the order to a controller of that."""
+        src, new = make_source(tmp_path), new_instance(tmp_path)
+        write_ledger(src, "own.json", ledger_overrides={"unresolved_orders": [ORDER]})
+        outside = tmp_path / "elsewhere.owner"
+        outside.write_text(json.dumps({"controller_id": "somebody_else"}), encoding="utf-8")
+        put_a_link_to_a_file(src.data_dir / "own.json.owner", outside, monkeypatch)
+        write_controller(new, "c.yml", controller_id="ctrl_b")
+
+        plan = compute_copy_plan(new, src, make_dep())
+
+        assert "somebody_else" not in json.dumps([plan.structured_warnings, plan.decisions, plan.orphan_notes])
+        [warning] = [w for w in plan.structured_warnings if w["code"] == "ORDERS_NOT_KNOWN"]
+        assert "own.json.owner" in warning["message"]
+
+    @pytest.mark.parametrize("unreadable", ["old.yml", "data"], ids=["a controller file of the old bot", "the folder"])
+    def test_what_could_name_a_state_file_and_cannot_be_read_is_reported(self, tmp_path, monkeypatch, unreadable):
+        """The order in it stays unseen then, so the answer must not look as if there were none."""
+        src, new = make_source(tmp_path), new_instance(tmp_path)
+        (src.data_dir / "sub").mkdir()
+        write_ledger(src, "sub/x.json", ledger_overrides={"unresolved_orders": [ORDER]})
+        write_controller(src.instance_dir, "old.yml", controller_id="ctrl_a", state_file_name="sub/x.json")
+        write_controller(new, "c.yml", controller_id="ctrl_b")
+        path = src.data_dir if unreadable == "data" else src.instance_dir / "conf" / "controllers" / unreadable
+        left_open = CopyPlan()
+
+        def fails(function):
+            def read(self, *args, **kwargs):
+                if self == path:
+                    raise PermissionError("locked")
+                return function(self, *args, **kwargs)
+            return read
+
+        monkeypatch.setattr(Path, "open", fails(Path.open))
+        monkeypatch.setattr(Path, "iterdir", fails(Path.iterdir))
+        _show_orders_left_open(src, new, left_open)  # as for a preview that is refused
+
+        [warning] = [w for w in left_open.structured_warnings if w["code"] == "ORDERS_NOT_KNOWN"]
+        assert str(path) in warning["message"]
+        assert "locked" in warning["message"]
 
     @pytest.mark.parametrize("content", ["{", "[]", ""])
     def test_a_state_file_that_stays_behind_and_cannot_be_read_is_reported(self, tmp_path, content):

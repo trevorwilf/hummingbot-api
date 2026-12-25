@@ -28,12 +28,12 @@ import secrets
 import shutil
 import stat
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import partial
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 import yaml
 
@@ -1483,22 +1483,42 @@ def _load_yaml(path: Path) -> dict:
     return data or {}
 
 
-def _iter_staged_controllers(new_instance_dir: Path):
+def _files_in(folder: Path, pattern: str) -> List[Path]:
+    """The entries of ``folder`` that match ``pattern``, sorted. An empty list when there is no such folder. When the
+    folder cannot be read, ``Path.glob`` gives an empty list as well; this raises the ``OSError``."""
+    try:
+        return sorted(path for path in folder.iterdir() if path.match(pattern))
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+
+
+def _iter_staged_controllers(new_instance_dir: Path, on_unreadable: Optional[Callable[[Path, Exception], None]] = None):
     """Yield ``(yaml_path, config_dict)`` for each staged controller YAML.
 
     Reads ``<new_instance>/conf/controllers/*.yml`` — exactly what the new bot
-    will run (§4 note prefers the instance-staged copies). Non-mapping / broken
-    files are skipped with a warning rather than aborting (they are not
-    necessarily range-ladder controllers).
+    will run (§4 note prefers the instance-staged copies). Non-mapping files are
+    skipped (they are not range-ladder controllers). What a file says that cannot be
+    read is not known, and neither is what a folder holds that cannot be read:
+    ``on_unreadable(path, exception)`` decides (API-3.3). It may raise. Without it
+    the file is skipped with a log line.
     """
     controllers_dir = new_instance_dir / "conf" / "controllers"
-    if not controllers_dir.is_dir():
+
+    def unreadable(path: Path, exc: Exception) -> None:
+        logger.warning("Could not read or parse staged controller '%s': %s", path, exc)
+        if on_unreadable is not None:
+            on_unreadable(path, exc)
+
+    try:
+        yaml_paths = _files_in(controllers_dir, "*.yml")
+    except OSError as exc:
+        unreadable(controllers_dir, exc)
         return
-    for yaml_path in sorted(controllers_dir.glob("*.yml")):
+    for yaml_path in yaml_paths:
         try:
             config = _load_yaml(yaml_path)
-        except Exception as exc:  # pragma: no cover - defensive
-            logger.warning("Could not parse staged controller '%s': %s", yaml_path, exc)
+        except Exception as exc:
+            unreadable(yaml_path, exc)
             continue
         if isinstance(config, dict):
             yield yaml_path, config
@@ -1531,10 +1551,19 @@ def _validate_staged_controller_ids(new_instance_dir: Path) -> List[tuple]:
     Raises:
         ResumeError: ``CONTROLLER_ID_INVALID`` on the first C2 violation. The
             old code used ``continue`` here instead, which let the deploy succeed
-            while silently leaving that controller's ledger behind.
+            while silently leaving that controller's ledger behind. The same for a
+            staged file that cannot be read (API-3.3): the bot may read it a moment
+            later, and nobody would have compared that controller with its ledger.
     """
+    def unreadable(path: Path, exc: Exception) -> None:
+        raise ResumeError(
+            ResumeAbortReason.CONTROLLER_ID_INVALID,
+            f"Staged controller config '{path}' could not be read or parsed ({exc}), so it is not known which "
+            f"controller and which ledger it names. Refusing to deploy (CONTRACT C2, fail-closed).",
+        )
+
     staged: List[tuple] = []
-    for yaml_path, config in _iter_staged_controllers(new_instance_dir):
+    for yaml_path, config in _iter_staged_controllers(new_instance_dir, unreadable):
         if config.get("controller_name") != RANGE_LADDER_CONTROLLER_NAME:
             continue
         verdict = classify_controller_id(config.get("id"))
@@ -1636,11 +1665,11 @@ def _warn_orders_of_ledger(source: "ResolvedSource", controller_id: str, ledger_
     return True
 
 
-def _ledgers_of(instance_dir: Path) -> List[tuple]:
+def _ledgers_of(instance_dir: Path, on_unreadable: Callable[[Path, Exception], None]) -> List[tuple]:
     """``(controller_id, ledger_name)`` of each range-ladder controller in the controller files of an instance. An
     absolute ``state_file_name`` is returned as it is. The engine starts no controller with an invalid one."""
     ledgers = []
-    for _yaml_path, config in _iter_staged_controllers(instance_dir):
+    for _yaml_path, config in _iter_staged_controllers(instance_dir, on_unreadable):
         id_verdict = classify_controller_id(config.get("id"))
         name_verdict = classify_state_file_name(config.get("state_file_name"))
         if (config.get("controller_name") == RANGE_LADDER_CONTROLLER_NAME and id_verdict.is_valid
@@ -1654,21 +1683,36 @@ def _show_orders_left_open(source: "ResolvedSource", new_instance_dir: Path, pla
 
     Its own controller files say where the state files are, also of a controller that is not deployed again. The
     controller files to deploy name the ones that go over. A file that is only known by its name or its owner sidecar
-    counts for a controller without one of these: next to one it is older and says nothing about today."""
+    counts for a controller without one of these: next to one it is older and says nothing about today.
+
+    What cannot be read on the way there is reported: a state file with an order in it could stay unseen because of it."""
+    def unreadable(path: Path, exc: Exception) -> None:
+        plan._warn_structured(
+            "ORDERS_NOT_KNOWN",
+            f"'{path}' cannot be read, so it is not known whether the old bot left an order open in a state file that is "
+            f"not shown here: {exc}",
+            controller_id=None,
+            ledger_name=None,
+        )
+
     seen, known = set(), set()
-    for controller_id, ledger_name in _ledgers_of(source.instance_dir) + _ledgers_of(new_instance_dir):
+    ledgers = _ledgers_of(source.instance_dir, unreadable) + _ledgers_of(new_instance_dir, unreadable)
+    for controller_id, ledger_name in ledgers:
         if Path(ledger_name) in seen:
             continue
         seen.add(Path(ledger_name))
         if _warn_orders_of_ledger(source, controller_id, ledger_name, plan):
             known.add(controller_id)
-    if not source.data_dir.is_dir():
+    try:
+        json_paths = _files_in(source.data_dir, "*.json")
+    except OSError as exc:
+        unreadable(source.data_dir, exc)
         return
-    for json_path in sorted(source.data_dir.glob("*.json")):
+    for json_path in json_paths:
         name = json_path.name
         if Path(name) in seen or _is_excluded(name) or name.endswith(".purse.json") or name == "resume.manifest.json":
             continue
-        controller_id = _source_ledger_controller_id(json_path)
+        controller_id = _source_ledger_controller_id(json_path, source, unreadable)
         if controller_id is not None and controller_id not in known:
             _warn_orders_of_ledger(source, controller_id, name, plan)
 
@@ -2069,11 +2113,9 @@ def _state_declares_purse(state_payload) -> bool:
     return isinstance(state_payload, dict) and state_payload.get("purse_initialized") is True
 
 
-def _retired_purse_hashes(
-    evidence: Optional[dict], controller_id: Optional[str], purse_name: str
-) -> "tuple[set, Counter]":
-    """The SHA-256 that a purse journal had when its bot was retired (API-3.3): those that are stored for this file, and
-    those that are stored for its controller id only, each as often as it was stored.
+def _retired_purse_hashes(evidence: Optional[dict], purse_name: str) -> "tuple[set, Dict[Optional[str], Counter]]":
+    """The SHA-256 that a purse journal had when its bot was retired (API-3.3): those that are stored for this file, and,
+    by controller id, those that are stored for an id only, each as often as it was stored.
 
     The archive has the hash of every file below ``data/`` (API-3.2), and the harvest right before it has the one of
     each journal. Both saw the same stopped bot, unless the container ran again in between (``earlier_exit``): then the
@@ -2087,23 +2129,44 @@ def _retired_purse_hashes(
     archived = ((evidence.get("archive") or {}).get("sha256") or {}).get(f"data/{name}")
     snapshots = [] if "earlier_exit" in evidence else evidence.get("purse_snapshots") or []
     of_the_file = {archived, *(entry.get("sha256") for entry in snapshots if entry.get("purse_name") == name)} - {None}
-    of_the_id = Counter(entry["sha256"] for entry in snapshots
-                        if "purse_name" not in entry and entry.get("controller_id") == controller_id and entry.get("sha256"))
-    return of_the_file, of_the_id
+    of_the_ids: Dict[Optional[str], Counter] = defaultdict(Counter)
+    for entry in snapshots:
+        if "purse_name" not in entry and entry.get("sha256"):
+            of_the_ids[entry.get("controller_id")][entry["sha256"]] += 1
+    return of_the_file, of_the_ids
 
 
-def _journals_of_id(source: "ResolvedSource", controller_id: Optional[str]) -> Dict[Path, Optional[str]]:
-    """The purse journals of a controller id in the source, each with the SHA-256 that it has now, or None when it is not
-    there or cannot be read. The controller files of the source name them, as they did for the harvest, which took the
-    default name for an absolute or invalid ``state_file_name``. Empty when the source has no such file."""
-    journals: Dict[Path, Optional[str]] = {}
-    for _yaml_path, config in _iter_staged_controllers(source.instance_dir):
+def _purses_of_source(source: "ResolvedSource") -> List[tuple]:
+    """``(controller_id, path below data/)`` of each purse journal that the controller files of the source name, as they
+    did for the harvest, which took the default name for an absolute or invalid ``state_file_name``.
+
+    Raises:
+        ResumeError: ``COPY_IO_ERROR`` when one of them cannot be read. Whose journal is whose is not known then.
+    """
+    def unreadable(path: Path, exc: Exception) -> None:
+        raise ResumeError(
+            ResumeAbortReason.COPY_IO_ERROR,
+            f"'{path}' of the old bot cannot be read ({exc}), so its purse journals cannot be compared with the ones "
+            f"that were recorded when it was retired. Refusing to resume.",
+        )
+
+    purses = []
+    for _yaml_path, config in _iter_staged_controllers(source.instance_dir, unreadable):
         verdict = classify_controller_id(config.get("id"))
-        if (config.get("controller_name") != RANGE_LADDER_CONTROLLER_NAME or not verdict.is_valid
-                or verdict.canonical != controller_id):
-            continue
-        ledger_name = _ledger_name_in_data(config, controller_id) or _expected_ledger_name(controller_id, None)
-        name = Path(_expected_purse_name(ledger_name))
+        if config.get("controller_name") == RANGE_LADDER_CONTROLLER_NAME and verdict.is_valid:
+            ledger_name = (_ledger_name_in_data(config, verdict.canonical)
+                           or _expected_ledger_name(verdict.canonical, None))
+            purses.append((verdict.canonical, Path(_expected_purse_name(ledger_name))))
+    return purses
+
+
+def _journals_of_id(
+    source: "ResolvedSource", controller_id: Optional[str], purses: List[tuple]
+) -> Dict[Path, Optional[str]]:
+    """The purse journals of a controller id among ``purses`` (:func:`_purses_of_source`), each with the SHA-256 that it
+    has now, or None when it is not there or cannot be read."""
+    journals: Dict[Path, Optional[str]] = {}
+    for name in {name for owner, name in purses if owner == controller_id}:
         try:
             path = _assert_contained(source.data_dir / name, source.data_dir, "source purse path", controller_id)
             journals[name] = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -2118,30 +2181,42 @@ def _compare_purse_with_retirement(
 ) -> bool:
     """True when the retirement stored a hash of this journal, and it is the same. False when it stored none.
 
+    What is stored for an id only was stored for the one that the old bot's own controller files give to this file. What
+    the journal says itself can have changed since. ``controller_id`` counts only when none of them names the file.
+
     Raises:
         ResumeError: ``PURSE_CHANGED`` when one that it stored is another. That includes an archive and a harvest that
             differ from each other: the journal changed between the two, and nobody can say which is right. Of the
-            hashes that are stored for the id only, one is lost when no journal has it any more. Then this journal is
+            hashes that are stored for an id only, one is lost when no journal has it any more. Then this journal is
             refused, unless it is one of the stored ones itself. It is not when another file has the same content: one
-            of the two was put in the place of the lost one.
+            of the two was put in the place of the lost one. ``COPY_IO_ERROR``: :func:`_purses_of_source`.
     """
-    of_the_file, of_the_id = _retired_purse_hashes(evidence, controller_id, purse_name)
-    journals = {**_journals_of_id(source, controller_id), Path(purse_name): sha256}
-    present = Counter(journals.values())
-    lost = of_the_id - present
-    is_one_of_the_id = present[sha256] <= of_the_id[sha256]
-    if of_the_file - {sha256} or (lost and not is_one_of_the_id):
-        recorded = ", ".join(sorted((of_the_file - {sha256}) | set(lost)))
-        twins = sorted(name.as_posix() for name, other in journals.items() if other == sha256 and name != Path(purse_name))
+    name = Path(purse_name)
+    of_the_file, of_the_ids = _retired_purse_hashes(evidence, purse_name)
+    recorded, others, twins = bool(of_the_file), of_the_file - {sha256}, set()
+    if of_the_ids:
+        purses = _purses_of_source(source)
+        for owner in {owner for owner, purse in purses if purse == name} or {controller_id}:
+            journals = {**_journals_of_id(source, owner, purses), name: sha256}
+            present = Counter(journals.values())
+            if present[sha256] <= of_the_ids[owner][sha256]:
+                recorded = True
+                continue
+            lost = set(of_the_ids[owner] - present)
+            if lost:
+                others |= lost
+                twins |= {other.as_posix() for other, content in journals.items() if content == sha256 and other != name}
+    if others:
         raise ResumeError(
             ResumeAbortReason.PURSE_CHANGED,
             f"Controller '{controller_id}': the purse journal '{src_purse}' is not the one that was "
-            f"recorded when its bot was retired (SHA-256 {sha256} now, {recorded} then). It was "
+            f"recorded when its bot was retired (SHA-256 {sha256} now, {', '.join(sorted(others))} then). It was "
             f"changed during or after the retirement, or the bot ran again. Refusing to deploy: put the "
             f"recorded journal back, or retire the bot again if it ran again."
-            + (f" The same content is in '{', '.join(twins)}', so one of them is a copy of the other." if twins else ""),
+            + (f" The same content is in '{', '.join(sorted(twins))}', so one of them is a copy of the other."
+               if twins else ""),
         )
-    return bool(of_the_file or is_one_of_the_id)
+    return recorded
 
 
 def _plan_purse(
@@ -2212,10 +2287,12 @@ def _plan_purse(
     # Purse ABSENT. A hash that is stored for the id only counts when no journal of that id has it any more, and only
     # for a journal that the bot could have had: one that its own controller files name.
     declared = ledger_present and _state_declares_purse(state_payload)
-    of_the_file, of_the_id = _retired_purse_hashes(retirement_evidence, controller_id, purse_name)
-    journals = _journals_of_id(source, controller_id) or {Path(purse_name): None}
-    lost = of_the_id - Counter(journals.values())
-    if declared or of_the_file or (lost and Path(purse_name) in journals):
+    of_the_file, of_the_ids = _retired_purse_hashes(retirement_evidence, purse_name)
+    lost = False
+    if of_the_ids[controller_id]:
+        journals = _journals_of_id(source, controller_id, _purses_of_source(source)) or {Path(purse_name): None}
+        lost = Path(purse_name) in journals and bool(of_the_ids[controller_id] - Counter(journals.values()))
+    if declared or of_the_file or lost:
         evidence = (
             f"its state file '{src_ledger.name}' declares 'purse_initialized: true'" if declared
             else "its bot had a purse journal when it was retired"
@@ -2446,22 +2523,32 @@ def _plan_controller(
 # Reverse scan, sqlite, extra paths
 # ---------------------------------------------------------------------------
 
-def _source_ledger_controller_id(json_path: Path) -> Optional[str]:
+def _source_ledger_controller_id(
+    json_path: Path, source: "ResolvedSource", on_unreadable: Optional[Callable[[Path, Exception], None]] = None
+) -> Optional[str]:
     """Best-effort controller id for a source ``*.json`` — from its ``.owner``
     sidecar if present and parseable, else from a default ``range_inventory_
     ladder_<id>.json`` filename. Returns ``None`` if it is not identifiable as a
-    ladder ledger. Never raises (this is logging-only classification)."""
+    ladder ledger. Never raises (this is logging-only classification).
+
+    A sidecar that leads out of the source ``data/`` is not read: it can be the one of
+    another bot (API-3.3). ``on_unreadable(sidecar, exception)`` is told of one that is
+    there but could not be read, when the filename does not give the id either."""
     owner = Path(f"{json_path}.owner")
-    if owner.exists():
-        try:
+    unreadable = None
+    try:
+        _assert_contained(owner, source.data_dir, "source owner sidecar path", "unknown")
+        if owner.exists():
             marker = json.loads(owner.read_text(encoding="utf-8"))
             if isinstance(marker, dict) and marker.get("controller_id"):
                 return marker["controller_id"]
-        except (OSError, ValueError):
-            pass
+    except (ResumeError, OSError, ValueError) as exc:
+        unreadable = exc
     match = re.fullmatch(r"range_inventory_ladder_(.+)\.json", json_path.name)
     if match:
         return match.group(1)
+    if unreadable is not None and on_unreadable is not None:
+        on_unreadable(owner, unreadable)
     return None
 
 
@@ -2472,9 +2559,12 @@ def _record_orphan(plan: CopyPlan, name: str, category: str, message: str) -> No
     plan.orphan_notes.append({"name": name, "category": category, "note": message})
 
 
-def _scan_orphan_source_ledgers(source: "ResolvedSource", deployed_ids: set, handled_names: set, plan: CopyPlan) -> None:
+def _scan_orphan_source_ledgers(
+    source: "ResolvedSource", deployed_ids: set, handled_names: set, extra_names: set, plan: CopyPlan
+) -> None:
     """Classify source ``*.json`` / ``*.purse.json`` files not carried by the copy
-    plan (§6 table: skip; F14: make the skip visible).
+    plan (§6 table: skip; F14: make the skip visible). ``extra_names`` has the paths that
+    ``resume_extra_paths`` brings along: none of these stays behind.
 
     Read-only: an identifiable ledger for a controller NOT in this deploy still
     gets a ``skipped`` decision (unchanged); every OTHER unmatched file — an orphan
@@ -2488,7 +2578,7 @@ def _scan_orphan_source_ledgers(source: "ResolvedSource", deployed_ids: set, han
         # Handled ledgers/owner/purse, the never-copy list, and the manifest itself
         # are accounted for — skip them silently. ``*.purse.json`` matches the
         # *.json glob, so a COPIED controller's purse is caught here by handled_names.
-        if name in handled_names or _is_excluded(name) or name == "resume.manifest.json":
+        if name in handled_names or Path(name) in extra_names or _is_excluded(name) or name == "resume.manifest.json":
             continue
         if name.endswith(".purse.json"):
             # A purse journal carried by no copied controller (its controller is not
@@ -2501,7 +2591,7 @@ def _scan_orphan_source_ledgers(source: "ResolvedSource", deployed_ids: set, han
                 f"controller in this deploy — left behind (not copied forward).",
             )
             continue
-        orphan_id = _source_ledger_controller_id(json_path)
+        orphan_id = _source_ledger_controller_id(json_path, source)
         if orphan_id is None:
             # F14: an unidentified *.json matching no copy kind — not a ladder ledger
             # and no readable '.owner' sidecar. The old scan dropped it silently.
@@ -2658,7 +2748,7 @@ def _check_purse_of_extra_path(
     try:
         controller_id = json.loads(raw).get("controller_id")
     except (ValueError, AttributeError, RecursionError):
-        controller_id = None  # the hash of an older build is then not found, the one of the file is
+        controller_id = None  # the controller files of the source can still say whose it was
     sha256 = hashlib.sha256(raw).hexdigest()
     _compare_purse_with_retirement(src, sha256, retirement_evidence, controller_id, str(name), source)
     plan.purse_sha256[dst] = sha256
@@ -2748,9 +2838,10 @@ def _plan_extra_paths(
                     CopyItem(src=resolve_contained(file), dst=new_data_dir / name, controller_id=None, kind="extra")
                 )
         for name, file in files.items():
-            if _database_of(file, resolve_contained) is not None:
+            database = _database_of(file, resolve_contained)
+            if database is not None:
                 _refuse_linked_database(file)
-                if file.name.endswith("-wal"):
+                if file.name.endswith("-wal") and file != database:  # a database can have such a name itself
                     _check_wal(file, name.as_posix(), plan, accept_ungraceful)
             if file.name.endswith(".purse.json"):
                 _check_purse_of_extra_path(file, name, source, new_data_dir, plan, retirement_evidence)
@@ -2867,7 +2958,7 @@ def compute_copy_plan(
             handled_names.add(_expected_purse_name(handled))
 
     # Source ledgers for controllers NOT in this deploy -> skipped (logged).
-    _scan_orphan_source_ledgers(source, deployed_ids, handled_names, plan)
+    _scan_orphan_source_ledgers(source, deployed_ids, handled_names, extra_names, plan)
     _show_orders_left_open(source, new_instance_dir, plan)
 
     # SQLite half — only for sqlite deployments.
