@@ -28,6 +28,7 @@ from services.resume_service import (
 )
 from models.bot_orchestration import validate_safe_config_name
 from services.gateway_service import GatewayService
+from utils.bot_archiver import BotArchiver
 from utils.file_system import fs_util
 from utils.gateway_certs import ensure_gateway_certs, gateway_certs_dir
 
@@ -59,6 +60,9 @@ _STAGING_NAME_ATTEMPTS = 5
 
 # The only form of DOCKER_BOT_NETWORK_MODE: the network of one container, by its name or id.
 _VPN_NETWORK_MODE = re.compile(r"container:[A-Za-z0-9][A-Za-z0-9_.-]*")
+
+# What Docker says of a container in which no bot runs.
+_STOPPED = ("created", "exited", "dead", "removing")
 
 
 def _image_repository(image: str) -> str:
@@ -533,17 +537,21 @@ class DockerService:
             return self._failure("Could not list exited containers")
 
     def clean_exited_containers(self):
-        """Remove this API's own exited bot containers.
+        """Archive and remove this API's own exited bot containers.
 
         Not `containers.prune()`: that removes every exited container on the daemon,
         and this daemon is shared with other projects' containers. A container is ours
         to remove only if it owns a `bots/instances/<name>` directory -- the same
         ownership marker `routers.docker.remove_container` checks. On the NAS Gateway
         is never removed, also not when an old folder has its name.
+
+        Such a folder also means that the bot is not archived yet: an archive takes the
+        folder away. So it is archived first, locally, and read back. When that fails, the
+        container and the folder stay, and the answer names them.
         """
         try:
             exited = self.client.containers.list(filters={"status": "exited"}, all=True)
-            removed = []
+            removed, kept = [], []
             for container in exited:
                 if container.name == GatewayService.GATEWAY_CONTAINER_NAME and runs_on_the_nas(settings.security):
                     continue
@@ -552,9 +560,18 @@ class DockerService:
                 except ValueError:
                     continue
                 if os.path.isdir(instance_dir):
+                    try:
+                        BotArchiver().archive_locally(container.name, instance_dir)
+                    except Exception as e:
+                        logger.error(f"Archive failed, container {container.name} is kept: {e}")
+                        kept.append(container.name)
+                        continue
                     container.remove()
                     removed.append(container.name)
-            return {"success": True, "message": f"Removed {len(removed)} exited bot container(s): {removed}."}
+            message = f"Removed {len(removed)} exited bot container(s): {removed}."
+            if kept:
+                return self._failure(f"{message} Kept, because the archive failed: {kept}.", error="archive_failed")
+            return {"success": True, "message": message}
         except DockerException as e:
             logger.error(f"Error removing exited bot containers: {e}")
             return self._failure("Could not remove exited containers")
@@ -596,6 +613,27 @@ class DockerService:
             raise NotFound(f"'{container_name}' is no name, but the id of container '{container.name}'")
         return container
 
+    def stop_for_removal(self, container_name):
+        """Stop the container of exactly this name, before its folder is archived and deleted.
+
+        Success means that it was seen stopped: a bot that still runs would trade on without its folder, and what it
+        writes after the archive would be lost.
+        """
+        try:
+            container = self._container_named(container_name)
+            if container.status not in _STOPPED:
+                container.stop()
+                container.reload()
+            if container.status not in _STOPPED:
+                logger.error(f"Container {container_name} did not stop, its status is {container.status}")
+                return self._failure(f"Container '{container_name}' did not stop")
+            return {"success": True, "message": f"Container {container_name} is stopped."}
+        except NotFound:
+            return self._failure(f"No such container: {container_name}", error="not_found")
+        except DockerException as e:
+            logger.error(f"Error stopping container {container_name}: {e}")
+            return self._failure(f"Could not stop container '{container_name}'")
+
     def start_container(self, container_name):
         """Start a stopped bot again, only behind the VPN like a new one.
 
@@ -631,14 +669,17 @@ class DockerService:
         """Get the status of a container"""
         try:
             container = self.client.containers.get(container_name)
+            # NB: attrs["State"] is a dict — getattr() on it always
+            # returned None, which made exit codes unobservable.
+            state = container.attrs.get("State") or {}
             return {
                 "success": True,
                 "state": {
                     "status": container.status,
                     "running": container.status == "running",
-                    # NB: attrs["State"] is a dict — getattr() on it always
-                    # returned None, which made exit codes unobservable.
-                    "exit_code": (container.attrs.get("State") or {}).get("ExitCode")
+                    "exit_code": state.get("ExitCode"),
+                    # The last start. Docker keeps it after the exit, so it tells one process from the next.
+                    "started_at": state.get("StartedAt"),
                 }
             }
         except NotFound:

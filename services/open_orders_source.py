@@ -8,6 +8,8 @@ from typing import Any, Dict, List, Optional
 
 NONKYC_ORDERS_PATH = "/account/orders"
 _NONKYC_PAGE_SIZE = 500
+# The states of an order that can no longer trade. Every other one counts as open, also one that is not known here.
+NONKYC_CLOSED_STATES = ("filled", "cancelled", "canceled", "expired", "rejected")
 
 
 class OpenOrdersNotAskable(Exception):
@@ -21,24 +23,36 @@ def _may_be_of(order: Dict[str, Any], symbol: str) -> bool:
     return len(assets) != 2 or "".join(assets) == re.sub("[^A-Z0-9]", "", symbol.upper())
 
 
+async def _nonkyc_page(connector, symbol: str, skip: int, **state) -> Dict[str, Dict[str, Any]]:
+    """One page of the account's orders on the pair, by the id that the exchange gave them."""
+    page = await connector._api_get(
+        path_url=NONKYC_ORDERS_PATH,
+        params={"symbol": symbol, **state, "limit": str(_NONKYC_PAGE_SIZE), "skip": str(skip)},
+        is_auth_required=True,
+    )
+    if not isinstance(page, list):
+        raise ValueError(f"The exchange answered with {type(page).__name__}, not with a list of orders")
+    return {order.get("id") or order["_id"]: order for order in page}
+
+
 async def _nonkyc_open_orders(connector, trading_pair: str) -> List[Optional[str]]:
+    """Asks twice: for all orders that the exchange calls active, and for one page of orders in any state.
+
+    Nothing here proves that "active" includes an order that is new or filled in part. One that it leaves out is found on
+    the second page, as long as it is among those orders that the exchange lists first."""
     symbol = await connector.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
     received = {}
     while True:
-        page = await connector._api_get(
-            path_url=NONKYC_ORDERS_PATH,
-            params={"symbol": symbol, "status": "active", "limit": str(_NONKYC_PAGE_SIZE), "skip": str(len(received))},
-            is_auth_required=True,
-        )
-        if not isinstance(page, list):
-            raise ValueError(f"The exchange answered with {type(page).__name__}, not with a list of orders")
-        if not page:
+        new = await _nonkyc_page(connector, symbol, len(received), status="active")
+        if not new:
             break
-        new = {order.get("id") or order["_id"]: order for order in page}
         if received.keys() >= new.keys():
             raise ValueError("The exchange repeats its orders, so it is not known whether these are all")
         # Until a page is empty: the exchange may give fewer than it was asked for.
         received.update(new)
+    for order_id, order in (await _nonkyc_page(connector, symbol, 0)).items():
+        if str(order.get("status")).lower() not in NONKYC_CLOSED_STATES:
+            received.setdefault(order_id, order)
     return [order["userProvidedId"] for order in received.values() if _may_be_of(order, symbol)]
 
 

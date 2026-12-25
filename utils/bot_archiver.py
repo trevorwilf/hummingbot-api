@@ -11,17 +11,24 @@ from botocore.exceptions import NoCredentialsError
 
 logger = logging.getLogger(__name__)
 
-# The files of an instance by their path in it: size and SHA-256. A link has the size 0 and its target.
-Contents = Dict[str, Tuple[int, str]]
+# Size and SHA-256 of a file. A link has the size 0 and its target.
+File = Tuple[int, str]
+# The files of an instance by their path in it. Below data/ there is no link.
+Contents = Dict[str, File]
 
 
 class ArchiveError(Exception):
     """The archive is not known to hold everything that the instance folder holds."""
 
 
-def _read_file(file) -> Tuple[int, str]:
+def _read_file(file) -> File:
     digest = hashlib.file_digest(file, "sha256").hexdigest()
     return file.tell(), digest
+
+
+def _read_path(path: str) -> File:
+    with open(path, "rb") as file:
+        return _read_file(file)
 
 
 def _folder_contents(folder: str) -> Contents:
@@ -34,10 +41,12 @@ def _folder_contents(folder: str) -> Contents:
             path = os.path.join(root, name)
             relative = os.path.relpath(path, folder).replace(os.sep, "/")
             if os.path.islink(path):
+                if f"{relative}/".startswith("data/"):
+                    # Its content would not be in the archive, and the link can lead into the folder that is deleted.
+                    raise ArchiveError(f"'{relative}' is a link, not a state file or a journal itself")
                 contents[relative] = (0, f"-> {os.readlink(path)}")
             else:
-                with open(path, "rb") as file:
-                    contents[relative] = _read_file(file)
+                contents[relative] = _read_path(path)
     return contents
 
 
@@ -100,7 +109,7 @@ class BotArchiver:
 
         archive_name = f"{instance_name}_archive.tar.gz"
         archive_path = os.path.join('bots', 'archived', archive_name)
-        contents = self._compress_and_read_back(instance_dir, archive_path)
+        contents, written = self._compress_and_read_back(instance_dir, archive_path)
 
         try:
             self.s3.upload_file(archive_path, bucket_name, archive_name)
@@ -109,22 +118,19 @@ class BotArchiver:
             # removes the container after one.
             logger.error("Credentials not available for AWS S3.")
             raise
-        self._read_back_from_s3(archive_path, bucket_name, archive_name)
+        self._read_back_from_s3(written, f"{archive_path}.from_s3", bucket_name, archive_name)
         logger.info(f"Archive {archive_name} uploaded successfully to S3.")
         os.remove(archive_path)  # Remove the local archive file
         self._delete_instance(instance_dir)
         return _summary(contents)
 
-    def _read_back_from_s3(self, archive_path, bucket_name, archive_name):
-        copy_path = f"{archive_path}.from_s3"
+    def _read_back_from_s3(self, written: File, copy_path, bucket_name, archive_name):
+        """``written`` is the archive as it was when it was compared with the instance folder. The local file is not read
+        again for this: it can have been damaged before the upload, and S3 then holds the same damage."""
         try:
             self.s3.download_file(bucket_name, archive_name, copy_path)
-            digests = []
-            for path in (archive_path, copy_path):
-                with open(path, "rb") as file:
-                    digests.append(_read_file(file))
-            if digests[0] != digests[1]:
-                raise ArchiveError(f"S3 does not hold what was uploaded as {archive_name}")
+            if _read_path(copy_path) != written:
+                raise ArchiveError(f"S3 does not hold the archive that was written as {archive_name}")
         finally:
             if os.path.exists(copy_path):
                 os.remove(copy_path)
@@ -134,16 +140,19 @@ class BotArchiver:
         shutil.make_archive(output_path.replace('.tar.gz', ''), 'gztar', source_dir)
         logger.info(f"Compressed {source_dir} into {output_path}")
 
-    def _compress_and_read_back(self, instance_dir, archive_path) -> Contents:
+    def _compress_and_read_back(self, instance_dir, archive_path) -> Tuple[Contents, File]:
+        """What is in the archive, and the archive file itself."""
         try:
             self.compress_directory(instance_dir, archive_path)
+            # Before the contents, so that a change between the two readings cannot go unnoticed.
+            written = _read_path(archive_path)
             contents = _tar_contents(archive_path)
             _compare(_folder_contents(instance_dir), contents)
         except BaseException:
             if os.path.exists(archive_path):
                 os.remove(archive_path)  # nobody must take it for the archive
             raise
-        return contents
+        return contents, written
 
     @staticmethod
     def _copy_and_read_back(instance_dir, archive_path) -> Contents:
@@ -169,7 +178,7 @@ class BotArchiver:
     def archive_locally(self, instance_name, instance_dir, compress=False):
         if compress:
             archive_path = os.path.join('bots', 'archived', f"{instance_name}_archive.tar.gz")
-            contents = self._compress_and_read_back(instance_dir, archive_path)
+            contents, _ = self._compress_and_read_back(instance_dir, archive_path)
         else:
             contents = self._copy_and_read_back(instance_dir, os.path.join('bots', 'archived', instance_name))
         if hasattr(os, "sync"):

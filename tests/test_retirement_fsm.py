@@ -478,33 +478,38 @@ class CrashDuringAckWaitMQTT(StubMQTT):
         return answer
 
 
-def open_order(client_order_id, order_id="1", symbol="XMR/USDT"):
-    """An open order as NonKYC lists it."""
-    return {"id": order_id, "userProvidedId": client_order_id, "status": "Active", "market": {"symbol": symbol}}
+def open_order(client_order_id, order_id="1", symbol="XMR/USDT", status="Active"):
+    """An order as NonKYC lists it."""
+    return {"id": order_id, "userProvidedId": client_order_id, "status": status, "market": {"symbol": symbol}}
 
 
 class StubExchange:
     """The API's own connector of the account, at the boundary to the exchange. ``open_orders`` is what
-    NonKYC shows, and ``error`` what it answers instead."""
+    NonKYC has, and ``error`` what it answers instead. ``active_states`` are those that its filter
+    "active" lets through; which ones the real filter does is not known here."""
 
     client_order_id_prefix = "HBOT"
 
-    def __init__(self, open_orders=(), error=None):
+    def __init__(self, open_orders=(), error=None, active_states=("New", "Active", "Partly Filled")):
         self.open_orders = list(open_orders)
         self.error = error
+        self.active_states = active_states
         self.asked = []
 
     async def exchange_symbol_associated_to_pair(self, trading_pair):
         return trading_pair.replace("-", "/")
 
     async def _api_get(self, path_url, params, is_auth_required):
-        assert (path_url, params["status"], is_auth_required) == ("/account/orders", "active", True)
+        assert (path_url, is_auth_required) == ("/account/orders", True)
         if self.error is not None:
             raise self.error
-        first = int(params["skip"])
-        if first == 0:
-            self.asked.append(params["symbol"])
-        return self.open_orders[first:first + int(params["limit"])]
+        orders, first = self.open_orders, int(params["skip"])
+        if "status" in params:
+            assert params["status"] == "active"
+            orders = [order for order in orders if order["status"] in self.active_states]
+            if first == 0:
+                self.asked.append(params["symbol"])
+        return orders[first:first + int(params["limit"])]
 
 
 class StubConnectorService:
@@ -520,10 +525,11 @@ class StubConnectorService:
 class StubDockerManager:
     """The docker daemon boundary — the unavoidable external."""
 
-    def __init__(self, exit_code=0, remove_success=True, status="exited"):
+    def __init__(self, exit_code=0, remove_success=True, status="exited", started_at="2020-01-01T00:00:00.123456789Z"):
         self.exit_code = exit_code
         self.remove_success = remove_success
         self.status = status
+        self.started_at = started_at  # as Docker writes it, with nanoseconds
         self.stop_calls = []
         self.status_calls = []
         self.remove_calls = []
@@ -535,8 +541,12 @@ class StubDockerManager:
         self.status_calls.append(name)
         return {
             "success": True,
-            "state": {"status": self.status, "running": self.status == "running", "exit_code": self.exit_code},
+            "state": {"status": self.status, "running": self.status == "running", "exit_code": self.exit_code,
+                      "started_at": self.started_at},
         }
+
+    def stop_for_removal(self, name):
+        return {"success": True, "message": ""}
 
     def remove_container(self, name, force=True):
         self.remove_calls.append((name, force))
@@ -647,12 +657,25 @@ def bots_dir(tmp_path, monkeypatch):
     return tmp_path / "bots"
 
 
-def make_instance(bots_dir, name):
+def make_deployment_files(bots_dir, name, controllers, account="acct"):
+    """What a deployment of ``controllers`` writes besides their own files: the script config that names them, and the
+    bot's copy of the account's connector file."""
+    conf = bots_dir / "instances" / name / "conf"
+    for folder in (conf / "scripts", conf / "connectors", bots_dir / "credentials" / account / "connectors"):
+        folder.mkdir(parents=True, exist_ok=True)
+    (conf / "scripts" / f"{name}.yml").write_text(yaml.safe_dump({
+        "script_file_name": "v2_with_controllers.py", "controllers_config": controllers}))
+    for connectors in (conf / "connectors", bots_dir / "credentials" / account / "connectors"):
+        (connectors / "nonkyc.yml").write_text("connector: nonkyc\n")
+
+
+def make_instance(bots_dir, name, account="acct"):
     """The instance folder that the container ``name`` runs on, with a controller that trades XMR-USDT."""
     folder = bots_dir / "instances" / name / "conf" / "controllers"
     folder.mkdir(parents=True)
     (folder / "ladder.yml").write_text(yaml.safe_dump({
         "id": "ladder", "controller_name": "pmm_simple", "connector_name": "nonkyc", "trading_pair": "XMR-USDT"}))
+    make_deployment_files(bots_dir, name, ["ladder.yml"], account)
 
 
 @pytest.fixture
@@ -1400,7 +1423,7 @@ class TestOnlyWhatIsKnown:
         """The real DockerService catches the exception of the daemon and answers with a failure. The
         next attempt succeeds, so the evidence is complete, but an exception anywhere ends unverified."""
         await seed_bot_run(db, run_status="RUNNING")
-        container = MagicMock(status="exited", attrs={"State": {"ExitCode": 0}})
+        container = MagicMock(status="exited", attrs={"State": {"ExitCode": 0, "StartedAt": "2020-01-01T00:00:00Z"}})
         container.name = "bot1"
         lookups = []
 
@@ -2053,7 +2076,7 @@ class TestContainerExitCode:
         service = DockerService.__new__(DockerService)
         container = MagicMock()
         container.status = "exited"
-        container.attrs = {"State": {"ExitCode": exit_code}}
+        container.attrs = {"State": {"ExitCode": exit_code, "StartedAt": "2026-07-16T12:00:00.123456789Z"}}
         service.client = MagicMock()
         service.client.containers.get.return_value = container
         return service
@@ -2067,3 +2090,8 @@ class TestContainerExitCode:
     def test_nonzero_exit_code_extracted(self):
         status = self._service(137).get_container_status("bot1")
         assert status["state"]["exit_code"] == 137
+
+    def test_the_last_start_is_extracted(self):
+        """It tells the process that ended from the one that reported its stop (API-3.2)."""
+        status = self._service(0).get_container_status("bot1")
+        assert status["state"]["started_at"] == "2026-07-16T12:00:00.123456789Z"

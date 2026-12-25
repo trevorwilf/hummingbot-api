@@ -20,6 +20,7 @@ _STATUS_BY_ERROR = {
     "outside_vpn": 409,
     "bot_image": 409,
     "docker_error": 502,
+    "archive_failed": 500,
 }
 
 
@@ -167,10 +168,12 @@ async def exited_containers(name_filter: str = None, docker_service: DockerServi
 @router.post("/clean-exited-containers", dependencies=[Depends(refuse_during_retirement)])
 async def clean_exited_containers(docker_service: DockerService = Depends(get_docker_service)):
     """
-    Remove this API's own exited bot containers to free up space.
+    Archive this API's own exited bots locally and remove their containers.
 
     NOTE: Only removes containers that own a bots/instances/<name> directory. An
-    unrelated exited container on the shared Docker daemon is left in place.
+    unrelated exited container on the shared Docker daemon is left in place. The
+    directory moves to bots/archived, and only an archive that was read back lets
+    its container go.
 
     Args:
         docker_service: Docker service dependency
@@ -180,9 +183,11 @@ async def clean_exited_containers(docker_service: DockerService = Depends(get_do
 
     Raises:
         HTTPException: 409 while a bot is being stopped and archived
+        HTTPException: 500 if an archive failed; that container and its directory stay, the others are removed
         HTTPException: 502 if the Docker daemon refused or could not be reached
     """
-    return _or_http_error(docker_service.clean_exited_containers())
+    # An archive reads every file several times, so it does not run in the event loop.
+    return _or_http_error(await asyncio.to_thread(docker_service.clean_exited_containers))
 
 
 @router.post("/remove-container/{container_name}",
@@ -201,6 +206,9 @@ async def remove_container(
     after its instance verbatim, and owns the bots/instances/<container_name> directory that this
     endpoint archives; an unrelated container on the host has no such directory and is refused.
 
+    A container that still runs is stopped first. This is no retirement: nobody waits for the bot to
+    cancel its orders, and nothing is verified. Use /bot-orchestration/stop-and-archive-bot for a bot that trades.
+
     Args:
         container_name: Name of the bot container to remove
         archive_locally: Whether to archive data locally (default: True)
@@ -216,8 +224,15 @@ async def remove_container(
         HTTPException: 403 for Gateway on the NAS
         HTTPException: 409 while its bot is being stopped and archived
         HTTPException: 500 if archiving fails
+        HTTPException: 502 if the container is not known to have stopped; nothing is archived or removed then
     """
     instance_dir = _require_api_managed_container(container_name)
+
+    # The archive takes the folder away, so no bot may run on it any more. A container that is
+    # already gone is fine, see below.
+    stopped = await asyncio.to_thread(docker_service.stop_for_removal, container_name)
+    if stopped.get("error") != "not_found":
+        _or_http_error(stopped)
 
     try:
         # Archive the data. The archiver reads the archive back; without a complete one the

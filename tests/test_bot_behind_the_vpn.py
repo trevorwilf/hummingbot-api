@@ -8,7 +8,7 @@ import copy
 import logging
 import os
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 from docker.errors import DockerException, ImageNotFound, NotFound
@@ -830,6 +830,8 @@ def test_elsewhere_the_same_route_goes_on(api, path, body, status):
 def test_on_the_nas_a_folder_does_not_make_gateway_a_bot(api, tmp_path, monkeypatch, path, status_elsewhere):
     """An old bot can have left a folder of that name, and by such a folder these two routes know a bot."""
     (tmp_path / "bots/instances/gateway").mkdir(parents=True)
+    container = api.docker.containers.get.return_value
+    container.stop.side_effect = lambda: setattr(container, "status", "exited")  # a removal stops it first
     assert api.http.post(f"/docker/{path}/gateway").status_code == status_elsewhere
     assert api.docker.mock_calls != []
     api.docker.reset_mock()
@@ -846,11 +848,14 @@ def test_on_the_nas_a_folder_does_not_make_gateway_a_bot(api, tmp_path, monkeypa
 
 def test_on_the_nas_a_bot_can_still_be_removed(api, tmp_path, monkeypatch):
     (tmp_path / "bots/instances" / NAME).mkdir(parents=True)
-    api.docker.containers.get.return_value.name = NAME
+    container = api.docker.containers.get.return_value
+    container.name, container.status = NAME, "exited"
     monkeypatch.setattr(settings.security, "deployment", "nas")
 
     assert api.http.post(f"/docker/remove-container/{NAME}").json()["success"] is True
-    api.docker.containers.get.assert_called_once_with(NAME)
+    # Nothing but this bot is looked up: first to see that it is stopped, then to remove it.
+    assert api.docker.containers.get.call_args_list == [call(NAME)] * 2
+    container.remove.assert_called_once()
 
 
 @pytest.mark.parametrize("deployed_on, gateway_goes", [("nas", False), ("", True)], ids=["nas", "elsewhere"])

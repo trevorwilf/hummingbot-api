@@ -24,6 +24,9 @@ class _StubDocker:
     def __init__(self):
         self.removed = []
 
+    def stop_for_removal(self, container_name):
+        return {"success": True, "message": f"Container {container_name} is stopped."}
+
     def remove_container(self, container_name):
         self.removed.append(container_name)
         return {"success": True, "message": f"Container {container_name} removed successfully."}

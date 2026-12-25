@@ -501,6 +501,8 @@ class FileSystemUtil:
 
         archived_databases = []
         for archived_instance in archived_instances:
+            if archived_instance.startswith(".") and archived_instance.endswith(".partial"):
+                continue  # BotArchiver has not finished this copy, or was interrupted
             db_path = self._get_full_path(os.path.join("archived", archived_instance, "data"))
             try:
                 if os.path.exists(db_path):

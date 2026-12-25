@@ -1,4 +1,5 @@
 import asyncio
+import filecmp
 import json
 import logging
 import os
@@ -15,6 +16,7 @@ import yaml
 from docker.errors import NotFound
 
 from database import AsyncDatabaseManager, BotRunRepository, ControllerPerformanceRepository
+from database.repositories.bot_run_repository import EARLIER_SKIP
 from services.docker_service import DockerService
 from services.open_orders_source import OpenOrdersNotAskable, open_orders_on_exchange
 from services.purse_harvest import harvest_instance_purses
@@ -909,12 +911,23 @@ class BotsOrchestrator:
     def _utc_iso() -> str:
         return datetime.now(timezone.utc).isoformat()
 
-    async def _bot_run_account(self, bot_name: str) -> Optional[str]:
-        """Account of the bot's latest run, or None (no row / DB unavailable)."""
+    async def _bot_run_account(self, bot_name: str, evidence: Dict[str, Any]) -> Optional[str]:
+        """Account of the bot's latest run, or None (no row / DB unavailable).
+
+        An earlier retirement of the run may have been interrupted, and the new evidence is about to replace
+        what it stored. That it told the bot to leave its orders on the exchange has to outlast that."""
         try:
             async with self.db_manager.get_session_context() as session:
                 run = await BotRunRepository(session).get_latest_bot_run(bot_name)
-                return run.account_name if run else None
+                if run is None:
+                    return None
+                earlier = self._safe_json_loads(getattr(run, "retirement_evidence", None))
+                if isinstance(earlier, dict):
+                    skipped_at = earlier.get(EARLIER_SKIP) or (
+                        earlier.get("skip_order_cancellation") and earlier.get("initiated_at"))
+                    if skipped_at:
+                        evidence[EARLIER_SKIP] = skipped_at
+                return run.account_name
         except Exception as e:
             logger.error(f"Failed to look up bot run account for {bot_name}: {e}")
             return None
@@ -958,9 +971,20 @@ class BotsOrchestrator:
         """Keep what was recorded about an exit, but where it no longer counts as evidence."""
         evidence["earlier_exit"] = {
             key: evidence.pop(key)
-            for key in ("process_exited_at", "container_exit_code", "state_flushed_at", "state_flush_basis")
+            for key in ("process_exited_at", "container_exit_code", "container_started_at", "state_flushed_at",
+                        "state_flush_basis")
             if key in evidence
         }
+
+    @staticmethod
+    def _runs_since_before(started_at: Any, evidence: Dict[str, Any]) -> bool:
+        """Whether the container was last started before this retirement began, so that the process that ended is
+        the one that reported its stop. Docker keeps the time of the last start, by the clock of this machine.
+        False when that time is not known."""
+        try:
+            return datetime.fromisoformat(started_at) < datetime.fromisoformat(evidence["initiated_at"])
+        except (TypeError, ValueError):
+            return False
 
     async def _exit_no_longer_holds(
         self, docker_manager: DockerService, bot_name: str, evidence: Dict[str, Any], next_step: str
@@ -972,24 +996,27 @@ class BotsOrchestrator:
         nothing about the bot that may trade now. So the retirement ends like one whose container never
         exited: nothing more is touched, the run keeps its status, and the bot stays in active_bots.
 
-        A container that is stopped, but no longer with the clean exit code that was recorded, ran again
-        and ended another way. It can be archived and removed, but its state counts as not flushed, so
+        A container that is stopped, but no longer with the clean exit code or the time of its start that
+        were recorded, ran again. It can be archived and removed, but its state counts as not flushed, so
         the run is not verified.
 
         Nothing is awaited between a look that finds the container stopped and the return."""
         state = self._look_at_container(docker_manager, bot_name, evidence)
         status = state.get("status")
         if status in _NOT_RUNNING:
-            # A look that failed has no exit code, and the failure is in the evidence already.
-            if evidence.get("container_exit_code") == 0 and state.get("exit_code", 0) != 0:
-                exit_code = state["exit_code"]
+            # A look that failed has neither of the two, and the failure is in the evidence already.
+            exit_code = state.get("exit_code", 0)
+            started_at = state.get("started_at", evidence.get("container_started_at"))
+            if evidence.get("container_exit_code") == 0 and (
+                    exit_code != 0 or started_at != evidence.get("container_started_at")):
                 logger.warning(
-                    f"Container {bot_name} exited with code 0 and shows {exit_code!r} before {next_step} — "
-                    f"state flush unconfirmed, retirement cannot be verified"
+                    f"Container {bot_name} exited with code 0 and shows {exit_code!r} and its last start at "
+                    f"{started_at} before {next_step} — state flush unconfirmed, retirement cannot be verified"
                 )
                 self._set_exit_aside(evidence)
                 evidence["process_exited_at"] = self._utc_iso()
                 evidence["container_exit_code"] = exit_code
+                evidence["container_started_at"] = started_at
             return False
         logger.error(f"Container {bot_name} is not known to be stopped any more ({status}), it is kept")
         self._set_exit_aside(evidence)
@@ -1108,7 +1135,8 @@ class BotsOrchestrator:
           records are written. So the retirement can go on, but nothing is proven.
         * ``quiescence_confirmed_at``: the engine's stop record says that the shutdown is complete,
           and it is the record of this stop and not of another run. ``before`` is the bot's
-          status from before the stop, which tells the two apart.
+          status from before the stop, which tells the two apart. The first record after the stop
+          then settles the run: one with another run id is of a run that began meanwhile.
 
         What went wrong during the shutdown is kept as ``stop_problems``, and the run is then not
         verified. That is also kept when the stop is not complete in time: a step that failed can be
@@ -1121,19 +1149,22 @@ class BotsOrchestrator:
         if before is not None and not strategy_ran and not self._no_strategy_runs(before):
             before = None  # an error that says nothing about the run
 
+        record = None  # the last one of the run that reported first
         deadline = time.monotonic() + timeouts.quiescence_timeout
         while True:
             status = await self._ask_status(bot_id, timeouts)
-            record = stop_record(status)
+            latest = stop_record(status)
             if status is not None and self._no_strategy_runs(status):
                 evidence.setdefault("strategy_stopped_at", self._utc_iso())
-                if record is None:
+                if latest is None and record is None:
                     evidence["quiescence_basis"] = (
                         "the strategy has stopped, but this build of the bot sends no record of a completed stop"
                     )
                     logger.warning(f"Bot {bot_id} sends no stop record — retirement cannot be verified")
                     return
-            if record is not None:
+            same_run = latest is not None and (record is None or latest[RUN_ID] == record[RUN_ID])
+            if same_run:
+                record = latest
                 # Only the numbers: the texts of the errors can contain an address. The bot's log has them.
                 evidence["stop_record"] = {
                     STOP_COMPLETE: record[STOP_COMPLETE],
@@ -1141,10 +1172,9 @@ class BotsOrchestrator:
                     CANCEL_FAILURES: number_of(record, CANCEL_FAILURES),
                     IN_FLIGHT_ORDERS: number_of(record, IN_FLIGHT_ORDERS),
                 }
-            complete = record is not None and record[STOP_COMPLETE] is True
+            complete = latest is not None and latest[STOP_COMPLETE] is True
             of_this_stop = record is not None and is_of_the_stop(record, before, strategy_ran)
-            confirmed = complete and of_this_stop
-            if confirmed:
+            if complete and same_run and of_this_stop:
                 evidence["quiescence_confirmed_at"] = self._utc_iso()
                 evidence.setdefault("strategy_stopped_at", evidence["quiescence_confirmed_at"])
                 evidence["quiescence_basis"] = "the bot's stop record says that the stop is complete"
@@ -1170,6 +1200,44 @@ class BotsOrchestrator:
                 )
             return
 
+    @staticmethod
+    def _controllers_of_script(instance_dir: str) -> set:
+        """The controller files that the bot was deployed with, by the script config in its folder.
+
+        Raises OpenOrdersNotAskable when there is none or it cannot be read."""
+        folder = os.path.join(instance_dir, "conf", "scripts")
+        scripts = [name for name in os.listdir(folder) if name.endswith(".yml")] if os.path.isdir(folder) else []
+        if not scripts:
+            raise OpenOrdersNotAskable("The bot has no script config that names its controllers")
+        named = set()
+        for name in scripts:
+            try:
+                with open(os.path.join(folder, name), encoding="utf-8") as file:
+                    named.update(yaml.safe_load(file).get("controllers_config") or [])
+            except (OSError, ValueError, TypeError, AttributeError, yaml.YAMLError) as e:
+                raise OpenOrdersNotAskable(
+                    f"The script config '{name}' does not tell the bot's controllers ({type(e).__name__})") from e
+        return named
+
+    @staticmethod
+    def _check_keys_of_bot(account_name: str, connector_name: str, instance_dir: str):
+        """Raises OpenOrdersNotAskable unless the bot has the same keys as the account has now.
+
+        A deployment gives the bot a copy of the account's encrypted file, and new keys replace only the account's.
+        With those the API could see another account of the exchange than the bot. The two files are only compared:
+        nothing in them is decrypted, stored or logged."""
+        keys = os.path.join("connectors", f"{connector_name}.yml")
+        bots_folder = os.path.dirname(os.path.dirname(instance_dir))
+        try:
+            same = filecmp.cmp(os.path.join(instance_dir, "conf", keys),
+                               os.path.join(bots_folder, "credentials", account_name, keys), shallow=False)
+        except OSError as e:
+            raise OpenOrdersNotAskable(
+                f"The keys of '{connector_name}' could not be compared with those of the bot ({type(e).__name__})") from e
+        if not same:
+            raise OpenOrdersNotAskable(
+                f"The keys of '{connector_name}' in the account '{account_name}' are not those of the bot any more")
+
     def _markets_of_bot(self, account_name: str, instance_dir: str) -> List[Tuple[Any, str, str]]:
         """The API's own connector, its name and the pair, for each market of the bot's controllers.
 
@@ -1189,6 +1257,9 @@ class BotsOrchestrator:
                     f"The controller file '{name}' names no connector and pair ({type(e).__name__})") from e
         if not markets:
             raise OpenOrdersNotAskable("The bot has no controller file that names a pair")
+        missing = sorted(self._controllers_of_script(instance_dir) - set(files))
+        if missing:
+            raise OpenOrdersNotAskable(f"The bot's script names controller files that are not there: {', '.join(missing)}")
 
         connectors = self.connector_service.get_account_connectors(account_name) if self.connector_service else {}
         for connector_name, _ in markets:
@@ -1205,6 +1276,7 @@ class BotsOrchestrator:
         for connector, connector_name, pair in self._markets_of_bot(account_name, instance_dir):
             client_ids = await asyncio.wait_for(
                 open_orders_on_exchange(connector, connector_name, pair), timeout=_EXCHANGE_ANSWER_TIMEOUT)
+            self._check_keys_of_bot(account_name, connector_name, instance_dir)
             prefix = connector.client_order_id_prefix
             count += sum(client_id is not None and client_id.startswith(prefix) for client_id in client_ids)
         return count
@@ -1271,7 +1343,8 @@ class BotsOrchestrator:
         (silent bot, a bot of an older build, timeout, dirty exit) the stage
         stays unconfirmed and the run finalizes UNVERIFIED — never fabricated,
         never defaulted to verified. The same holds for a stop that is complete
-        but not clean, and for one with ``skip_order_cancellation``. Archival
+        but not clean, and for one with ``skip_order_cancellation``, also when
+        that was asked by an earlier attempt that was interrupted. Archival
         proceeds regardless; only the VERIFIED marker is withheld. The container
         is removed only after the archive was read back; when that fails, the
         container and the folder stay. The bot_runs row is flipped to STOPPED
@@ -1322,7 +1395,7 @@ class BotsOrchestrator:
             self.set_bot_stopping(bot_name)
 
             timeouts = retirement_timeouts or RetirementTimeouts.from_env()
-            account_name = await self._bot_run_account(bot_name)
+            account_name = await self._bot_run_account(bot_name, evidence)
             await self._persist_retirement_evidence(bot_name, evidence)
 
             # Step 2: Request the stop, waiting for the bot's OWN response —
@@ -1337,6 +1410,10 @@ class BotsOrchestrator:
 
             # What the bot reports before the stop tells the record of this stop from an older one.
             status_before = await self._ask_status(bot_name, timeouts)
+            if (status_before is not None and status_before.get("status") == MQTT_RPC_SUCCESS
+                    and stop_record(status_before) is None):
+                # The bot trades and no stop has begun, so what an earlier retirement asked for was not done.
+                evidence.pop(EARLIER_SKIP, None)
 
             logger.info(f"Stopping bot trading process for {bot_name}")
 
@@ -1454,12 +1531,15 @@ class BotsOrchestrator:
 
             evidence["process_exited_at"] = self._utc_iso()
             evidence["container_exit_code"] = exit_code
-            if exit_code == 0 and evidence.get("quiescence_confirmed_at"):
+            evidence["container_started_at"] = state.get("started_at")
+            same_process = self._runs_since_before(state.get("started_at"), evidence)
+            if exit_code == 0 and evidence.get("quiescence_confirmed_at") and same_process:
                 # State flush/checkpoint evidence requires BOTH: the engine's
                 # record that the stop is complete (which runs the durable-state
                 # shutdown — executor store, markets-recorder stop; the ladder
                 # controller additionally write-throughs its state ledger on
-                # every mutation) AND a clean process exit afterwards. Exit
+                # every mutation) AND a clean exit of that same process
+                # afterwards, not of one that Docker has started since. Exit
                 # code 0 ALONE is never flush evidence — a container can exit 0
                 # without ever running that path. A booking that failed is one
                 # of the stop_problems, which leave the run unverified.
@@ -1468,7 +1548,8 @@ class BotsOrchestrator:
             else:
                 logger.warning(
                     f"Container {bot_name} exited with code {exit_code!r} "
-                    f"(quiescence confirmed: {bool(evidence.get('quiescence_confirmed_at'))}) — "
+                    f"(quiescence confirmed: {bool(evidence.get('quiescence_confirmed_at'))}, "
+                    f"not started again since: {same_process}) — "
                     f"state flush unconfirmed, retirement cannot be verified"
                 )
             await self._persist_retirement_evidence(bot_name, evidence)

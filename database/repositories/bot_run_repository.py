@@ -51,10 +51,10 @@ RETIREMENT_UNVERIFIED = "UNVERIFIED"
 #   fills_drained_at              — the same answer again after the final-fill
 #                                   drain window
 #   state_flushed_at              — quiescence confirmed AND container exited
-#                                   with code 0: the durable-state shutdown
-#                                   path completed and the process did not die
-#                                   dirty afterwards (exit 0 ALONE is never
-#                                   flush evidence)
+#                                   with code 0, not started again in between:
+#                                   the durable-state shutdown path completed
+#                                   and the process did not die dirty afterwards
+#                                   (exit 0 ALONE is never flush evidence)
 #   process_exited_at             — container observed in the exited state
 #   archived_at                   — bot data archive written and read back
 REQUIRED_RETIREMENT_EVIDENCE = (
@@ -75,7 +75,10 @@ REQUIRED_RETIREMENT_EVIDENCE = (
 # completed the evidence above, but an exception anywhere ends the retirement UNVERIFIED.
 # stop_problems is what the engine's stop record says of a stop that was not clean, complete or not:
 # cancellations that failed, orders still in flight, errors, a booking that failed or left orders open.
-RETIREMENT_FAILURES = ("failed_writes", "failed_reads", "failed_docker_calls", "stop_problems")
+# EARLIER_SKIP is when an earlier, interrupted retirement of the run began that told the bot to leave its orders
+# on the exchange. The bot had begun to stop by then, so the request of today to cancel them came too late.
+EARLIER_SKIP = "earlier_skip_order_cancellation"
+RETIREMENT_FAILURES = ("failed_writes", "failed_reads", "failed_docker_calls", "stop_problems", EARLIER_SKIP)
 
 
 def missing_retirement_evidence(evidence: Dict[str, Any]) -> List[str]:

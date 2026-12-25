@@ -72,6 +72,7 @@ from test_retirement_fsm import (  # noqa: F401
     StubMQTT,
     fetch_run,
     host_bots_path,
+    make_deployment_files,
     make_orchestrator,
     open_order,
     run_fsm,
@@ -369,6 +370,7 @@ def build_instance(tmp_path, *, name="inst1", controller_id="ctrl_a",
     if state_file_name is not None:
         doc["state_file_name"] = state_file_name
     (cdir / f"{controller_id}.yml").write_text(yaml.safe_dump(doc), encoding="utf-8")
+    make_deployment_files(tmp_path / "bots", name, [f"{controller_id}.yml"])
     purse_name = None
     if purse_payload is not None:
         ledger_name = _expected_ledger_name(controller_id, state_file_name)

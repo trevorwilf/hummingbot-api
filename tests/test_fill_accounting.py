@@ -1138,7 +1138,7 @@ class TestActiveOrderStates:
         """It does not go by this table: a bot writes its orders elsewhere (API-3.2). The table shows no
         active order, and the exchange still has one whose cancellation is under way."""
         await seed_order(db, client_order_id="ord-done", status="FILLED")
-        make_instance(tmp_path, "bot1")
+        make_instance(tmp_path, "bot1", ACCOUNT)
         exchange = StubExchange([open_order("HBOT-cancelling")])
         orchestrator = BotsOrchestrator.__new__(BotsOrchestrator)
         orchestrator.db_manager = db

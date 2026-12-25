@@ -9,11 +9,12 @@ import json
 
 from hummingbot.connector.exchange.nonkyc import nonkyc_constants
 from hummingbot.connector.exchange.nonkyc.nonkyc_exchange import NonkycExchange
+from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.remote_iface.messages import StatusCommandMessage
 from hummingbot.remote_iface.mqtt import StatusAfterStopResponse
 
 from services.bots_orchestrator import BotsOrchestrator
-from services.open_orders_source import NONKYC_ORDERS_PATH
+from services.open_orders_source import NONKYC_CLOSED_STATES, NONKYC_ORDERS_PATH
 from services.stop_record_contract import stop_record
 
 # Every field differs from its default in the engine, so one that the engine does not know cannot go unnoticed.
@@ -52,3 +53,11 @@ def test_the_connector_can_be_asked_for_open_orders():
     assert NONKYC_ORDERS_PATH in [limit.limit_id for limit in nonkyc_constants.RATE_LIMITS]
     for name in ("_api_get", "exchange_symbol_associated_to_pair", "client_order_id_prefix"):
         assert hasattr(NonkycExchange, name)
+
+
+def test_no_order_that_can_still_trade_is_taken_for_a_closed_one():
+    """That would be a false zero. The connector knows the states of the exchange, in several spellings."""
+    of_the_engine = {name: state for name, state in nonkyc_constants.ORDER_STATE.items() if name.lower() in NONKYC_CLOSED_STATES}
+
+    assert {"filled", "cancelled", "expired"} <= {name.lower() for name in of_the_engine}
+    assert set(of_the_engine.values()) <= {OrderState.FILLED, OrderState.CANCELED, OrderState.FAILED, OrderState.COMPLETED}
