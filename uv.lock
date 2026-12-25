@@ -998,8 +998,8 @@ http2 = [
 
 [[package]]
 name = "hummingbot"
-version = "20261118+nonkyc.c8a3798a7"
-source = { path = "vendor/hummingbot-20261118+nonkyc.c8a3798a7-cp312-cp312-linux_x86_64.whl" }
+version = "20261118+nonkyc.a8ca36725"
+source = { path = "vendor/hummingbot-20261118+nonkyc.a8ca36725-cp312-cp312-linux_x86_64.whl" }
 dependencies = [
     { name = "aiohttp", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "aiomqtt", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
@@ -1049,7 +1049,7 @@ dependencies = [
     { name = "xrpl-py", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
 ]
 wheels = [
-    { filename = "hummingbot-20261118+nonkyc.c8a3798a7-cp312-cp312-linux_x86_64.whl", hash = "sha256:6f737b0972a330ad7a3f8d03871946a3c8b4b2740c6986aab5face770ec4c795" },
+    { filename = "hummingbot-20261118+nonkyc.a8ca36725-cp312-cp312-linux_x86_64.whl", hash = "sha256:9d37a0b3c7b223f6323e925332c6d77fb3d92f84cd5c3328101268ed2f8ec1d4" },
 ]
 
 [package.metadata]
@@ -1154,7 +1154,7 @@ requires-dist = [
     { name = "fastapi" },
     { name = "geckoterminal-py", specifier = ">=0.3.1" },
     { name = "greenlet" },
-    { name = "hummingbot", path = "vendor/hummingbot-20261118+nonkyc.c8a3798a7-cp312-cp312-linux_x86_64.whl" },
+    { name = "hummingbot", path = "vendor/hummingbot-20261118+nonkyc.a8ca36725-cp312-cp312-linux_x86_64.whl" },
     { name = "logfire", extras = ["fastapi", "system-metrics"] },
     { name = "msgpack", specifier = ">=1.0.5" },
     { name = "numba", specifier = ">=0.61.2" },
