@@ -27,7 +27,9 @@ def _may_be_of(order: Dict[str, Any], symbol: str) -> bool:
 
 
 async def _nonkyc_orders(connector, symbol: str, status: str, answer_timeout: float) -> Dict[str, Dict[str, Any]]:
-    """The account's newest orders on the pair, by the id that the exchange gave them."""
+    """The account's newest orders on the pair, by the id that the exchange gave them: as many as the answer has rows. An
+    answer with the same id twice is no answer, because the second one can stand in the place of an order that is
+    missing."""
     orders = await asyncio.wait_for(connector._api_get(
         path_url=NONKYC_ORDERS_PATH,
         params={"market": symbol, "status": status, "limit": str(NONKYC_ORDERS_LIMIT)},
@@ -35,7 +37,10 @@ async def _nonkyc_orders(connector, symbol: str, status: str, answer_timeout: fl
     ), timeout=answer_timeout)
     if not isinstance(orders, list):
         raise ValueError(f"The exchange answered with {type(orders).__name__}, not with a list of orders")
-    return {order.get("id") or order["_id"]: order for order in orders}
+    by_id = {order.get("id") or order["_id"]: order for order in orders}
+    if len(by_id) != len(orders):
+        raise ValueError(f"The exchange listed {len(orders)} orders with only {len(by_id)} different ids")
+    return by_id
 
 
 async def _nonkyc_open_orders(connector, trading_pair: str, answer_timeout: float) -> List[Optional[str]]:

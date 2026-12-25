@@ -14,11 +14,12 @@ import pytest
 from docker.errors import DockerException, ImageNotFound, NotFound
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from requests.exceptions import ConnectionError as RequestsConnectionError
 from requests.exceptions import ReadTimeout
 
 import main
 from config import settings
-from docker_stand_in import VPN_ID, VPN_NAME
+from docker_stand_in import API_ID, VPN_ID, VPN_NAME
 from models import DockerImage, V2ScriptDeployment
 from routers.bot_orchestration import deploy_v2_controllers, deploy_v2_script, fs_util
 from routers.docker import pull_image, remove_container, start_container
@@ -87,6 +88,8 @@ class FakeDocker:
         self.images_here = {IMAGE}
         self.by_name = {}
         self.vpn = self.add(VPN_NAME, "bridge", VPN_ID, "running")
+        # The API's own container. It is found by the name that the API has for itself, and by no other.
+        self.api = FakeContainer(self, "stack-api", API_ID, IN_THE_VPN, "running")
         self.containers = SimpleNamespace(get=self._get, create=self._create, run=self._run)
         self.images = SimpleNamespace(get=self._get_image, pull=self._pull)
 
@@ -106,6 +109,9 @@ class FakeDocker:
         """Like Docker: the container of that name, or else the one whose id is that or begins with it."""
         if name in (VPN_NAME, VPN_ID):
             self.fail("get_the_vpn")
+        if name == docker_service._self_container_id():
+            self.fail("get_the_api")
+            return self.api
         if name in self.by_name:
             return self.by_name[name]
         for container in self.by_name.values():
@@ -370,11 +376,118 @@ async def test_a_vpn_container_that_fails_while_the_bot_is_staged(bots, daemon, 
 
 
 async def test_a_vpn_container_that_is_replaced_while_the_bot_is_staged(bots, daemon, monkeypatch):  # noqa: F811
-    """The bot joins the one that runs now."""
-    after_staging(monkeypatch, lambda: daemon.add(VPN_NAME, "bridge", "4d" * 32, "running"))
+    """The API itself is still in the network of the old one, so nothing tells that the new one is the VPN."""
+    after_staging(monkeypatch, lambda: replace_the_vpn(daemon))
+
+    reason, message = await refusal_of("service", daemon)
+
+    assert reason == "VPN_NOT_READY"
+    assert "is in the network of another container" in message
+    assert daemon.changes == []
+    assert os.listdir(bots / "instances") == []
+
+
+# ---------------------------------------------------------------------------
+# The VPN container is the one in whose network the API itself is
+# ---------------------------------------------------------------------------
+
+def the_api_gives(error):
+    return lambda daemon: daemon.errors.update(get_the_api=error)
+
+
+def the_api_is_in(network):
+    return lambda daemon: daemon.api.attrs["HostConfig"].update(NetworkMode=network)
+
+
+def the_api_is_in_a_container_that_runs(daemon):
+    daemon.add("a-stranger", "bridge", "ab" * 32, "running")
+    the_api_is_in(IN_ANOTHER_CONTAINER)(daemon)
+
+
+def the_api_is_taken_for_the_vpn(daemon):
+    """In the network of another container a process has the host name of that one, and with it the wrong id for itself."""
+    daemon.api = daemon.vpn
+
+
+API_NOT_IN_THE_VPN = {
+    "not_found": (the_api_gives(NotFound("no such container")), "own container was not found"),
+    "error": (the_api_gives(DAEMON_ERROR), "own container could not be checked"),
+    "no_answer": (the_api_gives(RequestsConnectionError("no answer")), "own container could not be checked"),
+    "unreadable": (lambda daemon: daemon.api.attrs.clear(), "own container could not be checked"),
+    "host": (the_api_is_in("host"), "is not in the network of another container"),
+    "a_network_of_the_stack": (the_api_is_in("stack_default"), "is not in the network of another container"),
+    "no_network_named": (the_api_is_in(None), "is not in the network of another container"),
+    "another_container": (the_api_is_in_a_container_that_runs, "is in the network of another container"),
+    "a_container_that_is_gone": (the_api_is_in(IN_ANOTHER_CONTAINER), "does not exist any more"),
+    "taken_for_the_vpn": (the_api_is_taken_for_the_vpn, "HOSTNAME"),
+}
+
+
+@pytest.mark.parametrize("way", [*WAYS, "start_again"])
+@pytest.mark.parametrize("happens, why", API_NOT_IN_THE_VPN.values(), ids=API_NOT_IN_THE_VPN)
+async def test_no_bot_starts_when_the_api_is_not_known_to_be_in_the_same_network(
+        bots, daemon, written, way, happens, why):  # noqa: F811
+    """The setting names a container that runs, but nothing says that it is the VPN."""
+    happens(daemon)
+
+    if way == "start_again":
+        (bots / "instances" / NAME).mkdir()
+        daemon.add(NAME, IN_THE_VPN)
+        with pytest.raises(HTTPException) as refused:
+            await start_container(NAME, make_service(daemon))
+        assert refused.value.status_code == 409
+        message = refused.value.detail
+        assert daemon.changes == []
+    else:
+        reason, message = await refusal_of(way, daemon)
+        assert reason == "VPN_NOT_READY"
+        assert_nothing_happened(bots, daemon, written)
+    assert why in message and "DOCKER_BOT_NETWORK_MODE" in message and "http+docker" not in message
+
+
+async def test_a_setting_that_names_another_container_than_the_one_of_the_api(bots, daemon, written, monkeypatch):  # noqa: F811
+    """That one runs as well. A bot in its network would trade past the VPN."""
+    daemon.add("a-stranger", "bridge", "ab" * 32, "running")
+    monkeypatch.setenv("DOCKER_BOT_NETWORK_MODE", "container:a-stranger")
+
+    reason, message = await refusal_of("controllers_route", daemon)
+
+    assert reason == "VPN_NOT_READY"
+    assert "'a-stranger'" in message and "is in the network of another container" in message
+    assert_nothing_happened(bots, daemon, written)
+
+
+async def test_an_api_that_does_not_know_its_own_container_starts_no_bot(bots, daemon, written, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(docker_service, "_self_container_id", lambda: None)
+
+    reason, message = await refusal_of("service", daemon)
+
+    assert reason == "VPN_NOT_READY"
+    assert "does not know which container is its own" in message
+    assert_nothing_happened(bots, daemon, written)
+
+
+@pytest.mark.parametrize("joined_by", [VPN_ID, VPN_NAME, VPN_ID[:12]], ids=["id", "name", "short_id"])
+async def test_the_api_can_have_joined_the_vpn_by_its_name(bots, daemon, joined_by):  # noqa: F811
+    """What counts is the id of the container that Docker gives for it."""
+    the_api_is_in(f"container:{joined_by}")(daemon)
+    (bots / "instances" / "stopped-bot").mkdir()
+    daemon.add("stopped-bot", IN_THE_VPN)
 
     assert (await deploy("service", daemon))["success"] is True
-    assert daemon.created_with["network_mode"] == f"container:{'4d' * 32}"
+    assert daemon.created_with["network_mode"] == IN_THE_VPN
+    assert (await start_container("stopped-bot", make_service(daemon)))["success"] is True
+
+
+async def test_an_api_that_leaves_the_vpn_while_the_bot_is_created(bots, daemon):  # noqa: F811
+    """This is asked again right before the start, like the state of the VPN container."""
+    while_created(daemon, the_api_is_in("host"))
+
+    reason, message = await refusal_of("service", daemon)
+
+    assert reason == "VPN_NOT_READY"
+    assert "is not in the network of another container" in message and "was not started" in message
+    assert daemon.changes == [("create", NAME), ("remove", NAME, True)]
 
 
 def while_created(daemon, happens):
@@ -838,7 +951,7 @@ def test_on_the_nas_a_folder_does_not_make_gateway_a_bot(api, tmp_path, monkeypa
     """An old bot can have left a folder of that name, and by such a folder these two routes know a bot."""
     (tmp_path / "bots/instances/gateway").mkdir(parents=True)
     container = api.docker.containers.get.return_value
-    container.stop.side_effect = lambda: setattr(container, "status", "exited")  # a removal stops it first
+    container.stop.side_effect = lambda timeout: setattr(container, "status", "exited")  # a removal stops it first
     assert api.http.post(f"/docker/{path}/gateway").status_code == status_elsewhere
     assert api.docker.mock_calls != []
     api.docker.reset_mock()

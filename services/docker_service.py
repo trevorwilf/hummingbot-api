@@ -13,9 +13,12 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import docker
+import yaml
 from docker.errors import DockerException, NotFound
+from docker.models.containers import RUN_CREATE_KWARGS
 from docker.types import LogConfig
 from requests.exceptions import ConnectionError as RequestsConnectionError
+from requests.exceptions import RequestException
 
 from config import runs_on_the_nas, settings
 from models import V2ControllerDeployment
@@ -64,6 +67,15 @@ _VPN_NETWORK_MODE = re.compile(r"container:[A-Za-z0-9][A-Za-z0-9_.-]*")
 
 # What Docker says of a container in which no bot runs.
 _STOPPED = ("created", "exited", "dead", "removing")
+
+# How many seconds a bot has to end after it was told to, before Docker kills it. Docker's own 10 seconds are too few to
+# cancel the orders and to write the records.
+BOT_STOP_TIMEOUT = 60
+
+# docker-py knows the stop timeout of a new container in its low-level create_container() only. containers.create() hands
+# the arguments of this list on to it as they are, and refuses every other one as unknown.
+if "stop_timeout" not in RUN_CREATE_KWARGS:
+    RUN_CREATE_KWARGS.append("stop_timeout")
 
 
 def _last_start(container) -> Optional[str]:
@@ -349,6 +361,7 @@ class DockerService:
 
     def _ready_vpn_container(self, expected_id: Optional[str] = None):
         """The container that DOCKER_BOT_NETWORK_MODE names. It runs and, if it has a health check, is healthy.
+        The API itself is in its network (API-4.1).
 
         Every other answer of Docker is a refusal, and so is no answer or one that cannot be read. With
         ``expected_id``, so is another container than that one.
@@ -385,7 +398,45 @@ class DockerService:
             raise refusal(f"is not healthy (health: {health})")
         if expected_id is not None and vpn.id != expected_id:
             raise refusal("was replaced meanwhile")
+        problem = self._why_the_api_is_not_in_the_network_of(vpn)
+        if problem is not None:
+            raise refusal(f"is not known to be the one in whose network the API itself is: {problem}")
         return vpn
+
+    def _why_the_api_is_not_in_the_network_of(self, vpn) -> Optional[str]:
+        """``None`` if this API's own container is in the network of the container ``vpn``, compared by id.
+
+        The API is behind the VPN by being in the network of the VPN container. So this is what tells that container
+        from any other one that runs, which a wrong setting could name.
+        """
+        own_name = _self_container_id()
+        if not own_name:
+            return "the API does not know which container is its own"
+        try:
+            own = self.client.containers.get(own_name)
+            if own.id == vpn.id:
+                # A process in the network of another container has the host name of that one.
+                return (f"the name '{own_name}', by which the API looks for its own container, leads to this container "
+                        f"itself. Set the variable HOSTNAME of the API to the name of its own container")
+            network_mode = own.attrs["HostConfig"]["NetworkMode"]
+        except NotFound:
+            return f"the API's own container was not found, Docker has none with the name or id '{own_name}'"
+        except Exception as e:
+            logger.error(f"Could not check the API's own container '{own_name}': {e!r}")
+            return "the API's own container could not be checked with Docker"
+        if not isinstance(network_mode, str) or not network_mode.startswith("container:"):
+            return f"the API's own container '{own_name}' is not in the network of another container"
+        joined = network_mode.split(":", 1)[1]
+        try:
+            # Docker keeps the id or the name with which the container was created.
+            if joined == vpn.id or self.client.containers.get(joined).id == vpn.id:
+                return None
+        except NotFound:
+            return f"the API's own container '{own_name}' is in the network of a container that does not exist any more"
+        except Exception as e:
+            logger.error(f"Could not check container '{joined}', in whose network the API is: {e!r}")
+            return "the container in whose network the API is could not be checked with Docker"
+        return f"the API's own container '{own_name}' is in the network of another container"
 
     def _find_bot_image(self, requested: Optional[str]) -> str:
         """The image for a new bot: the requested one, or else the one of the setting DOCKER_BOT_IMAGE.
@@ -612,14 +663,18 @@ class DockerService:
         retry loop and decides whether it worked by reading the container's status
         afterwards, so an exception here would abort a workflow that is designed to
         tolerate a stop that did not take.
+
+        The timeout also holds for a bot that was created without one. docker-py adds it to its own
+        read timeout, so the answer is waited for longer than the bot has, and still not forever. No
+        answer until then is a failure like any other. This can block for minutes: call it in a thread.
         """
         try:
             container = self.client.containers.get(container_name)
-            container.stop()
+            container.stop(timeout=BOT_STOP_TIMEOUT)
             return {"success": True, "message": f"Container {container_name} stopped."}
         except NotFound:
             return self._failure(f"No such container: {container_name}", error="not_found")
-        except DockerException as e:
+        except (DockerException, RequestException) as e:
             logger.error(f"Error stopping container {container_name}: {e}")
             return self._failure(f"Could not stop container '{container_name}'")
 
@@ -644,7 +699,7 @@ class DockerService:
         try:
             container = self._container_named(container_name)
             if container.status not in _STOPPED:
-                container.stop()
+                container.stop(timeout=BOT_STOP_TIMEOUT)
                 container.reload()
             if container.status not in _STOPPED:
                 logger.error(f"Container {container_name} did not stop, its status is {container.status}")
@@ -653,7 +708,7 @@ class DockerService:
                     "started_at": _last_start(container)}
         except NotFound:
             return self._failure(f"No such container: {container_name}", error="not_found")
-        except DockerException as e:
+        except (DockerException, RequestException) as e:
             logger.error(f"Error stopping container {container_name}: {e}")
             return self._failure(f"Could not stop container '{container_name}'")
 
@@ -964,7 +1019,9 @@ class DockerService:
                 raise
 
         response = self._run_instance_container(
-            config, bots_path, instance_name, instance_dir, gateway_certs_host_dir, vpn_id
+            config, bots_path, instance_name, instance_dir, gateway_certs_host_dir, vpn_id,
+            # There is a source only after a resume, also after one that a controller asked for with its own flag.
+            resumed_from=(resume_manifest or {}).get("resumed_from_script_config"),
         )
 
         # Surface the resume hook's structured warnings (CONTRACT C1's opt-out skip
@@ -1057,6 +1114,42 @@ class DockerService:
         return located
 
     @staticmethod
+    def _check_controller_configs(located: List[Tuple[str, str, str]]) -> None:
+        """Refuse controller files that the engine would not run all of (API-4.1). ``located`` is the answer of
+        ``_locate_controller_configs``.
+
+        The engine keeps its controllers by ``id``, so of two files with the same one only the second runs. A file
+        without ``controller_type`` or ``controller_name`` it skips with a line in its log. The bot starts either way.
+        A file without an ``id`` gets one of its own from the engine.
+
+        Raises:
+            ResumeError: ``CONTROLLER_CONFIG_INVALID``, mapped to 409.
+        """
+        def refusal(message: str) -> ResumeError:
+            return ResumeError(ResumeAbortReason.CONTROLLER_CONFIG_INVALID, f"{message} Nothing was deployed.")
+
+        file_of_id: Dict[str, str] = {}
+        for controller_file, source_controller_file, _ in located:
+            try:
+                with open(source_controller_file, "rb") as file:
+                    content = yaml.safe_load(file.read().decode("utf-8"))
+            except (OSError, ValueError, yaml.YAMLError) as e:
+                raise refusal(f"Controller config '{controller_file}' cannot be read: {e}.") from e
+            if not isinstance(content, dict):
+                raise refusal(f"Controller config '{controller_file}' is empty or not a mapping.")
+            for field in ("controller_type", "controller_name"):
+                value = content.get(field)
+                if not isinstance(value, str) or not value.strip():
+                    raise refusal(f"Controller config '{controller_file}' has no text in '{field}', so the bot would "
+                                  f"start without this controller.")
+            controller_id = str(content.get("id") or "").strip()
+            if controller_id in file_of_id:
+                raise refusal(f"Controller configs '{file_of_id[controller_id]}' and '{controller_file}' have the same "
+                              f"id '{controller_id}', so the bot would run only the second one.")
+            if controller_id:
+                file_of_id[controller_id] = controller_file
+
+    @staticmethod
     def _stage_controller_configs(
         controllers_list, source_dir: str, dest_dir: str
     ) -> Dict[str, str]:
@@ -1133,8 +1226,8 @@ class DockerService:
         if config.script_config:
             script_config_file = self._script_config_file(config.script_config)
             controllers_list = self._read_controllers_list(script_config_file)
-            self._locate_controller_configs(
-                controllers_list, controllers_config_dir, destination_controllers_config_dir)
+            self._check_controller_configs(self._locate_controller_configs(
+                controllers_list, controllers_config_dir, destination_controllers_config_dir))
 
         # Copy credentials into the staging instance. The staging dir is fresh,
         # so conf/ cannot already exist — the old rmtree-then-recopy of an
@@ -1246,9 +1339,10 @@ class DockerService:
         instance_dir: str,
         gateway_certs_host_dir,
         vpn_id: str,
+        resumed_from: Optional[str] = None,
     ):
         """Launch the container for an instance that is fully built and promoted, in the network of the
-        VPN container ``vpn_id``.
+        VPN container ``vpn_id``. ``resumed_from`` is the SCRIPT_CONFIG of the bot that it resumes.
 
         That container is checked once more between the creation of the new one, which can take long, and its
         start. The new container is read back after its start. One that is not known to be in that network is
@@ -1298,6 +1392,9 @@ class DockerService:
             else:
                 return {"success": False, "message": "Password not provided. We cannot start the bot without a password."}
 
+        if resumed_from:
+            environment["RESUMED_FROM_SCRIPT_CONFIG"] = resumed_from
+
         if config.headless:
             environment["HEADLESS_MODE"] = "true"
 
@@ -1327,6 +1424,7 @@ class DockerService:
                 tty=True,
                 stdin_open=True,
                 log_config=log_config,
+                stop_timeout=BOT_STOP_TIMEOUT,
             )
         except DockerException as e:
             return {"success": False, "message": str(e)}

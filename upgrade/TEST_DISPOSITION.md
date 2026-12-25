@@ -164,6 +164,24 @@ one, so they never skip. Tests that changed:
 - `test_packaging.py` leaves nothing behind: it reads files and imports none of them. Whoever runs it together with another file sees a failed
   run because of its lock file test, which is in the quarantine. `test_files_stand_alone` leaves that one out.
 
+API-4.1 changes no entry. A resumed bot is told the script configuration of its predecessor, a new bot has 60 seconds to stop, a bot only
+starts in the network of the container in whose network the API itself is, `start-bot` waits for the answer of the bot, a deployment with a
+controller that would never start is refused, and the list of open orders is complete by its number of rows. New:
+`tests/test_api_meets_the_bot.py` for the first, the second and the fourth. The others are in `test_bot_behind_the_vpn`,
+`test_docker_service_deploy` and `test_proven_stop`. Tests that changed with the rule:
+
+- The API's own container is now looked up at each start of a bot. `tests/docker_stand_in.py`, `test_bot_behind_the_vpn`,
+  `test/test_deploy_controllers_path_traversal.py` and `test/test_docker_routes_report_failure.py` have one, in the network of the VPN container.
+- `test_a_vpn_container_that_is_replaced_while_the_bot_is_staged` demanded that the bot starts behind the new VPN container. The API is
+  still in the network of the old one then, so it demands the refusal, and that nothing is left.
+- The controller files of the tests that deploy have a `controller_type`, as every real one has: `test_copyforward_*`,
+  `test_docker_service_deploy` and `test/test_deploy_controllers_path_traversal.py`. Without it they are refused now.
+- The golden arguments of `test_copyforward_e2e` have one more, `stop_timeout`.
+- The stand-ins for a container take the time to stop, and `test_proven_stop` and `test/test_docker_routes_report_failure.py` check it.
+- The run in `test_copyforward_p2_path_contract` has the name of its script configuration, as the route writes it. The test demands a
+  preview without warnings, and a source that does not tell that name gives one.
+- `test_no_command_reaches_the_bot` also looks at the way that waits for an answer, because a start goes that way now.
+
 ## What only PostgreSQL can prove
 
 - The comparison with the baseline (`database/baseline_adoption.py`) runs here on SQLite. On PostgreSQL it goes through asyncpg
@@ -198,6 +216,13 @@ rehearsal in the Linux image has run them.
   had. `POST /docker/start-container` starts a stopped bot only when Docker reports the id of the present VPN container as its
   network. When Docker kept the name, the bot is refused (409) and has to be deployed again: Docker would look the name up during the
   start, and it can belong to another container by then. What Docker kept is to be read once from such a bot.
+- API-4.1: that the API finds its own container (`_self_container_id` in `services/docker_service.py`). It goes by the variable `HOSTNAME`, or
+  else by the host name. A container in the network of another one has the host name of that one, so the API needs `HOSTNAME` in its
+  environment with the name of its **own** container. Without it no bot starts, and the refusal (409, `VPN_NOT_READY`) says so. Docker then
+  has to report `HostConfig.NetworkMode` of the API as `container:` and the id or name of the VPN container. To be seen once with the
+  first deployment in the stack.
+- API-4.1: that Docker keeps the stop timeout of a new bot: `docker inspect` shows `StopTimeout` 60 in its `Config`. Here only what the
+  installed Docker library would send is tested.
 - API-3.4: that the image builds at all, with the updates of the distribution and the digests in the `FROM` lines, and that uv writes
   the engine into `uv.lock` as `scripts/engine_common.sh` reads it (`check_locked_engine`: version, `source = { path = ... }`, and
   `wheels` with one line, `{ filename = ..., hash = "sha256:..." }`). If uv writes it in another form, both scripts refuse and
@@ -217,8 +242,24 @@ rehearsal in the Linux image has run them.
   still runs. It has to show the controller as `copied`, and the journal as `copied` with a `retired_sha256`. It changes nothing, so
   a refusal costs nothing. The bot of today's build does not send the stop record, so its retirement is not verified and the preview needs
   `resume_accept_ungraceful: true`. Look for open orders on the exchange first.
+- API-4.1: that a resumed bot books a late fill of an order that its predecessor left open. The API only passes the name on, in
+  `RESUMED_FROM_SCRIPT_CONFIG`; the engine has to read it. An engine that does not know the variable ignores it.
+- API-4.1: the answer of a real bot to `POST /bot-orchestration/start-bot` after `stop-bot`. With `async_backend: true` the engine answers
+  before the strategy runs, so a success then says that the start was accepted.
 
 ## Known weaknesses, written down and not fixed
+
+- API-4.1: file names that no one uses, for which no check was built: a state file that is called like the resume manifest
+  (`resume.manifest.json`), one whose name ends in a slash, and two state files whose journals get the same name.
+- API-4.1: a bot whose predecessor never ran, because its container could not be started, is told the script configuration of that one
+  (`_predecessor_script_config` in `services/resume_service.py`). The engine has stored nothing under that name; the orders of the bot before it are
+  under an older one. This is the case below in which the folder of a failed deployment is the newest source. Look for open orders on the exchange
+  first, as there. `resume_mode: explicit` with the older bot as the source gives the older name.
+- API-4.1: when the stack names the VPN container instead of giving its id, Docker keeps the name for the API as well. The API then compares the
+  container that has this name now (`_why_the_api_is_not_in_the_network_of` in `services/docker_service.py`). After the VPN container was replaced by
+  one with the same name, that is not the one in whose network the API still is, and this is not noticed until the API is created again.
+- API-4.1: a retirement whose Docker does not answer the stop tries it ten times and waits up to two minutes each time
+  (`BotsOrchestrator.stop_and_archive_bot`), so it can take 20 minutes until it gives up. The bot then stays in the active list, unverified.
 
 - API-3.3, closed by the operator after its third fix round (21 of 23 points verified; the files that the running build really wrote are now in `tests/fixtures/running_build`). What is left:
   - A source folder that contains a link to one of its own folders: a journal that is reached through the link is not found by its name among the recorded checksums. The bots make no such links.
@@ -238,8 +279,8 @@ rehearsal in the Linux image has run them.
   hash is copied without `retired_sha256` as long as the stored ones are all there. The archive names each file. Which id a journal had is read
   from the controller files of the old bot (`_purses_of_source`). When one of them cannot be read and there is such a hash, the resume is refused.
 - API-3.3: a controller file to be deployed that cannot be read, or is no valid YAML, refuses the resume (`_validate_staged_controller_ids`). Before,
-  it was passed over with a log line, and nobody compared that controller with the state file that it finds. A deployment without a resume does
-  not look at it, as before.
+  it was passed over with a log line, and nobody compared that controller with the state file that it finds. Since API-4.1 a deployment without a
+  resume refuses it too (`_check_controller_configs` in `services/docker_service.py`).
 - API-3.3: a journal that `resume_extra_paths` reaches through a link to another folder in `data/` has another name there than at the
   retirement, so a changed one is not noticed (`_check_purse_of_extra_path`). Neither the engine nor the API makes such a link, and
   a bot with one has no archive (see API-3.2 below). Name the real folder.

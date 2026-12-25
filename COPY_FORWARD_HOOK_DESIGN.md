@@ -160,6 +160,8 @@ There is **no** soft/best-effort mode: any guard failure aborts the deploy befor
 | Copy I/O error | Abort before container start (no half-seeded run) |
 | Controller `resume_mode` value not `latest`/`off`, or a flagged yml that cannot be safely stripped (5a), also when a YAML merge (`<<`) brings the key in | Abort `RESUME_FLAG_INVALID` (never guess; never let the engine-forbidden key through unstripped) |
 | Any deploy, with or without a resume: the script config cannot be read, or names a controller whose file name is unsafe or whose file is missing | Abort `SCRIPT_CONFIG_UNREADABLE` / `CONTROLLER_CONFIG_UNSAFE` / `CONTROLLER_CONFIG_MISSING` before anything is copied; the preview makes the same check of the controllers |
+| Any deploy, with or without a resume: a controller file cannot be read, has no text in `controller_type` or `controller_name`, or has the same `id` as another one (the engine would start without one of them) | Abort `CONTROLLER_CONFIG_INVALID` before anything is copied, naming the files; so does the preview |
+| Neither the run of the source nor its own `conf/scripts` names one plain `.yml` file | Deploy without `RESUMED_FROM_SCRIPT_CONFIG` (§13) and warn `PREDECESSOR_SCRIPT_CONFIG_UNKNOWN`; the new bot does not follow the orders that the old one left open |
 | Flagged controllers resolve to DIFFERENT source instances (5a) | Abort `CONTROLLER_SOURCES_DIVERGENT`; message names each controller and its winning instance; require request-level `explicit` |
 
 Every failure aborts **before** the container launches: a failed resume can never produce a silently-fresh, mis-seeded live bot. Two non-abort flag-driven outcomes (5a) also proceed to launch: a TRUE first run (no flagged controller's ledger exists anywhere → `RESUME_FIRST_RUN_FRESH_SEED` warning, no manifest) and a non-flagged controller in a flag-driven resume (`skipped_not_flagged` + warning, its ledger left behind).
@@ -173,6 +175,7 @@ The hook diffs, per controller, the **source instance's** staged YAML against th
 ## 13. Observability
 
 - Write `data/resume.manifest.json` in the new instance: source instance + path, resolution mode, files copied (sizes + hashes), per-controller decisions (copied / fresh-seed / skipped), config-drift diff summary, guard results, timestamp. Audit trail + double-resume detector.
+- `resumed_from_script_config` in the manifest and in the preview: the `SCRIPT_CONFIG` of the source, which the new bot gets as `RESUMED_FROM_SCRIPT_CONFIG`. The engine stores the orders that its connector follows under that name, so a late fill of an order that the old bot left open is only recorded when the new one knows it. It comes from the run of the source (`config_name`), else from the one file in the source's `conf/scripts`; `null` comes with a warning (§11). A bot that resumes nothing does not get the variable.
 - Structured events: `bot_resume_seeded` / `bot_resume_failed` (with reason enum matching §11 rows).
 - One-line log: `Resumed <new> from <source>: copied range_inventory_ladder_xmr_usdt.json (…); 1 controller fresh-seeded; config drift: none.`
 

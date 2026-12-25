@@ -81,6 +81,7 @@ IMAGE = "hummingbot/hummingbot:v2.9"
 CONFIG_PASSWORD = "test-password"
 
 TEMPLATE_CFG = {
+    "controller_type": "market_making",
     "controller_name": "range_inventory_ladder",
     "id": CONTROLLER_ID,
     "connector_name": "kraken",
@@ -593,6 +594,7 @@ class TestE2EDrift:
 # the equality assertions below. API-3.1 changed two of them on purpose: the network
 # is the one of the VPN container, where it was the host's, and no-new-privileges is new.
 # The container is created with them and then started (containers.run can pull an image).
+# API-4.1 added the stop timeout. The environment is still exactly this one without a resume.
 
 _GOLDEN_SCALARS = {
     "image": IMAGE,
@@ -603,6 +605,7 @@ _GOLDEN_SCALARS = {
     "detach": True,
     "tty": True,
     "stdin_open": True,
+    "stop_timeout": 60,
     "environment": {"CONFIG_PASSWORD": CONFIG_PASSWORD, "SCRIPT_CONFIG": SCRIPT_CONFIG},
 }
 _GOLDEN_BIND_TARGETS = {

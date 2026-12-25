@@ -20,6 +20,7 @@ Run with: pytest test/test_docker_routes_report_failure.py -v
 import pytest
 from docker.errors import APIError, DockerException, NotFound
 from fastapi import HTTPException
+from requests.exceptions import ReadTimeout
 
 from routers.docker import (
     active_containers,
@@ -29,6 +30,7 @@ from routers.docker import (
     start_container,
     stop_container,
 )
+from services import docker_service
 from services.docker_service import DockerService
 
 # stop/start now carry the same `bots/instances/<name>` ownership guard
@@ -77,7 +79,8 @@ class _Container:
         if self.error:
             raise self.error
 
-    def stop(self):
+    def stop(self, timeout):
+        self.stop_timeout = timeout
         if self.error:
             raise self.error
         self.stopped += 1
@@ -153,6 +156,19 @@ class TestADaemonFailureIs502:
         assert "http+docker" not in raised.value.detail
 
     @pytest.mark.asyncio
+    async def test_a_stop_without_an_answer_raises_502(self, instances_root):
+        """docker-py gives up some time after the bot's minute. It then raises what requests raised, which is no
+        DockerException, and it was not known as a failure of Docker."""
+        (instances_root / "bot-1").mkdir()
+        service = _service(container=_Container(error=ReadTimeout("http+docker did not answer")))
+
+        with pytest.raises(HTTPException) as raised:
+            await stop_container("bot-1", service)
+
+        assert raised.value.status_code == 502
+        assert "http+docker" not in raised.value.detail
+
+    @pytest.mark.asyncio
     async def test_listing_containers_with_no_daemon_raises_502(self):
         """It used to answer 200 with an error string where a list was documented."""
         for route in (active_containers, exited_containers):
@@ -187,6 +203,7 @@ class TestSuccessStillAnswersNormally:
 
         assert response["success"] is True
         assert container.stopped == 1
+        assert container.stop_timeout == 60  # the time that a bot has for its orders and its records
 
     @pytest.mark.asyncio
     async def test_a_start_that_works_reports_it(self, instances_root):
@@ -196,6 +213,10 @@ class TestSuccessStillAnswersNormally:
         container.id = "5e" * 32
         container.attrs = {"State": {"Status": "running"}, "HostConfig": {"NetworkMode": f"container:{container.id}"}}
         service = _service(container=container)
+        # Only the API's own container is another one, in the same network.
+        api = _Container(name="api")
+        api.id, api.attrs = "a1" * 32, {"HostConfig": {"NetworkMode": f"container:{container.id}"}}
+        service.client.containers.get = lambda name: api if name == docker_service._self_container_id() else container
 
         response = await start_container("bot-1", service)
 

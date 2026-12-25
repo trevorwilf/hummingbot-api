@@ -183,6 +183,7 @@ LEDGER_NAME = f"range_inventory_ladder_{CONTROLLER_ID}.json"
 ABS_STATE_FILE = "/var/lib/hummingbot/ladder.json"
 
 TEMPLATE_CFG = {
+    "controller_type": "market_making",
     "controller_name": "range_inventory_ladder",
     "id": CONTROLLER_ID,
     "connector_name": "kraken",
@@ -270,6 +271,7 @@ def graceful_repo(*names):
                 # CDX-005: neither STOPPED nor the bare marker is trusted (CDX-R04).
                 retirement_status="VERIFIED",
                 retirement_evidence=_VERIFIED_EVIDENCE_JSON,
+                config_name=f"{n}.yml",  # as the route records it; without it the new bot is warned about (API-4.1)
             )
             for n in names
         ]

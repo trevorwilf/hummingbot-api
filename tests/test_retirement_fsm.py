@@ -1734,9 +1734,11 @@ class TestDuringARetirement:
             assert result["success"] is False
             assert "being stopped" in result["message"]
         mqtt.publish_command.assert_not_awaited()
+        assert mqtt.commands == []  # a start waits for the answer of the bot, so it goes another way
 
         orch.clear_bot_stopping("bot1")
         assert (await orch.start_bot("bot1"))["success"] is True
+        assert [command for _, command, _ in mqtt.commands] == ["start"]
 
     @pytest.mark.asyncio
     async def test_no_docker_route_brings_the_bot_back_or_takes_its_container(self, db):

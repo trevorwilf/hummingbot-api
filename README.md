@@ -80,8 +80,10 @@ After hummingbot-api is running, these services are available:
 
 > **Bots run behind a VPN container.** A bot starts only in the network of the container that
 > `DOCKER_BOT_NETWORK_MODE` names, and only from the image that `DOCKER_BOT_IMAGE` names (see
-> [Configuration](#configuration)). The compose files here have no VPN container, so with them alone every
-> deployment is refused. The bot reaches the broker at the address in its credentials profile
+> [Configuration](#configuration)). The API itself has to be in the network of that same container, which tells it
+> from any other one. A container in the network of another one also has its host name, so the API needs the
+> variable `HOSTNAME` with the name of its own container. The compose files here have no VPN container, so with
+> them alone every deployment is refused. The bot reaches the broker at the address in its credentials profile
 > (`conf_client.yml`), which must lead there from the network of the VPN container.
 
 > **Broker access.** The broker requires a username and password and is published on the loopback
@@ -184,7 +186,8 @@ DATABASE_URL=...            # PostgreSQL connection
 GATEWAY_URL=...             # Gateway URL (for DEX)
 
 # Bots. Without these two every deployment is refused; there is no default
-DOCKER_BOT_NETWORK_MODE=container:<vpn>     # Name or id of the VPN container; it must run and be healthy
+DOCKER_BOT_NETWORK_MODE=container:<vpn>     # Name or id of the VPN container; it must run and be healthy, and
+                                            # the API itself must be in its network
 DOCKER_BOT_IMAGE=hummingbot-nonkyc:<commit> # Must be on this machine, it is never pulled. A request may
                                             # name another image of the same repository
 

@@ -499,7 +499,7 @@ class TestStageInstancePropagatesInvalidFlag:
         scripts_dir.mkdir(parents=True)
         controllers_dir.mkdir(parents=True)
         _write(scripts_dir, "test_script.yml", "controllers_config:\n  - bad.yml\n")
-        _write(controllers_dir, "bad.yml", "controller_name: x\nresume_mode: sometimes\n")
+        _write(controllers_dir, "bad.yml", "controller_type: generic\ncontroller_name: x\nresume_mode: sometimes\n")
 
         # Credentials dir copytree'd into the staging instance before the strip.
         creds = tmp_path / "creds"

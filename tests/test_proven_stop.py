@@ -21,6 +21,7 @@ import pytest
 import yaml
 from docker.errors import DockerException
 from fastapi import HTTPException
+from requests.exceptions import ReadTimeout
 
 from database.repositories.bot_run_repository import RETIREMENT_UNVERIFIED, RETIREMENT_VERIFIED, BotRunRepository
 from models import StopBotAction
@@ -548,8 +549,12 @@ class WordyExchange(StubExchange):
     (StubExchange(error=ConnectionError("private detail")), "ConnectionError"),
     (WordyExchange(), "ValueError"),
     (StubExchange([open_order(None, str(n)) for n in range(3000)]), "ValueError"),  # there can be more than one answer has
+    (StubExchange([open_order(None, str(n)) for n in range(2999)] + [open_order(None, "0")]), "ValueError"),  # as full
+    (StubExchange([open_order(None, "1"), open_order(None, "1")]), "ValueError"),  # in the place of another one?
+    (StubExchange([open_order(None, "1", status="Filled")] * 2), "ValueError"),  # only among the newest ones
     (StubExchange([{"id": "1", "status": "Active"}]), "KeyError"),  # whose order is this?
-], ids=["silent", "silent_about_old_orders", "refused", "no_list", "full_answer", "no_client_id"])
+], ids=["silent", "silent_about_old_orders", "refused", "no_list", "full_answer", "full_answer_with_an_id_twice",
+        "an_id_twice", "an_id_twice_among_the_newest", "no_client_id"])
 async def test_an_exchange_without_an_answer_is_not_an_empty_one(db, monkeypatch, exchange, error):  # noqa: F811
     monkeypatch.setattr(bots_orchestrator, "_EXCHANGE_ANSWER_TIMEOUT", 0.02)
 
@@ -949,7 +954,8 @@ class Container:
         self.attrs = {"State": {"StartedAt": "2020-01-01T00:00:00.123456789Z"}}
         self.done = []
 
-    def stop(self):
+    def stop(self, timeout):
+        assert timeout == 60  # the time that a bot has for its orders and its records
         self.done.append("stop")
         if isinstance(self.when_stopped, Exception):
             raise self.when_stopped
@@ -989,7 +995,8 @@ async def test_the_route_that_removes_a_container_stops_the_bot_first(bots_dir, 
     assert files_in(bots_dir / "archived" / "bot1") == files
 
 
-@pytest.mark.parametrize("when_stopped", ["running", DockerException("private detail")], ids=["still_runs", "no_answer"])
+@pytest.mark.parametrize("when_stopped", ["running", DockerException("private detail"), ReadTimeout("private detail")],
+                         ids=["still_runs", "an_error", "no_answer"])
 async def test_a_bot_that_does_not_stop_keeps_its_folder_and_its_container(bots_dir, instance, when_stopped):  # noqa: F811
     files, container = files_in(instance), Container("running", when_stopped)
 

@@ -139,6 +139,9 @@ class ResumeAbortReason(str, Enum):
     CONTROLLER_CONFIG_UNSAFE = "CONTROLLER_CONFIG_UNSAFE"
     CONTROLLER_CONFIG_MISSING = "CONTROLLER_CONFIG_MISSING"
     SCRIPT_CONFIG_UNREADABLE = "SCRIPT_CONFIG_UNREADABLE"
+    # API-4.1: the same, because of what is in the controller files. Two of them have the same id, or one cannot
+    # be read or does not say in ``controller_type`` and ``controller_name`` which controller it is for.
+    CONTROLLER_CONFIG_INVALID = "CONTROLLER_CONFIG_INVALID"
     # API-3.1: refusals of every deployment as well. A bot starts only in the network of the VPN container and
     # only from an image that is meant for it. The first two are found before anything is written. The third is
     # found on the new container itself, which is then stopped and removed.
@@ -3049,11 +3052,14 @@ class GuardReport:
         retirement_evidence: What the retirement of the source recorded, from the
             same read of its run as the last guard (API-3.3). The copy plan compares
             the purse journals with it. Not part of the manifest.
+        config_name: The script configuration that the same row names, as it is
+            there (API-4.1, see :func:`deployed_script_config`).
     """
 
     checks: List[GuardCheck] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     retirement_evidence: Optional[dict] = None
+    config_name: Optional[str] = None
 
     @property
     def passed(self) -> bool:
@@ -3322,6 +3328,7 @@ async def _guard_ungraceful_source(
         retirement = getattr(run, "retirement_status", None)
         evidence = _parse_retirement_evidence(getattr(run, "retirement_evidence", None))
         report.retirement_evidence = evidence
+        report.config_name = getattr(run, "config_name", None)
         evidence_gaps = missing_retirement_evidence(evidence) if evidence is not None else None
         graceful = (
             status == _GRACEFUL_RUN_STATUS
@@ -3542,6 +3549,56 @@ def _warn_sizing_critical_drift(drift: List[dict], plan: CopyPlan) -> None:
                 source=field["source"],
                 template=field["template"],
             )
+
+
+# ---------------------------------------------------------------------------
+# API-4.1 — the script configuration of the predecessor
+# ---------------------------------------------------------------------------
+#
+# The engine stores the orders that its connector follows under the file name of
+# its script configuration (``SCRIPT_CONFIG``). A resumed bot has a new one, so
+# without the old name it does not find the orders that the old bot left open,
+# and a late fill of one of them would never be recorded.
+
+# The only form in which the API gives a bot a script configuration: one plain file name.
+_SCRIPT_CONFIG_FILE = re.compile(r"[A-Za-z0-9_-]+\.yml")
+
+
+def deployed_script_config(config_name, instance_dir) -> Optional[str]:
+    """The ``SCRIPT_CONFIG`` that an instance was deployed with, or ``None`` when nothing tells it.
+
+    ``config_name`` is what the run of the instance has. A deployment may name the file without its
+    extension and the run keeps that form, but the bot always gets it with the extension. A run without
+    a name, or no run at all, leaves the one script configuration in the instance's own ``conf/scripts``.
+    """
+    if isinstance(config_name, str) and config_name:
+        name = config_name if config_name.endswith(".yml") else f"{config_name}.yml"
+    else:
+        folder = Path(instance_dir) / "conf" / "scripts"
+        try:
+            names = [path.name for path in _files_in(folder, "*.yml") if path.is_file()]
+        except OSError as exc:
+            logger.warning("Could not look for the script configuration in '%s': %s", folder, exc)
+            return None
+        if len(names) != 1:
+            return None
+        name = names[0]
+    return name if _SCRIPT_CONFIG_FILE.fullmatch(name) else None
+
+
+def _predecessor_script_config(source: "ResolvedSource", guard_report: GuardReport, plan: CopyPlan) -> Optional[str]:
+    """What the resumed bot gets as ``RESUMED_FROM_SCRIPT_CONFIG``. ``None`` comes with a structured warning."""
+    name = deployed_script_config(guard_report.config_name, source.instance_dir)
+    if name is None:
+        plan._warn_structured(
+            "PREDECESSOR_SCRIPT_CONFIG_UNKNOWN",
+            f"It is not known which script configuration source '{source.instance_name}' was deployed with: neither "
+            f"its run nor its own conf/scripts names one plain .yml file. So the new bot gets no "
+            f"RESUMED_FROM_SCRIPT_CONFIG and does not follow the orders that the old bot left open. A late fill of "
+            f"one of them would not be recorded. Look for open orders of the old bot on the exchange.",
+            source_instance=source.instance_name,
+        )
+    return name
 
 
 def _manifest_file_entry(path: Path, new_data_root: Path) -> dict:
@@ -3917,12 +3974,15 @@ async def _seed_from_source(
     # the manifest snapshots, and create_hummingbot_instance lifts onto the
     # deploy response) already carries these entries.
     _warn_sizing_critical_drift(drift, plan)
+    resumed_from_script_config = _predecessor_script_config(source, guard_report, plan)
 
     # 5. Audit manifest (§13) — also the double-resume detector: it lands in
     #    data/ and trips the DEST_NOT_EMPTY guard of any later re-seed attempt.
     manifest = {
         "source_instance": source.instance_name,
         "source_path": str(source.data_dir),
+        # API-4.1: ``create_hummingbot_instance`` gives this to the bot. None comes with a warning.
+        "resumed_from_script_config": resumed_from_script_config,
         "mode": deployment.resume_mode,
         "files": files,
         "decisions": dict(plan.decisions),
@@ -4165,7 +4225,8 @@ async def preview_resume(
             hold a session). Takes precedence over ``db_manager``.
 
     Returns:
-        Dict with keys: ``resolved_source``, ``target`` (the resolved target
+        Dict with keys: ``resolved_source``, ``resumed_from_script_config`` (only
+        with a source), ``target`` (the resolved target
         path + the representative name it was checked under), ``files`` (with
         ``dst`` at real target paths), ``decisions``, ``warnings`` (structured;
         includes CLA-M01 sizing-critical drift), ``drift`` (the full classified
@@ -4220,6 +4281,7 @@ async def preview_resume(
         located = DockerService._locate_controller_configs(
             ctrl_names, str(bots_path / "conf" / "controllers"), str(controllers_dst)
         )
+        DockerService._check_controller_configs(located)
         for ctrl_name, src, dst in located:
             source_text = Path(src).read_bytes().decode("utf-8")
             staged_text, flag = stage_controller_config(source_text, controller_name=ctrl_name)
@@ -4321,6 +4383,7 @@ async def preview_resume(
             return {
                 "kind": "resumed",
                 "source": source,
+                "resumed_from_script_config": _predecessor_script_config(source, guard_report, plan),
                 "guard_report": guard_report,
                 "plan": plan,
                 "drift": drift,
@@ -4443,6 +4506,8 @@ async def preview_resume(
                 "data_dir": str(source.data_dir),
                 "origin": source.origin,
             },
+            # API-4.1: what the deployed bot would get as RESUMED_FROM_SCRIPT_CONFIG. None comes with a warning.
+            "resumed_from_script_config": outcome["resumed_from_script_config"],
             "target": target_block,
             "files": files,
             "decisions": dict(plan.decisions),

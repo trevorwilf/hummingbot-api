@@ -202,14 +202,17 @@ async def start_bot(
     bots_manager: BotsOrchestrator = Depends(get_bots_orchestrator)
 ):
     """
-    Start a bot with the specified configuration.
+    Start the strategy of a running bot container again, with the configuration ``conf`` or else the one that
+    the bot was deployed with. This waits for the answer of the bot.
 
     Args:
         action: StartBotAction containing bot configuration parameters
         bots_manager: Bot orchestrator service dependency
 
     Returns:
-        Dictionary with status and response from bot start operation
+        Dictionary with status and response from bot start operation. The status is "success" only when the
+        bot itself said so. Otherwise it is "error", and the message in the response is the bot's refusal or says
+        that the bot gave no answer.
     """
     response = await bots_manager.start_bot(
         action.bot_name, log_level=action.log_level, script=action.script,
@@ -218,7 +221,7 @@ async def start_bot(
 
     # Bot run tracking simplified - only track deployment and stop times
 
-    return {"status": "success", "response": response}
+    return {"status": "success" if response.get("success") else "error", "response": response}
 
 
 @router.post("/stop-bot")
@@ -697,7 +700,8 @@ async def preview_v2_controllers_resume(
         deployment: V2ControllerDeployment with resume_mode set (explicit or latest).
 
     Returns:
-        Dict with resolved_source, target (resolved path + representative name),
+        Dict with resolved_source, resumed_from_script_config (the script configuration of
+        that source, which the new bot is told), target (resolved path + representative name),
         files (planned, not yet copied — dst at real target paths), decisions,
         guard_report, and would_succeed.
 

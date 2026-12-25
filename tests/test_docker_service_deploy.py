@@ -25,9 +25,9 @@ from services.resume_service import ResumeAbortReason, ResumeError, preview_resu
 
 NAME = "LADDER_BOT-20261201-101010"
 SCRIPT = f"{NAME}.yml"
-XMR = b"# the comment stays\r\nid: xmr\r\ncontroller_name: range_inventory_ladder\r\n"
-LTC = b"id: ltc\nresume_mode: off\ncontroller_name: range_inventory_ladder\n"
-LTC_STAGED = b"id: ltc\ncontroller_name: range_inventory_ladder\n"
+XMR = b"# the comment stays\r\nid: xmr\r\ncontroller_type: generic\r\ncontroller_name: range_inventory_ladder\r\n"
+LTC = b"id: ltc\nresume_mode: off\ncontroller_type: generic\ncontroller_name: range_inventory_ladder\n"
+LTC_STAGED = b"id: ltc\ncontroller_type: generic\ncontroller_name: range_inventory_ladder\n"
 BRIDGE = {"mqtt_host": "broker.template", "mqtt_username": "template-user", "mqtt_password": "template-word"}
 
 
@@ -289,7 +289,9 @@ async def test_a_controller_that_links_out_of_its_folder_is_refused(bots, client
 @pytest.mark.parametrize("mode", ["latest", "off"])
 async def test_a_resume_mode_that_a_yaml_merge_brings_in_is_refused(bots, client, call, mode):
     """The parser of the flag did not see it: the engine got the key, and nothing was resumed."""
-    (bots / "conf/controllers/merged.yml").write_text(f"<<: {{resume_mode: {mode}}}\nid: xmr\n", encoding="utf-8")
+    (bots / "conf/controllers/merged.yml").write_text(
+        f"<<: {{resume_mode: {mode}}}\nid: xmr\ncontroller_type: generic\ncontroller_name: range_inventory_ladder\n",
+        encoding="utf-8")
     write_script(bots, ["ltc.yml", "merged.yml"])
 
     with pytest.raises(ResumeError) as refused:
@@ -298,6 +300,53 @@ async def test_a_resume_mode_that_a_yaml_merge_brings_in_is_refused(bots, client
     assert refused.value.reason is ResumeAbortReason.RESUME_FLAG_INVALID
     assert "'merged.yml'" in refused.value.message
     assert_nothing_deployed(bots, client)
+
+
+TYPE, CONTROLLER = "controller_type: generic\n", "controller_name: range_inventory_ladder\n"
+
+
+@pytest.mark.parametrize("call", ["deploy", "preview"])
+@pytest.mark.parametrize("content, why", [
+    # The engine keeps its controllers by id, so only the second of two would run.
+    (f"id: ltc\n{TYPE}{CONTROLLER}", "same id 'ltc'"),
+    (f"id: '  ltc '\n{TYPE}{CONTROLLER}", "same id 'ltc'"),
+    # It skips a file without one of these two with a line in its log, and the deployment was reported as a success.
+    (f"id: own\n{CONTROLLER}", "'controller_type'"),
+    (f"id: own\ncontroller_type:\n{CONTROLLER}", "'controller_type'"),
+    (f"id: own\ncontroller_type: '  '\n{CONTROLLER}", "'controller_type'"),
+    (f"id: own\ncontroller_type: 7\n{CONTROLLER}", "'controller_type'"),
+    (f"id: own\n{TYPE}", "'controller_name'"),
+    (f"id: own\n{TYPE}controller_name: ''\n", "'controller_name'"),
+    (f"id: own\n{TYPE}controller_name: [range_inventory_ladder]\n", "'controller_name'"),
+    ("", "empty or not a mapping"),
+    ("- id: own\n", "empty or not a mapping"),
+    (f"id: [own\n{TYPE}{CONTROLLER}", "cannot be read"),
+], ids=["same_id", "same_id_after_stripping", "no_type", "null_type", "blank_type", "a_number_as_type", "no_name", "empty_name",
+        "a_list_as_name", "empty", "a_list", "broken_yaml"])
+async def test_a_controller_that_would_never_start_is_refused(bots, client, call, content, why):
+    """The bot came up without this ladder, or without the other one of its id."""
+    (bots / "conf/controllers/bad.yml").write_text(content, encoding="utf-8")
+    write_script(bots, ["ltc.yml", "xmr.yml", "bad.yml"])
+
+    with pytest.raises(ResumeError) as refused:
+        await deploy_or_preview(call, bots, client, ["ltc.yml", "xmr.yml", "bad.yml"])
+
+    assert refused.value.reason is ResumeAbortReason.CONTROLLER_CONFIG_INVALID
+    assert "'bad.yml'" in refused.value.message and why in refused.value.message
+    assert ("'ltc.yml'" in refused.value.message) is ("same id" in why)  # both files of the same id are named
+    assert_nothing_deployed(bots, client)
+
+
+@pytest.mark.parametrize("call", ["deploy", "preview"])
+async def test_controllers_without_an_id_are_not_the_same_one(bots, client, call):
+    """The engine gives each of them an id of its own."""
+    for name in ("one.yml", "two.yml"):
+        (bots / "conf/controllers" / name).write_text(TYPE + CONTROLLER, encoding="utf-8")
+    write_script(bots, ["one.yml", "two.yml"])
+
+    await deploy_or_preview(call, bots, client, ["one.yml", "two.yml"])
+
+    assert client.containers.create.called is (call == "deploy")
 
 
 @pytest.mark.parametrize("controllers, deployed", [(["ltc", "xmr"], True), (["ltc", "gone"], False)],

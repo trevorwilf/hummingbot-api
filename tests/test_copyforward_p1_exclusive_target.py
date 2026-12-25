@@ -79,6 +79,7 @@ IMAGE = "hummingbot/hummingbot:v2.9"
 CONFIG_PASSWORD = "test-password"
 
 TEMPLATE_CFG = {
+    "controller_type": "market_making",
     "controller_name": "range_inventory_ladder",
     "id": CONTROLLER_ID,
     "connector_name": "kraken",

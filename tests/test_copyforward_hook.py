@@ -62,6 +62,7 @@ LEDGER_BYTES = json.dumps(
 SCRIPT_CONFIG = f"{NEW_NAME}.yml"
 
 TEMPLATE_CFG = {
+    "controller_type": "market_making",
     "controller_name": "range_inventory_ladder",
     "id": CONTROLLER_ID,
     "connector_name": "kraken",

@@ -33,8 +33,9 @@ class BotAction(BaseModel):
 class StartBotAction(BotAction):
     """Action to start a bot"""
     log_level: Optional[str] = Field(default=None, description="Logging level (DEBUG, INFO, WARNING, ERROR)")
-    script: Optional[str] = Field(default=None, description="Script name to run (without .py extension)")
-    conf: Optional[str] = Field(default=None, description="Configuration file name (without .yml extension)")
+    script: Optional[str] = Field(default=None, description="Changes nothing: the configuration names the script")
+    conf: Optional[str] = Field(
+        default=None, description="Configuration file name (with or without .yml extension). Default: the one of the deployment")
     async_backend: bool = Field(default=False, description="Whether to run in async backend mode")
 
 

@@ -20,6 +20,7 @@ from database.repositories.bot_run_repository import EARLIER_SKIP
 from services.docker_service import DockerService
 from services.open_orders_source import OpenOrdersNotAskable, open_orders_on_exchange
 from services.purse_harvest import harvest_instance_purses
+from services.resume_service import deployed_script_config
 from services.stop_record_contract import (
     CANCEL_FAILURES,
     IN_FLIGHT_ORDERS,
@@ -389,24 +390,56 @@ class BotsOrchestrator:
 
     async def start_bot(self, bot_name, **kwargs):
         """
-        Start a bot with optional script.
-        Maintains backward compatibility with kwargs.
+        Start the strategy of a bot again and wait for the answer of the bot. Only its own word is a success.
+
+        The engine reads the script configuration from ``v2_conf``, a file in the bot's conf/scripts, and refuses a
+        start without it when the strategy was stopped. That is ``conf`` if the caller names one, or else the one
+        that the bot was deployed with. A ``script`` changes nothing: the configuration names it.
         """
         refusal = self._command_refusal(bot_name)
         if refusal:
             return refusal
 
+        conf = kwargs.get("conf")
+        if conf:
+            v2_conf = conf if conf.endswith(".yml") else f"{conf}.yml"
+        else:
+            v2_conf = await self._deployed_script_config(bot_name)
+
         # Create StartCommandMessage.Request format
         data = {
             "log_level": kwargs.get("log_level"),
-            "script": kwargs.get("script"),
-            "conf": kwargs.get("conf"),
+            "v2_conf": v2_conf,
             "is_quickstart": kwargs.get("is_quickstart", False),
             "async_backend": kwargs.get("async_backend", True),
         }
 
-        success = await self.mqtt_manager.publish_command(bot_name, "start", data)
-        return {"success": success}
+        result = await self.mqtt_manager.publish_command_with_ack(bot_name, "start", data)
+        if not result.get("published"):
+            return {"success": False, "message": f"The start could not be sent to bot {bot_name}"}
+        answer = self._rpc_response_data(result.get("response"))
+        if answer is None or answer.get("status") not in (MQTT_RPC_SUCCESS, MQTT_RPC_ERROR):
+            return {
+                "success": False,
+                "message": f"Bot {bot_name} gave no answer that can be read. It is not known whether it started",
+            }
+        if answer["status"] == MQTT_RPC_ERROR:
+            return {"success": False, "message": f"Bot {bot_name} refused the start: {answer.get('msg')}"}
+        return {"success": True}
+
+    async def _deployed_script_config(self, bot_name: str) -> Optional[str]:
+        """The file name of the script configuration that the bot was deployed with, or None when nothing tells it."""
+        config_name = None
+        try:
+            async with self.db_manager.get_session_context() as session:
+                for run in await BotRunRepository(session).get_bot_runs(bot_name=bot_name, limit=1):
+                    config_name = run.config_name
+        except Exception as e:
+            logger.error(f"Could not read the run of {bot_name}, looking into its folder instead: {e}")
+        try:
+            return deployed_script_config(config_name, DockerService.resolve_instance_dir(bot_name))
+        except ValueError:
+            return None  # a bot that is only known from MQTT, with a name that is no folder of this API
 
     async def stop_bot(self, bot_name, **kwargs):
         """
@@ -1581,7 +1614,9 @@ class BotsOrchestrator:
 
             for i in range(max_retries):
                 logger.info(f"Attempting to stop container {bot_name} (attempt {i+1}/{max_retries})")
-                self._note_docker_failure(evidence, "stop_container", docker_manager.stop_container(bot_name))
+                # In a thread: the bot has a minute to end, and the API must not stand still that long.
+                stopped = await asyncio.to_thread(docker_manager.stop_container, bot_name)
+                self._note_docker_failure(evidence, "stop_container", stopped)
 
                 # Check if container is already stopped
                 state = self._look_at_container(docker_manager, bot_name, evidence)

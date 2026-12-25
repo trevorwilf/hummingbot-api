@@ -288,7 +288,8 @@ async def stop_container(container_name: str, docker_service: DockerService = De
         HTTPException: 502 if the Docker daemon refused or could not be reached
     """
     _require_api_managed_container(container_name)
-    return _or_http_error(docker_service.stop_container(container_name))
+    # In a thread: the bot has a minute to end, and the API must not stand still that long.
+    return _or_http_error(await asyncio.to_thread(docker_service.stop_container, container_name))
 
 
 @router.post("/start-container/{container_name}",
