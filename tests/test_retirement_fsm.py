@@ -521,13 +521,16 @@ class StubExchange:
 
 
 class StubConnectorService:
-    """Only what the retirement may use: the connectors that the API already has."""
+    """Only what the retirement may use: the connectors that the API already has, and the names of those it could load."""
 
     def __init__(self, exchange):
         self.exchange = exchange
 
     def get_account_connectors(self, account_name):
         return {"nonkyc": self.exchange} if account_name == "acct" and self.exchange else {}
+
+    def list_available_credentials(self, account_name):
+        return []
 
 
 class StubDockerManager:

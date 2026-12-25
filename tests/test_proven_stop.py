@@ -578,6 +578,90 @@ async def test_an_exchange_without_an_answer_is_not_an_empty_one(db, monkeypatch
     assert "private detail" not in run.retirement_evidence
 
 
+class LateConnectors:
+    """An API that could not load its connector when it started. ``load`` is what happens when it is asked for."""
+
+    def __init__(self, load, credentials=("nonkyc",)):
+        self.load, self.credentials, self.loaded, self.asked = load, list(credentials), {}, []
+
+    def get_account_connectors(self, account_name):
+        return self.loaded
+
+    def list_available_credentials(self, account_name):
+        return self.credentials if account_name == "acct" else []
+
+    async def get_trading_connector(self, account_name, connector_name):
+        self.asked.append((account_name, connector_name))
+        self.loaded[connector_name] = await self.load()
+        return self.loaded[connector_name]
+
+
+async def test_a_connector_that_was_not_there_when_the_api_started_is_loaded(db):  # noqa: F811
+    orch = make_orchestrator(db, StubMQTT())
+    orch.connector_service = LateConnectors(AsyncMock(side_effect=StubExchange))
+
+    run, ev = await retire(db, orch=orch)
+
+    assert run.retirement_status == RETIREMENT_VERIFIED
+    assert ev["zero_open_orders_basis"] == "the exchange shows no open order of the bot"
+    assert orch.connector_service.asked == [("acct", "nonkyc")]
+
+
+async def test_a_connector_that_is_loaded_late_still_finds_an_open_order(db):  # noqa: F811
+    orch = make_orchestrator(db, StubMQTT())
+    orch.connector_service = LateConnectors(AsyncMock(side_effect=lambda: StubExchange([open_order("HBOT-1")])))
+
+    run, ev = await retire(db, orch=orch)
+
+    assert run.retirement_status == RETIREMENT_UNVERIFIED
+    assert ev["open_orders_remaining"] == 1
+
+
+async def test_a_connector_that_cannot_be_loaded_proves_nothing(db):  # noqa: F811
+    orch = make_orchestrator(db, StubMQTT())
+    orch.connector_service = LateConnectors(AsyncMock(side_effect=OSError("private detail")))
+
+    run, ev = await retire(db, orch=orch)
+
+    assert run.retirement_status == RETIREMENT_UNVERIFIED
+    assert ev["zero_open_orders_basis"] == "no answer from the exchange"
+    assert {failed["error"] for failed in ev["failed_reads"]} == {"OSError"}
+    assert "private detail" not in run.retirement_evidence
+
+
+async def test_a_connector_without_credentials_is_not_loaded(db):  # noqa: F811
+    orch = make_orchestrator(db, StubMQTT())
+    orch.connector_service = LateConnectors(AsyncMock(side_effect=StubExchange), credentials=())
+
+    run, ev = await retire(db, orch=orch)
+
+    assert run.retirement_status == RETIREMENT_UNVERIFIED
+    assert "no connector 'nonkyc' for the account 'acct'" in ev["zero_open_orders_basis"]
+    assert orch.connector_service.asked == []
+
+
+async def test_a_connector_that_loads_slowly_is_not_left_half_loaded(db, monkeypatch):  # noqa: F811
+    """The question gives up after its time. The loading goes on, and the connector is there afterwards."""
+    monkeypatch.setattr(bots_orchestrator, "_EXCHANGE_ANSWER_TIMEOUT", 0.01)
+    go_on = asyncio.Event()
+
+    async def load():
+        await go_on.wait()
+        return StubExchange()
+
+    orch = make_orchestrator(db, StubMQTT())
+    orch.connector_service = LateConnectors(load)
+
+    run, ev = await retire(db, orch=orch)
+
+    assert run.retirement_status == RETIREMENT_UNVERIFIED
+    assert ev["zero_open_orders_basis"] == "no answer from the exchange"
+    assert orch.connector_service.loaded == {}
+    go_on.set()
+    await asyncio.sleep(0.01)
+    assert set(orch.connector_service.loaded) == {"nonkyc"}
+
+
 @pytest.mark.parametrize("second_controller, connector_name, reason", [
     ("connector_name: other\ntrading_pair: XMR-USDT\n", "other", "no connector 'other' for the account 'acct'"),
     ("connector_name: known\ntrading_pair: XMR-USDT\n", "known", "no way to ask 'known'"),
@@ -591,7 +675,8 @@ async def test_one_market_that_cannot_be_asked_for_is_enough(
     add_controller(bots_dir, second_controller)
     orch = make_orchestrator(db, StubMQTT())
     connectors = {"nonkyc": StubExchange(), "known": StubExchange()}
-    orch.connector_service = SimpleNamespace(get_account_connectors=lambda account: connectors)
+    orch.connector_service = SimpleNamespace(
+        get_account_connectors=lambda account: connectors, list_available_credentials=lambda account: [])
 
     run, ev = await retire(db, orch=orch, markets=[MARKET, (connector_name, "XMR-USDT")])
 

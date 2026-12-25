@@ -1357,7 +1357,20 @@ class BotsOrchestrator:
             return {}
         return {DEPLOYED_MARKETS: [list(market) for market in sorted(markets)]}
 
-    def _markets_of_bot(
+    async def _connector_of_account(self, account_name: str, connector_name: str) -> Any:
+        """The API's own connector. One that could not be loaded when the API started, because the exchange or the VPN
+        was not there yet, is loaded now, if the account has credentials for it. None if there is none to load."""
+        if not self.connector_service:
+            return None
+        connector = self.connector_service.get_account_connectors(account_name).get(connector_name)
+        if connector is None and connector_name in self.connector_service.list_available_credentials(account_name):
+            # Not cancelled when it takes too long: half a connector would stay behind. The next question waits for it.
+            connector = await asyncio.wait_for(
+                asyncio.shield(self.connector_service.get_trading_connector(account_name, connector_name)),
+                _EXCHANGE_ANSWER_TIMEOUT)
+        return connector
+
+    async def _markets_of_bot(
         self, account_name: str, instance_dir: str, deployed: Optional[List[List[str]]]
     ) -> List[Tuple[Any, str, str]]:
         """The API's own connector, its name and the pair, for each market of the bot's controllers.
@@ -1372,9 +1385,10 @@ class BotsOrchestrator:
         if {tuple(market) for market in deployed} != markets:
             raise OpenOrdersNotAskable("The controller files name other markets than those that the bot was deployed with")
 
-        connectors = self.connector_service.get_account_connectors(account_name) if self.connector_service else {}
-        for connector_name, _ in markets:
-            if connectors.get(connector_name) is None:
+        connectors = {}
+        for connector_name in sorted({connector_name for connector_name, _ in markets}):
+            connectors[connector_name] = await self._connector_of_account(account_name, connector_name)
+            if connectors[connector_name] is None:
                 raise OpenOrdersNotAskable(
                     f"This API has no connector '{connector_name}' for the account '{account_name}'")
         return [(connectors[connector_name], connector_name, pair) for connector_name, pair in sorted(markets)]
@@ -1384,7 +1398,7 @@ class BotsOrchestrator:
         the bot was deployed with. It is only asked, nothing is cancelled. Raises when it cannot be asked or
         gives no answer that can be read; never zero instead."""
         count = 0
-        for connector, connector_name, pair in self._markets_of_bot(
+        for connector, connector_name, pair in await self._markets_of_bot(
                 account_name, instance_dir, evidence.get(DEPLOYED_MARKETS)):
             client_ids = await open_orders_on_exchange(
                 connector, connector_name, pair, answer_timeout=_EXCHANGE_ANSWER_TIMEOUT)
