@@ -8,8 +8,8 @@ import re
 from typing import Any, Dict, List, Optional
 
 NONKYC_ORDERS_PATH = "/account/orders"
-_NONKYC_PAGE_SIZE = 500
-# The states of an order that can no longer trade. Every other one counts as open, also one that is not known here.
+# The most orders that one answer has. There is no second page: ``skip`` is taken off inside ``limit``.
+NONKYC_ORDERS_LIMIT = 3000
 NONKYC_CLOSED_STATES = ("filled", "cancelled", "canceled", "expired", "rejected")
 
 
@@ -20,40 +20,37 @@ class OpenOrdersNotAskable(Exception):
 def _may_be_of(order: Dict[str, Any], symbol: str) -> bool:
     """False only for an order that clearly names another pair. The answer may write a pair in another form than it was
     asked for ("XMR_USDT" for "XMR/USDT"), and an order whose market cannot be read counts for this pair."""
-    assets = re.findall("[A-Z0-9]+", str((order.get("market") or {}).get("symbol")).upper())
+    market = order.get("market")
+    named = order.get("symbol") or (market.get("symbol") if isinstance(market, dict) else market)
+    assets = re.findall("[A-Z0-9]+", str(named).upper())
     return len(assets) != 2 or "".join(assets) == re.sub("[^A-Z0-9]", "", symbol.upper())
 
 
-async def _nonkyc_orders(connector, symbol: str, answer_timeout: float, **state) -> Dict[str, Dict[str, Any]]:
-    """The account's orders on the pair, by the id that the exchange gave them. Page after page until one is empty: the
-    exchange may give fewer than it was asked for."""
-    received = {}
-    while True:
-        page = await asyncio.wait_for(connector._api_get(
-            path_url=NONKYC_ORDERS_PATH,
-            params={"symbol": symbol, **state, "limit": str(_NONKYC_PAGE_SIZE), "skip": str(len(received))},
-            is_auth_required=True,
-        ), timeout=answer_timeout)
-        if not isinstance(page, list):
-            raise ValueError(f"The exchange answered with {type(page).__name__}, not with a list of orders")
-        new = {order.get("id") or order["_id"]: order for order in page}
-        if not new:
-            return received
-        if received.keys() >= new.keys():
-            raise ValueError("The exchange repeats its orders, so it is not known whether these are all")
-        received.update(new)
+async def _nonkyc_orders(connector, symbol: str, status: str, answer_timeout: float) -> Dict[str, Dict[str, Any]]:
+    """The account's newest orders on the pair, by the id that the exchange gave them."""
+    orders = await asyncio.wait_for(connector._api_get(
+        path_url=NONKYC_ORDERS_PATH,
+        params={"market": symbol, "status": status, "limit": str(NONKYC_ORDERS_LIMIT)},
+        is_auth_required=True,
+    ), timeout=answer_timeout)
+    if not isinstance(orders, list):
+        raise ValueError(f"The exchange answered with {type(orders).__name__}, not with a list of orders")
+    return {order.get("id") or order["_id"]: order for order in orders}
 
 
 async def _nonkyc_open_orders(connector, trading_pair: str, answer_timeout: float) -> List[Optional[str]]:
-    """Asks twice: for the orders that the exchange calls active, and for those in any state.
+    """Asks twice: for the orders that the exchange calls active, and for the newest ones in any state.
 
-    Nothing here proves that "active" includes an order that is new or filled in part. Such a one is among the orders of
-    the second question. The exchange lists them in an order that is not known here, so all pages are read. With a long
-    history that takes a while; a page that does not come leaves the question without an answer."""
+    The exchange knows "active", "filled", "cancelled" and "all" (its description of 2026-12-04, and tried on the owner's
+    account on 2026-12-24). So an order that is filled in part has to be among the active ones. No such order was there
+    to prove it, and therefore the second answer is looked through too. That one need not reach back to the first order
+    of the account; the list of active orders has to be complete."""
     symbol = await asyncio.wait_for(
         connector.exchange_symbol_associated_to_pair(trading_pair=trading_pair), timeout=answer_timeout)
-    received = await _nonkyc_orders(connector, symbol, answer_timeout, status="active")
-    for order_id, order in (await _nonkyc_orders(connector, symbol, answer_timeout)).items():
+    received = await _nonkyc_orders(connector, symbol, "active", answer_timeout)
+    if len(received) >= NONKYC_ORDERS_LIMIT:
+        raise ValueError("The exchange has as many active orders as fit into one answer, so there can be more")
+    for order_id, order in (await _nonkyc_orders(connector, symbol, "all", answer_timeout)).items():
         if str(order.get("status")).lower() not in NONKYC_CLOSED_STATES:
             received.setdefault(order_id, order)
     return [order["userProvidedId"] for order in received.values() if _may_be_of(order, symbol)]
