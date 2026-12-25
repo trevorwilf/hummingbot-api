@@ -543,6 +543,14 @@ class WordyExchange(StubExchange):
         return {"error": "private detail"}
 
 
+class RepeatsActiveOrdersExchange(StubExchange):
+    """Only the answer about the active orders has every order twice. The one about the newest orders is in order."""
+
+    async def _api_get(self, path_url, params, is_auth_required):
+        orders = await super()._api_get(path_url, params, is_auth_required)
+        return orders * 2 if params["status"] == "active" else orders
+
+
 @pytest.mark.parametrize("exchange, error", [
     (SilentExchange(), "TimeoutError"),
     (SilentAboutOldOrdersExchange(CLOSED_ORDERS), "TimeoutError"),
@@ -552,9 +560,10 @@ class WordyExchange(StubExchange):
     (StubExchange([open_order(None, str(n)) for n in range(2999)] + [open_order(None, "0")]), "ValueError"),  # as full
     (StubExchange([open_order(None, "1"), open_order(None, "1")]), "ValueError"),  # in the place of another one?
     (StubExchange([open_order(None, "1", status="Filled")] * 2), "ValueError"),  # only among the newest ones
+    (RepeatsActiveOrdersExchange([open_order(None, "1")]), "ValueError"),  # only among the active ones
     (StubExchange([{"id": "1", "status": "Active"}]), "KeyError"),  # whose order is this?
 ], ids=["silent", "silent_about_old_orders", "refused", "no_list", "full_answer", "full_answer_with_an_id_twice",
-        "an_id_twice", "an_id_twice_among_the_newest", "no_client_id"])
+        "an_id_twice", "an_id_twice_among_the_newest", "an_id_twice_among_the_active", "no_client_id"])
 async def test_an_exchange_without_an_answer_is_not_an_empty_one(db, monkeypatch, exchange, error):  # noqa: F811
     monkeypatch.setattr(bots_orchestrator, "_EXCHANGE_ANSWER_TIMEOUT", 0.02)
 

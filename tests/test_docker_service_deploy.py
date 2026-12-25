@@ -349,6 +349,41 @@ async def test_controllers_without_an_id_are_not_the_same_one(bots, client, call
     assert client.containers.create.called is (call == "deploy")
 
 
+@pytest.mark.parametrize("call", ["deploy", "preview"])
+@pytest.mark.parametrize("first, second", [("''", "''"), ("' '", "'   '"), ("", "''")], ids=["empty", "blank", "null_and_empty"])
+async def test_two_blank_ids_are_the_same_one(bots, client, call, first, second):
+    """Such an id is there, so the engine gives the controller no other one."""
+    for name, controller_id in (("one.yml", first), ("two.yml", second)):
+        (bots / "conf/controllers" / name).write_text(f"id: {controller_id}\n{TYPE}{CONTROLLER}", encoding="utf-8")
+    write_script(bots, ["one.yml", "two.yml"])
+
+    with pytest.raises(ResumeError) as refused:
+        await deploy_or_preview(call, bots, client, ["one.yml", "two.yml"])
+
+    assert refused.value.reason is ResumeAbortReason.CONTROLLER_CONFIG_INVALID
+    assert "'one.yml'" in refused.value.message and "'two.yml'" in refused.value.message
+    assert_nothing_deployed(bots, client)
+
+
+@pytest.mark.parametrize("call", ["deploy", "preview"])
+@pytest.mark.parametrize("content", [
+    f"id: own\nresume_mode: latest\n{TYPE}controller_name: [\n",
+    f"id: own\nresume_mode: [latest\n{TYPE}{CONTROLLER}",
+    f"id: own\nresume_mode: sometimes\n{CONTROLLER}",
+], ids=["broken_elsewhere", "broken_flag", "unknown_flag_and_no_type"])
+async def test_a_resume_mode_that_cannot_be_used_keeps_its_own_reason(bots, client, call, content):
+    """Whoever calls the API goes by that reason. The other refusals of a controller file came later."""
+    (bots / "conf/controllers/bad.yml").write_text(content, encoding="utf-8")
+    write_script(bots, ["ltc.yml", "bad.yml"])
+
+    with pytest.raises(ResumeError) as refused:
+        await deploy_or_preview(call, bots, client, ["ltc.yml", "bad.yml"])
+
+    assert refused.value.reason is ResumeAbortReason.RESUME_FLAG_INVALID
+    assert "'bad.yml'" in refused.value.message
+    assert_nothing_deployed(bots, client)
+
+
 @pytest.mark.parametrize("controllers, deployed", [(["ltc", "xmr"], True), (["ltc", "gone"], False)],
                          ids=["deployed", "refused"])
 async def test_the_route_keeps_its_script_config_only_for_a_bot(bots, client, controllers, deployed):

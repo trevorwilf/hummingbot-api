@@ -743,6 +743,29 @@ class DockerService:
             logger.error(f"Error starting container {container_name}: {e}")
             return self._failure(f"Could not start container '{container_name}'")
 
+    def why_no_strategy_may_start(self, container_name) -> Optional[str]:
+        """``None`` if the bot in this container is behind the VPN like a new one, or else the reason why it is not known
+        to be. Only asks Docker.
+
+        A start command makes a bot trade again whose container never stopped, so neither the check of a new container
+        nor that of ``start_container`` has seen it (API-4.1). A container that runs keeps the network that it came up
+        in. So one that was created with the *name* of the VPN container is taken as well, as in ``start_container``.
+        """
+        try:
+            vpn = self._ready_vpn_container()
+            container = self._container_named(container_name)
+            network_mode = (container.attrs.get("HostConfig") or {}).get("NetworkMode")
+        except ResumeError as e:
+            return e.message
+        except NotFound:
+            return f"Docker has no container '{container_name}', so it is not known whether the bot is behind the VPN."
+        except Exception as e:
+            logger.error(f"Could not read the network of container '{container_name}': {e!r}")
+            return f"Docker could not be asked for the network of container '{container_name}'."
+        if network_mode in (f"container:{vpn.id}", f"container:{vpn.name}"):
+            return None
+        return f"Container '{container_name}' is not in the network of the VPN container. Deploy the bot again."
+
     def get_container_status(self, container_name):
         """Get the status of a container"""
         try:
@@ -975,10 +998,6 @@ class DockerService:
         bots_path = os.environ.get('BOTS_PATH', self.SOURCE_PATH)  # Default to 'SOURCE_PATH' if BOTS_PATH is not set
         instance_name = config.instance_name
 
-        # CLA-M02 — before ANY filesystem mutation: a proven-broken coupling
-        # means everything staged below would be written somewhere the bot
-        # cannot read it, so there is nothing to gain by building it first.
-        coupling_warning = self._check_bots_path_coupling()
         # The one resolver, shared with preview_resume (CDX-R02): if preview and
         # deploy each joined the path themselves they could drift, and preview's
         # whole job is to grade the path deploy will actually build.
@@ -992,6 +1011,13 @@ class DockerService:
         # API-3.1 — also before any filesystem mutation: without the VPN and its image there is no bot to
         # stage. The image is written back, so the run is recorded with the one that was really used.
         config.image = self.check_bot_start(config.image)
+
+        # CLA-M02 — before ANY filesystem mutation: a proven-broken coupling
+        # means everything staged below would be written somewhere the bot
+        # cannot read it, so there is nothing to gain by building it first.
+        # After the check above, which finds out when the API takes the VPN
+        # container for its own: the mounts read here would be of that one.
+        coupling_warning = self._check_bots_path_coupling()
 
         # CDX-001 — exclusive creation, staged build, atomic promote. Held across
         # the whole window so a concurrent deploy of this name cannot slip
@@ -1120,10 +1146,11 @@ class DockerService:
 
         The engine keeps its controllers by ``id``, so of two files with the same one only the second runs. A file
         without ``controller_type`` or ``controller_name`` it skips with a line in its log. The bot starts either way.
-        A file without an ``id`` gets one of its own from the engine.
+        A file without an ``id`` gets one of its own from the engine. An ``id`` that is there and blank is no such file.
 
         Raises:
-            ResumeError: ``CONTROLLER_CONFIG_INVALID``, mapped to 409.
+            ResumeError: ``CONTROLLER_CONFIG_INVALID``, mapped to 409. Or ``RESUME_FLAG_INVALID`` as before for a file
+                whose ``resume_mode`` cannot be used, also when nothing else in it can be read.
         """
         def refusal(message: str) -> ResumeError:
             return ResumeError(ResumeAbortReason.CONTROLLER_CONFIG_INVALID, f"{message} Nothing was deployed.")
@@ -1132,7 +1159,9 @@ class DockerService:
         for controller_file, source_controller_file, _ in located:
             try:
                 with open(source_controller_file, "rb") as file:
-                    content = yaml.safe_load(file.read().decode("utf-8"))
+                    source_text = file.read().decode("utf-8")
+                stage_controller_config(source_text, controller_name=controller_file)  # only for its refusals
+                content = yaml.safe_load(source_text)
             except (OSError, ValueError, yaml.YAMLError) as e:
                 raise refusal(f"Controller config '{controller_file}' cannot be read: {e}.") from e
             if not isinstance(content, dict):
@@ -1142,12 +1171,13 @@ class DockerService:
                 if not isinstance(value, str) or not value.strip():
                     raise refusal(f"Controller config '{controller_file}' has no text in '{field}', so the bot would "
                                   f"start without this controller.")
-            controller_id = str(content.get("id") or "").strip()
+            if "id" not in content:
+                continue
+            controller_id = "" if content["id"] is None else str(content["id"]).strip()
             if controller_id in file_of_id:
                 raise refusal(f"Controller configs '{file_of_id[controller_id]}' and '{controller_file}' have the same "
-                              f"id '{controller_id}', so the bot would run only the second one.")
-            if controller_id:
-                file_of_id[controller_id] = controller_file
+                              f"id '{controller_id}', so the bot would not run both.")
+            file_of_id[controller_id] = controller_file
 
     @staticmethod
     def _stage_controller_configs(

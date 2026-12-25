@@ -38,6 +38,12 @@ class StartBotAction(BotAction):
         default=None, description="Configuration file name (with or without .yml extension). Default: the one of the deployment")
     async_backend: bool = Field(default=False, description="Whether to run in async backend mode")
 
+    @field_validator("conf")
+    @classmethod
+    def _validate_conf(cls, v: Optional[str]) -> Optional[str]:
+        """The name of one file in the bot's own conf/scripts, as at the deployment. Empty is the same as left out."""
+        return validate_safe_config_name(v, "conf") if v else v
+
 
 class StopBotAction(BotAction):
     """Action to stop a bot"""

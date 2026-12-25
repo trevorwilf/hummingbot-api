@@ -88,6 +88,8 @@ class FakeDocker:
         self.images_here = {IMAGE}
         self.by_name = {}
         self.vpn = self.add(VPN_NAME, "bridge", VPN_ID, "running")
+        # Docker lists the mounts of every container. The bots/ folder of the API is not among those of the VPN container.
+        self.vpn.attrs["Mounts"] = [{"Type": "volume", "Source": "/volumes/vpn", "Destination": "/vpn"}]
         # The API's own container. It is found by the name that the API has for itself, and by no other.
         self.api = FakeContainer(self, "stack-api", API_ID, IN_THE_VPN, "running")
         self.containers = SimpleNamespace(get=self._get, create=self._create, run=self._run)

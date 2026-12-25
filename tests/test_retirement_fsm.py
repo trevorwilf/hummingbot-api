@@ -553,6 +553,9 @@ class StubDockerManager:
                       "started_at": self.started_at},
         }
 
+    def why_no_strategy_may_start(self, name):
+        return None  # every bot here is behind the VPN; the real answer is tested in test_api_meets_the_bot.py
+
     def stop_for_removal(self, name):
         return {"success": True, "message": ""}
 
@@ -1728,7 +1731,7 @@ class TestDuringARetirement:
         mqtt.publish_command = AsyncMock(return_value=True)
         orch = make_orchestrator(db, mqtt)
         orch.set_bot_stopping("bot1")
-        for command in (orch.start_bot("bot1"), orch.stop_bot("bot1"),
+        for command in (orch.start_bot("bot1", StubDockerManager()), orch.stop_bot("bot1"),
                         orch.import_strategy_for_bot("bot1", "s"), orch.configure_bot("bot1", {})):
             result = await command
             assert result["success"] is False
@@ -1737,7 +1740,7 @@ class TestDuringARetirement:
         assert mqtt.commands == []  # a start waits for the answer of the bot, so it goes another way
 
         orch.clear_bot_stopping("bot1")
-        assert (await orch.start_bot("bot1"))["success"] is True
+        assert (await orch.start_bot("bot1", StubDockerManager()))["success"] is True
         assert [command for _, command, _ in mqtt.commands] == ["start"]
 
     @pytest.mark.asyncio

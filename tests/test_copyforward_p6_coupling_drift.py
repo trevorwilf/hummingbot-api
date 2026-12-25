@@ -42,6 +42,7 @@ import pytest
 import yaml
 from docker.errors import APIError, NotFound
 
+from docker_stand_in import with_vpn
 from test_copyforward_p1_exclusive_target import (  # real deploy/preview fixtures
     CONTROLLER_FILE,
     CONTROLLER_ID,
@@ -361,7 +362,7 @@ class TestCouplingInDeployPath:
         monkeypatch.setenv("HOSTNAME", "hbapi-container-id")
         # The daemon says our bots/ is backed by a host dir that is NOT
         # $BOTS_PATH/bots.
-        client = coupling_client([
+        client = with_vpn(MagicMock(), api_mounts=[
             mount(os.path.abspath("bots"), os.path.abspath(str(tmp_path / "elsewhere")))
         ])
         service = make_service(client)

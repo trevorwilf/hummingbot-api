@@ -180,7 +180,10 @@ controller that would never start is refused, and the list of open orders is com
 - The stand-ins for a container take the time to stop, and `test_proven_stop` and `test/test_docker_routes_report_failure.py` check it.
 - The run in `test_copyforward_p2_path_contract` has the name of its script configuration, as the route writes it. The test demands a
   preview without warnings, and a source that does not tell that name gives one.
-- `test_no_command_reaches_the_bot` also looks at the way that waits for an answer, because a start goes that way now.
+- `test_no_command_reaches_the_bot` also looks at the way that waits for an answer, because a start goes that way now. It hands the start a
+  stand-in for the Docker service: a start is only sent to a bot whose container is in the network of the VPN container.
+- `test_mismatch_aborts_the_deploy_before_any_mutation` (`test_copyforward_p6_coupling_drift`) has a VPN container that is ready. A deployment
+  looks at the mounts of the API after it, because an API that takes the VPN container for its own would read the mounts of that one.
 
 ## What only PostgreSQL can prove
 
@@ -258,6 +261,12 @@ rehearsal in the Linux image has run them.
 - API-4.1: when the stack names the VPN container instead of giving its id, Docker keeps the name for the API as well. The API then compares the
   container that has this name now (`_why_the_api_is_not_in_the_network_of` in `services/docker_service.py`). After the VPN container was replaced by
   one with the same name, that is not the one in whose network the API still is, and this is not noticed until the API is created again.
+- API-4.1: `start-bot` takes a bot that runs and was created with the **name** of the VPN container (from before API-3.1), as
+  `POST /docker/start-container` does (`DockerService.why_no_strategy_may_start`). After the VPN container was replaced, such a bot is still in the
+  network of the old one, which is gone, and this is not noticed. It then has no way out, not one past the VPN. Deploy it again.
+- API-4.1: one controller file alone whose `id` is blank or no text is refused only for a ladder in a deployment that resumes
+  (`_check_controller_configs` in `services/docker_service.py` looks for the same id twice, and two blank ones are the same). The engine
+  refuses such an `id`, so that controller does not run.
 - API-4.1: a retirement whose Docker does not answer the stop tries it ten times and waits up to two minutes each time
   (`BotsOrchestrator.stop_and_archive_bot`), so it can take 20 minutes until it gives up. The bot then stays in the active list, unverified.
 

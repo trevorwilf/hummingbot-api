@@ -388,17 +388,24 @@ class BotsOrchestrator:
             return {"success": False, "message": f"Bot {bot_name} is being stopped and archived"}
         return None
 
-    async def start_bot(self, bot_name, **kwargs):
+    async def start_bot(self, bot_name, docker_manager: DockerService, **kwargs):
         """
-        Start the strategy of a bot again and wait for the answer of the bot. Only its own word is a success.
+        Start the strategy of a bot again and wait for the answer of the bot. Only its own word is a success, and
+        ``status`` and ``msg`` of that answer are passed on.
 
         The engine reads the script configuration from ``v2_conf``, a file in the bot's conf/scripts, and refuses a
         start without it when the strategy was stopped. That is ``conf`` if the caller names one, or else the one
         that the bot was deployed with. A ``script`` changes nothing: the configuration names it.
+
+        The bot trades again after this, so ``docker_manager`` has to find it behind the VPN first.
         """
         refusal = self._command_refusal(bot_name)
         if refusal:
             return refusal
+        problem = await asyncio.to_thread(docker_manager.why_no_strategy_may_start, bot_name)
+        if problem:
+            logger.warning(f"The start of bot {bot_name} was not sent: {problem}")
+            return {"success": False, "message": f"Bot {bot_name} was not started. {problem}"}
 
         conf = kwargs.get("conf")
         if conf:
@@ -423,9 +430,10 @@ class BotsOrchestrator:
                 "success": False,
                 "message": f"Bot {bot_name} gave no answer that can be read. It is not known whether it started",
             }
+        told = {"status": answer["status"], "msg": answer.get("msg")}
         if answer["status"] == MQTT_RPC_ERROR:
-            return {"success": False, "message": f"Bot {bot_name} refused the start: {answer.get('msg')}"}
-        return {"success": True}
+            return {"success": False, "message": f"Bot {bot_name} refused the start: {answer.get('msg')}", **told}
+        return {"success": True, **told}
 
     async def _deployed_script_config(self, bot_name: str) -> Optional[str]:
         """The file name of the script configuration that the bot was deployed with, or None when nothing tells it."""

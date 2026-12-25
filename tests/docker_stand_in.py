@@ -14,15 +14,18 @@ VPN_ID = "5e" * 32
 API_ID = "a1" * 32
 
 
-def with_vpn(client, on_create=None):
+def with_vpn(client, on_create=None, api_mounts=None):
     """Put the VPN container and the one of the API into ``client`` and let it create bots. ``on_create`` gets what the bot is
-    created with, at that moment. Every other container is still the test's own answer.
+    created with, at that moment. Without ``api_mounts`` the mounts of the API cannot be read. Every other container is still
+    the test's own answer.
 
     A new bot shows its network only when it is read back after its start. So a deployment that reports success has
     done both, in that order."""
     vpn = MagicMock(id=VPN_ID, attrs={"State": {"Status": "running"}})
     vpn.name = VPN_NAME
-    api = MagicMock(id=API_ID, attrs={"HostConfig": {"NetworkMode": f"container:{VPN_ID}"}})  # and no mounts to read
+    api = MagicMock(id=API_ID, attrs={"HostConfig": {"NetworkMode": f"container:{VPN_ID}"}})
+    if api_mounts is not None:
+        api.attrs["Mounts"] = api_mounts
     others = client.containers.get
 
     def get(name):

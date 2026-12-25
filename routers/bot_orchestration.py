@@ -199,23 +199,27 @@ async def get_bot_history(
 @router.post("/start-bot")
 async def start_bot(
     action: StartBotAction,
-    bots_manager: BotsOrchestrator = Depends(get_bots_orchestrator)
+    bots_manager: BotsOrchestrator = Depends(get_bots_orchestrator),
+    docker_manager: DockerService = Depends(get_docker_service)
 ):
     """
     Start the strategy of a running bot container again, with the configuration ``conf`` or else the one that
-    the bot was deployed with. This waits for the answer of the bot.
+    the bot was deployed with. This waits for the answer of the bot. Nothing is sent to a bot whose container is
+    not known to be in the network of the VPN container.
 
     Args:
         action: StartBotAction containing bot configuration parameters
         bots_manager: Bot orchestrator service dependency
+        docker_manager: Docker service dependency
 
     Returns:
         Dictionary with status and response from bot start operation. The status is "success" only when the
         bot itself said so. Otherwise it is "error", and the message in the response is the bot's refusal or says
-        that the bot gave no answer.
+        that the bot gave no answer, or why nothing was sent. When the bot answered, the response also has its
+        own status (200 or 400) and msg.
     """
     response = await bots_manager.start_bot(
-        action.bot_name, log_level=action.log_level, script=action.script,
+        action.bot_name, docker_manager, log_level=action.log_level, script=action.script,
         conf=action.conf, async_backend=action.async_backend
     )
 
