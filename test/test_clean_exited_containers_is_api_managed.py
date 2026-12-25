@@ -19,7 +19,11 @@ from services.docker_service import DockerService
 class _ExitedContainer:
     def __init__(self, name):
         self.name = name
+        self.attrs = {}
         self.removed = 0
+
+    def reload(self):
+        pass
 
     def remove(self):
         self.removed += 1

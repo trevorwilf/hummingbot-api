@@ -8,7 +8,7 @@ from models import DockerImage
 from services.bots_orchestrator import BotsOrchestrator
 from services.docker_service import DockerService
 from services.gateway_service import GatewayService
-from utils.bot_archiver import BotArchiver
+from utils.bot_archiver import ArchiveError, BotArchiver
 
 router = APIRouter(tags=["Docker"], prefix="/docker")
 
@@ -184,7 +184,8 @@ async def clean_exited_containers(docker_service: DockerService = Depends(get_do
     Raises:
         HTTPException: 409 while a bot is being stopped and archived
         HTTPException: 500 if an archive failed; that container and its directory stay, the others are removed
-        HTTPException: 502 if the Docker daemon refused or could not be reached
+        HTTPException: 502 if the Docker daemon refused or could not be reached; a container that it did not
+            remove keeps its directory
     """
     # An archive reads every file several times, so it does not run in the event loop.
     return _or_http_error(await asyncio.to_thread(docker_service.clean_exited_containers))
@@ -223,8 +224,9 @@ async def remove_container(
         HTTPException: 400 if the container is not a bot managed by this API
         HTTPException: 403 for Gateway on the NAS
         HTTPException: 409 while its bot is being stopped and archived
-        HTTPException: 500 if archiving fails
-        HTTPException: 502 if the container is not known to have stopped; nothing is archived or removed then
+        HTTPException: 500 if archiving fails, also because the container was started again meanwhile
+        HTTPException: 502 if the container is not known to have stopped, or Docker did not remove it. It keeps
+            its directory then, and the same request can be made again
     """
     instance_dir = _require_api_managed_container(container_name)
 
@@ -234,24 +236,35 @@ async def remove_container(
     if stopped.get("error") != "not_found":
         _or_http_error(stopped)
 
+    removal = {}
+
+    def remove():
+        """The archiver calls this when the archive is complete, right before the folder goes. A
+        container that stays keeps its folder: without it no route would find the container again.
+
+        A container that is already gone is a bot whose data still needs archiving -- a removal
+        that finds nothing to remove has reached the end state the caller asked for. The response
+        carries `success` for a caller that wants to know which of the two happened."""
+        removal.update(docker_service.remove_container(
+            container_name, force=False, started_at=stopped.get("started_at")))
+        if removal.get("success") is False and removal.get("error") != "not_found":
+            raise ArchiveError(removal.get("message", "The container could not be removed"))
+
     try:
         # Archive the data. The archiver reads the archive back; without a complete one the
         # container and the folder stay.
         if archive_locally:
-            await asyncio.to_thread(bot_archiver.archive_locally, container_name, instance_dir)
+            await asyncio.to_thread(
+                bot_archiver.archive_locally, container_name, instance_dir, before_delete=remove)
         else:
             await asyncio.to_thread(
-                bot_archiver.archive_and_upload, container_name, instance_dir, bucket_name=s3_bucket)
+                bot_archiver.archive_and_upload, container_name, instance_dir, bucket_name=s3_bucket,
+                before_delete=remove)
     except Exception as e:
+        if removal.get("error") != "not_found":
+            _or_http_error(removal)
         raise HTTPException(status_code=500, detail=str(e))
-
-    # Remove the container
-    # Deliberately not mapped to a status code the way stop/start are: this route also
-    # archives, and a container that is already gone is a bot whose data still needs
-    # archiving -- a removal that finds nothing to remove has reached the end state the
-    # caller asked for. The response carries `success` for a caller that wants to know
-    # which of the two happened.
-    return docker_service.remove_container(container_name)
+    return removal
 
 
 @router.post("/stop-container/{container_name}")

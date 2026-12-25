@@ -229,6 +229,9 @@ async def stop_bot(
     """
     Stop a bot with the specified configuration.
 
+    With skip_order_cancellation the bot leaves its orders on the exchange. The run remembers that, and a
+    stop-and-archive that follows cannot verify it.
+
     Args:
         action: StopBotAction containing bot stop parameters
         bots_manager: Bot orchestrator service dependency

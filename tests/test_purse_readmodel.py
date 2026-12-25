@@ -763,13 +763,15 @@ class RmtreeArchiver:
         self.archived = []
         self.dir_present_at_archive = None
 
-    def archive_locally(self, name, instance_dir):
+    def archive_locally(self, name, instance_dir, before_delete=None):
         self.dir_present_at_archive = os.path.isdir(instance_dir)
         self.archived.append(name)
+        if before_delete is not None:
+            before_delete()
         shutil.rmtree(instance_dir)  # the destructive step the harvest must precede
 
-    def archive_and_upload(self, name, instance_dir, bucket_name=None):
-        self.archive_locally(name, instance_dir)
+    def archive_and_upload(self, name, instance_dir, bucket_name=None, before_delete=None):
+        self.archive_locally(name, instance_dir, before_delete)
 
 
 class TestHarvestOrdering:

@@ -149,7 +149,9 @@ def db():
     return RealSqliteDBManager()
 
 
-async def seed_bot_run(db, bot_name="bot1", account_name="acct", run_status=None):
+async def seed_bot_run(db, bot_name="bot1", account_name="acct", run_status=None, markets=(("nonkyc", "XMR-USDT"),)):
+    """``markets`` are those of the bot's controllers when it was deployed. Without them it is a run from before the
+    API kept them."""
     async with db.get_session_context() as session:
         run = await BotRunRepository(session).create_bot_run(
             bot_name=bot_name,
@@ -157,6 +159,7 @@ async def seed_bot_run(db, bot_name="bot1", account_name="acct", run_status=None
             strategy_type="controller",
             strategy_name="range_inventory_ladder",
             account_name=account_name,
+            deployment_config={"controller_markets": [list(market) for market in markets]} if markets else {},
         )
         if run_status is not None:
             run.run_status = run_status
@@ -548,7 +551,7 @@ class StubDockerManager:
     def stop_for_removal(self, name):
         return {"success": True, "message": ""}
 
-    def remove_container(self, name, force=True):
+    def remove_container(self, name, force=True, started_at=None):
         self.remove_calls.append((name, force))
         return {"success": self.remove_success, "message": ""}
 
@@ -562,16 +565,18 @@ class CrashOnRemoveDocker(StubDockerManager):
 
 
 class StubArchiver:
+    """It does not call ``before_delete``. What the real one does with that is proven in test_proven_stop.py."""
+
     def __init__(self, fail=False):
         self.fail = fail
         self.archived = []
 
-    def archive_locally(self, name, instance_dir):
+    def archive_locally(self, name, instance_dir, before_delete=None):
         if self.fail:
             raise RuntimeError("disk full")
         self.archived.append(name)
 
-    def archive_and_upload(self, name, instance_dir, bucket_name=None):
+    def archive_and_upload(self, name, instance_dir, bucket_name=None, before_delete=None):
         self.archive_locally(name, instance_dir)
 
 
@@ -1001,8 +1006,8 @@ class TestOneName:
         assert (ev["requested_name"], ev["container_name"]) == (requested, container)
         assert json.loads(run.final_status)["status"] == "stopped"  # and not "not_found"
         assert {bot_id for bot_id, _, _ in mqtt.commands} == {container}
-        # Seen to exit, and looked at once more before the archive.
-        assert (dockermgr.stop_calls, dockermgr.status_calls) == ([container], [container, container])
+        # Seen to exit, and looked at once more before the archive and before the folder goes.
+        assert (dockermgr.stop_calls, dockermgr.status_calls) == ([container], [container] * 3)
         assert dockermgr.remove_calls == [(container, False)]
         assert [outcome["decision"] for outcome in ev["purse_snapshots"]] == ["harvested"]
         [snapshot] = await history(db)
@@ -1468,7 +1473,7 @@ class TestOnlyWhatIsKnown:
             return []
 
         class Archiver(StubArchiver):
-            def archive_locally(self, name, instance_dir):
+            def archive_locally(self, name, instance_dir, before_delete=None):
                 super().archive_locally(name, instance_dir)
                 if restarted == "after_the_archive":
                     dockermgr.start_container("bot1")

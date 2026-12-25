@@ -68,9 +68,14 @@ class _Container:
     def __init__(self, error=None, name=None):
         self.error = error
         self.name = name
+        self.attrs = {}
         self.stopped = 0
         self.started = 0
         self.removed = 0
+
+    def reload(self):
+        if self.error:
+            raise self.error
 
     def stop(self):
         if self.error:

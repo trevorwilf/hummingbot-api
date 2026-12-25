@@ -140,6 +140,12 @@ names that this API reads (from `upgrade/ENGINE_REFERENCE.md`) with the engine t
 - The route that removes a container stops it first. So the stand-ins of `test/test_remove_container_is_api_managed.py` and of
   `test_bot_behind_the_vpn` can be stopped, and `test_on_the_nas_a_bot_can_still_be_removed` expects two looks at the container, both by
   the name of the bot.
+- A deployment writes the markets of the controllers into the run, and the retirement compares them with the files. So the runs that
+  `seed_bot_run` makes have them, and the evidence in `test_retirement_does_not_confirm_while_an_order_waits_for_cancellation` too.
+- The archiver asks its caller once more right before it deletes the folder (`before_delete`). The stand-ins for it take that argument, and
+  those for the routes in `routers/docker.py` call it, because the container is removed there. The containers in
+  `test/test_clean_exited_containers_is_api_managed.py` and `test/test_docker_routes_report_failure.py` can be read again and have `attrs`.
+  `test_every_step_uses_the_name_of_the_container` expects a third look at the container.
 
 ## What only PostgreSQL can prove
 
@@ -183,10 +189,11 @@ rehearsal in the Linux image has run them.
 ## What only the real exchange and a real bot can prove
 
 - API-3.2 asks NonKYC for `GET /account/orders` with `symbol`, `status=active`, `limit` and `skip` (`services/open_orders_source.py`). That
-  `active` includes orders that are new or filled in part, and that `skip` counts orders, is read from no document here. So it also asks
-  once without `status`, for up to 500 orders, and counts every one whose state is not known as closed. Which orders the exchange lists
-  first there is not known either: with more than 500 orders on the pair, an open one could be behind them. To be checked once, with
-  one open order of a bot and one that is filled in part: both have to be in the first answer.
+  `active` includes orders that are new or filled in part, is read from no document here. So it also asks without `status`, reads all
+  pages until one is empty, and counts every order whose state is not known as closed. That a question without `status` gives orders of
+  every state, and that `skip` counts orders, is not known either. To be checked once, with one open order of a bot and one that is
+  filled in part: both have to be in the first answer. And once on a pair with more than 500 orders: the second page has to go on
+  where the first one ends.
 - That a bot's orders come back with their client id in `userProvidedId`. An answer without that field is taken for no answer.
 - How the answer writes the pair in `market.symbol`. Capitals and separators do not matter, and an order whose market cannot be read
   counts for the pair that was asked for. Only one that names two other assets is left out.
@@ -209,16 +216,25 @@ rehearsal in the Linux image has run them.
   for every read (`RETIREMENT_FAILURES` in `database/repositories/bot_run_repository.py`).
 - API-3.2: an archive is a copy that is read back, so it needs the space of the instance folder a second time until the folder is deleted. When
   the API is ended in the middle, `bots/archived/.<name>.partial` or `bots/instances/.<name>.archived` can stay. The first is not an
-  archive, the list of archived databases leaves it out, and the next attempt replaces it; the second is the rest of a folder whose
-  archive is complete.
+  archive, the routes for archived databases neither list nor open it, and the next attempt replaces it; the second is the rest of a
+  folder whose archive is complete.
+- API-3.2: when the API is ended after the archive has got its name and before the folder is gone, the next attempt recognises the archive by
+  its content (`BotArchiver._copy_and_read_back`). If the bot ran again in between, the folder has changed, and its archive goes into the
+  first one as before API-3.2. Nothing is lost, but `resume_mode` refuses to choose between the two (`ARCHIVE_NESTED`).
+- API-3.2: a run that was deployed before this change does not say which markets its bot had, so its retirement is not verified. The same
+  holds for a bot whose controller files name another pair or connector than at the deployment (`BotsOrchestrator._markets_of_bot`). A
+  bot that was changed to another pair, started again with that, and changed back is not noticed: the other pair is not asked for.
+- API-3.2: the question to NonKYC reads the whole order history of the pair, 500 orders at a time, twice in each retirement
+  (`services/open_orders_source.py`). With a long history the retirement takes longer.
 - API-3.2: a link in or below `data/` makes every archive of the bot fail (`_folder_contents` in `utils/bot_archiver.py`), because the archive
   would not hold what it leads to. The container and the folder stay until the link is replaced by the file itself.
 - API-3.2: the bot's copy of the connector file has to be the same, byte for byte, as that of the account
   (`BotsOrchestrator._check_keys_of_bot`). When the same keys were entered again after the deployment, the encrypted file differs, and the
   retirement is not verified although the account is the same.
-- API-3.2: a retirement with `skip_order_cancellation` that was interrupted is remembered by the next one. `POST /bot-orchestration/stop-bot`
-  with that option is not: nothing records it, and the engine's stop record does not say it. The orders that such a stop left open are
-  found only by the question to the exchange, on the pairs of the controllers.
+- API-3.2: a stop with `skip_order_cancellation` is remembered by the retirement that follows, whether it came from an interrupted retirement or
+  from `POST /bot-orchestration/stop-bot`. The note of the plain stop is written before the command is sent
+  (`BotsOrchestrator._note_skipped_cancellation`). It also stands when the command then could not be sent, or when the bot was started
+  again after that stop: nobody has seen how the stop ended. Such a run is not verified, although it may have been a clean one.
 
 - The rate limiter (`main.py`, `_ORDER_COUNTERS`) counts a new executor as placing an order, but the stop of one
   (`POST /executors/{executor_id}/stop`) as an ordinary request, 120 a minute, although it cancels what the executor has open. It also
@@ -265,7 +281,7 @@ rehearsal in the Linux image has run them.
   the bot stays in the active list. After a finished retirement the final write is tried twice; when both fail, the container is
   gone and archived, but the run still says RUNNING or CREATED (`BotsOrchestrator._finalize_retirement`). If the database had
   committed the first of the two and only its answer was lost, the run says what that write said, also VERIFIED.
-- When the container cannot be removed after its archive, or the API restarts between the two, the exited container stays without an
+- When a retirement cannot remove the container after its archive, or the API restarts between the two, the exited container stays without an
   instance folder. No route of the API removes it then: the retirement and the routes in `routers/docker.py` all ask for the
   folder. The retirement names the reason. The data is in the archive; the container has to be removed with Docker itself.
 - Two bots of this API whose names differ only by the prefix `hummingbot-`: once "X" is retired and its container is gone, a request
@@ -277,13 +293,13 @@ rehearsal in the Linux image has run them.
   that folder mounted from the host path that `BOTS_PATH` gives. So a bot that was deployed with another `BOTS_PATH` cannot be
   retired by its route, nor can one on Docker Desktop when that reports the host path in another form. The refusal touches nothing.
 - API-3.2: the cleanup of exited containers and the route that removes one archive the folder first and are no retirement. They do not copy the
-  purse journal into the read model (it is in the archive), they write nothing into the run, and nothing is verified. They look at the
-  container before the archive only: a container that is started while its folder is being archived loses that folder. The API refuses
-  a start only during a retirement, so do not start a bot while it is being removed or cleaned up.
+  purse journal into the read model (it is in the archive), they write nothing into the run, and nothing is verified. They remove the
+  container when the archive is complete and only then delete the folder. A container that was started meanwhile, or that Docker does
+  not remove, stays with its folder; the archive is taken back, and the request can be made again.
 - A container that is started again with Docker itself during a retirement is noticed by the time of its last start, which Docker keeps
   (`BotsOrchestrator._runs_since_before`). That goes by the clock of the machine: when the clock is set back in between, a new start
-  can look older than the retirement. A start while the archive is being read back is noticed when the bot changes a file before the
-  comparison; after that the folder is deleted and only the container stays.
+  can look older than the retirement. The last look comes right before the folder is deleted. A start between the two is not seen; then
+  Docker does not remove the container, because it runs, and only the folder is gone.
 - A deployment whose container cannot be started, or that has no configuration password, answers `success: false` after the instance has
   got its name (`DockerService._run_instance_container`). The folder is complete, but no container runs on it, and it stays under
   `bots/instances` with the script config of the route. The same folder stays when Docker does not answer the start and the bot does

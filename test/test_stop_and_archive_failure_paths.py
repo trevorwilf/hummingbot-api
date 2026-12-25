@@ -139,10 +139,10 @@ class _StubArchiver:
     def __init__(self):
         self.archived = []
 
-    def archive_locally(self, bot_name, instance_dir):
+    def archive_locally(self, bot_name, instance_dir, before_delete=None):
         self.archived.append((bot_name, instance_dir))
 
-    def archive_and_upload(self, bot_name, instance_dir, bucket_name=None):
+    def archive_and_upload(self, bot_name, instance_dir, bucket_name=None, before_delete=None):
         self.archived.append((bot_name, instance_dir, bucket_name))
 
 

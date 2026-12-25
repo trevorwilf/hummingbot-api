@@ -438,13 +438,20 @@ class FileSystemUtil:
         except Exception:
             return []
 
+    @staticmethod
+    def _is_unfinished_archive(folder_name: str) -> bool:
+        """
+        Whether BotArchiver has not finished this copy, or was interrupted: nothing in it is known to be complete.
+        """
+        return folder_name.startswith(".") and folder_name.endswith(".partial")
+
     def get_archived_db_path(self, db_path: str) -> str:
         """
         Resolves a database path and validates that it is contained within the archived bots directory.
         :param db_path: Path to a database file (as returned by list_databases, e.g. bots/archived/{instance}/data/file.sqlite)
         :return: The resolved absolute path to the database file.
         :raises ValueError: If the resolved path escapes the archived bots directory.
-        :raises FileNotFoundError: If the database file does not exist.
+        :raises FileNotFoundError: If the database file does not exist, or is in a copy that is not finished.
         """
         # list_databases returns paths that already include base_path prefix (e.g. bots/archived/...)
         # Strip it to avoid double-prefixing when _get_full_path adds it again
@@ -455,7 +462,8 @@ class FileSystemUtil:
         resolved_path = os.path.realpath(full_path)
         if os.path.commonpath([archived_root, resolved_path]) != archived_root:
             raise ValueError(f"Path '{db_path}' is outside the archived bots directory")
-        if not os.path.isfile(resolved_path):
+        folders = os.path.relpath(resolved_path, archived_root).split(os.sep)
+        if any(self._is_unfinished_archive(folder) for folder in folders) or not os.path.isfile(resolved_path):
             raise FileNotFoundError(f"Database path '{db_path}' not found")
         return resolved_path
 
@@ -501,8 +509,8 @@ class FileSystemUtil:
 
         archived_databases = []
         for archived_instance in archived_instances:
-            if archived_instance.startswith(".") and archived_instance.endswith(".partial"):
-                continue  # BotArchiver has not finished this copy, or was interrupted
+            if self._is_unfinished_archive(archived_instance):
+                continue
             db_path = self._get_full_path(os.path.join("archived", archived_instance, "data"))
             try:
                 if os.path.exists(db_path):

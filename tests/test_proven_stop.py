@@ -7,6 +7,7 @@ and that the archive holds what the instance folder held before the container an
 import asyncio
 import hashlib
 import io
+import json
 import os
 import shutil
 import tarfile
@@ -14,21 +15,28 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import yaml
 from docker.errors import DockerException
 from fastapi import HTTPException
 
-from database.repositories.bot_run_repository import RETIREMENT_UNVERIFIED, RETIREMENT_VERIFIED
+from database.repositories.bot_run_repository import RETIREMENT_UNVERIFIED, RETIREMENT_VERIFIED, BotRunRepository
+from models import StopBotAction
+from routers.archived_bots import delete_archived_bot, get_database_status
+from routers.bot_orchestration import stop_bot
+from routers.controllers import update_bot_controller_config
 from routers.docker import clean_exited_containers, remove_container
 from services import bots_orchestrator
 from services.docker_service import DockerService
+from services.resume_service import _enumerate_candidate_instances
 from test_retirement_fsm import (  # noqa: F401
     FAST,
     RPC_NO_STRATEGY,
     RPC_STOP_COMPLETE,
     RPC_STRATEGY_RUNNING,
+    RestartableDocker,
     StubArchiver,
     StubDockerManager,
     StubExchange,
@@ -55,10 +63,13 @@ pytestmark = pytest.mark.usefixtures("bot1_folder")
 # One entry of the lists of orders in the engine's stop record. Only their number is kept.
 ORDER = {"connector": "private detail", "order_id": "HBOT-1"}
 
+# What "bot1" was deployed with, and what its folder has.
+MARKET = ("nonkyc", "XMR-USDT")
 
-async def retire(db, mqtt=None, dockermgr=None, archiver=None, orch=None, **kwargs):  # noqa: F811
+
+async def retire(db, mqtt=None, dockermgr=None, archiver=None, orch=None, markets=(MARKET,), **kwargs):  # noqa: F811
     """Retire "bot1". Returns its run and the evidence. Whatever is not given works and is clean."""
-    await seed_bot_run(db)
+    await seed_bot_run(db, markets=markets)
     orch = orch or make_orchestrator(db, mqtt or StubMQTT())
     await run_fsm(orch, dockermgr or StubDockerManager(), archiver or StubArchiver(), **kwargs)
     run = await fetch_run(db)
@@ -221,6 +232,41 @@ async def test_a_retry_does_not_make_up_for_a_skipped_cancellation(db, attempts,
     assert "missing_evidence" not in ev  # the earlier attempt is the only reason
 
 
+@pytest.mark.parametrize("before", [RPC_STOP_COMPLETE, RPC_STRATEGY_RUNNING], ids=["stopped", "not_yet_stopped"])
+@pytest.mark.parametrize("skip, then", [(True, None), (True, "the_api_restarts"), (True, "the_write_fails"), (False, None)])
+async def test_a_plain_stop_that_leaves_the_orders_open_is_remembered(db, monkeypatch, skip, then, before):  # noqa: F811
+    """POST /stop-bot came first. The stop record does not say that the bot was told to leave its orders, and the
+    retirement asks for the cancellation when nobody cancels any more."""
+    await seed_bot_run(db)
+    known_before_the_command = []
+
+    async def publish(bot_name, command, data):
+        assert (bot_name, command, data["skip_order_cancellation"]) == ("bot1", "stop", skip)
+        known_before_the_command.append("earlier_skip_order_cancellation" in evidence_of(await fetch_run(db)))
+        return True
+
+    mqtt = StubMQTT(before=before)
+    mqtt.publish_command = publish
+    orch = make_orchestrator(db, mqtt)
+    if then == "the_write_fails":
+        monkeypatch.setattr(
+            BotRunRepository, "note_skipped_cancellation", AsyncMock(side_effect=RuntimeError("private detail")))
+
+    answer = await stop_bot(StopBotAction(bot_name="bot1", skip_order_cancellation=skip), orch)
+    if then == "the_api_restarts":
+        orch = make_orchestrator(db, mqtt)
+    await run_fsm(orch, StubDockerManager(), StubArchiver())
+
+    assert answer["response"] == {"success": True}  # a write that fails does not hold the stop back
+    assert known_before_the_command == [skip and then != "the_write_fails"]
+    run = await fetch_run(db)
+    ev = evidence_of(run)
+    assert run.retirement_status == (RETIREMENT_UNVERIFIED if skip else RETIREMENT_VERIFIED)
+    assert ("earlier_skip_order_cancellation" in ev) == skip
+    assert ev["skip_order_cancellation"] is False
+    assert "missing_evidence" not in ev  # the plain stop is the only reason
+
+
 async def test_a_shutdown_that_does_not_end_is_not_verified(db):  # noqa: F811
     run, ev = await retire(db, StubMQTT(status_response=with_record(RPC_NO_STRATEGY, stop_complete=False)))
 
@@ -327,6 +373,26 @@ async def test_an_order_behind_the_first_page_is_found(db):  # noqa: F811
     assert ev["open_orders_remaining"] == 1
 
 
+CLOSED_ORDERS = [open_order(f"HBOT-{n}", str(n), status="Filled") for n in range(500)]
+
+
+async def test_an_order_behind_a_long_history_is_found(db):  # noqa: F811
+    """The exchange does not call it active, and a whole page of closed orders comes before it."""
+    exchange = StubExchange(
+        CLOSED_ORDERS + [open_order("HBOT-open", "500", status="Partly Filled")], active_states=("Active",))
+
+    run, ev = await retire(db, orch=make_orchestrator(db, StubMQTT(), exchange=exchange))
+
+    assert run.retirement_status == RETIREMENT_UNVERIFIED
+    assert ev["open_orders_remaining"] == 1
+
+
+async def test_a_long_history_without_an_open_order_is_verified(db):  # noqa: F811
+    run, _ = await retire(db, orch=make_orchestrator(db, StubMQTT(), exchange=StubExchange(CLOSED_ORDERS)))
+
+    assert run.retirement_status == RETIREMENT_VERIFIED
+
+
 @pytest.mark.parametrize("active_states", [("New", "Active", "Partly Filled"), ("Active",), ()],
                          ids=["all_that_can_trade", "literally_active", "none"])
 async def test_every_order_that_can_still_trade_counts(db, active_states):  # noqa: F811
@@ -365,11 +431,70 @@ async def test_every_pair_of_the_controllers_is_asked_for(db, bots_dir):  # noqa
     add_controller(bots_dir, yaml.safe_dump({"connector_name": "nonkyc", "trading_pair": "BTC-USDT"}))
     exchange = StubExchange([open_order("HBOT-1", symbol="BTC/USDT")])
 
-    run, ev = await retire(db, orch=make_orchestrator(db, StubMQTT(), exchange=exchange))
+    run, ev = await retire(
+        db, orch=make_orchestrator(db, StubMQTT(), exchange=exchange), markets=[("nonkyc", "BTC-USDT"), MARKET])
 
     assert set(exchange.asked) == {"BTC/USDT", "XMR/USDT"}
     assert run.retirement_status == RETIREMENT_UNVERIFIED
     assert ev["open_orders_remaining"] == 1
+
+
+async def test_a_pair_that_was_edited_after_the_deployment_does_not_hide_the_old_one(db):  # noqa: F811
+    """The route changes the file of a bot that runs, and the bot goes on where it was. The exchange was then asked
+    about the new pair only, which has no order."""
+    exchange = StubExchange([open_order("HBOT-1")])
+
+    await update_bot_controller_config("bot1", "ladder", {"trading_pair": "BTC-USDT"})
+    run, ev = await retire(db, orch=make_orchestrator(db, StubMQTT(), exchange=exchange))
+
+    assert run.retirement_status == RETIREMENT_UNVERIFIED
+    assert "other markets than those that the bot was deployed with" in ev["zero_open_orders_basis"]
+    assert ev["controller_markets"] == [["nonkyc", "XMR-USDT"]]
+    assert ev["missing_evidence"] == ["zero_open_orders_confirmed_at", "fills_drained_at"]
+
+
+async def test_a_run_that_does_not_say_its_markets_is_not_verified(db):  # noqa: F811
+    """It is from before the API kept them. Nobody knows whether its files were edited."""
+    run, ev = await retire(db, markets=None)
+
+    assert run.retirement_status == RETIREMENT_UNVERIFIED
+    assert "does not say which markets" in ev["zero_open_orders_basis"]
+    assert ev["missing_evidence"] == ["zero_open_orders_confirmed_at", "fills_drained_at"]
+
+
+@pytest.mark.parametrize("second_controller, kept, verdict", [
+    ("connector_name: nonkyc\ntrading_pair: BTC-USDT\n",
+     {"controller_markets": [["nonkyc", "BTC-USDT"], ["nonkyc", "XMR-USDT"]]}, RETIREMENT_VERIFIED),
+    ("connector_name: [\n", {}, RETIREMENT_UNVERIFIED),
+], ids=["readable", "broken"])
+async def test_a_deployment_writes_down_the_markets_of_its_controllers(
+        db, bots_dir, second_controller, kept, verdict):  # noqa: F811
+    """A bot whose files do not tell them has its run all the same."""
+    add_controller(bots_dir, second_controller)
+    orch = make_orchestrator(db, StubMQTT())
+
+    await orch.create_bot_run(
+        bot_name="bot1", instance_name="bot1", strategy_type="controller", strategy_name="v2_with_controllers",
+        account_name="acct", deployment_config={"image": "own/image:1"})
+    created = await fetch_run(db)
+    await run_fsm(orch, StubDockerManager(), StubArchiver())
+
+    assert json.loads(created.deployment_config) == {"image": "own/image:1", **kept}
+    assert (await fetch_run(db)).retirement_status == verdict
+
+
+async def test_a_deployment_whose_folder_cannot_be_read_keeps_its_run(db, monkeypatch):  # noqa: F811
+    """The bot runs by then. Without the row nothing would remember it."""
+    orch = make_orchestrator(db, StubMQTT())
+    monkeypatch.setattr(os, "listdir", MagicMock(side_effect=PermissionError("no access")))
+
+    await orch.create_bot_run(
+        bot_name="bot1", instance_name="bot1", strategy_type="controller", strategy_name="v2_with_controllers",
+        account_name="acct", deployment_config={"image": "own/image:1"})
+
+    created = await fetch_run(db)
+    assert created is not None
+    assert json.loads(created.deployment_config) == {"image": "own/image:1"}
 
 
 async def test_an_order_that_turns_up_during_the_drain_is_not_verified(db):  # noqa: F811
@@ -391,6 +516,13 @@ class SilentExchange(StubExchange):
         await asyncio.Event().wait()
 
 
+class SilentAfterOnePageExchange(StubExchange):
+    async def _api_get(self, path_url, params, is_auth_required):
+        if params["skip"] != "0":
+            await asyncio.Event().wait()
+        return await super()._api_get(path_url, params, is_auth_required)
+
+
 class RepeatingExchange(StubExchange):
     """It ignores where the page starts, so nobody knows whether there are more orders."""
 
@@ -405,11 +537,12 @@ class WordyExchange(StubExchange):
 
 @pytest.mark.parametrize("exchange, error", [
     (SilentExchange(), "TimeoutError"),
+    (SilentAfterOnePageExchange(CLOSED_ORDERS), "TimeoutError"),
     (StubExchange(error=ConnectionError("private detail")), "ConnectionError"),
     (WordyExchange(), "ValueError"),
     (RepeatingExchange(), "ValueError"),
     (StubExchange([{"id": "1", "status": "Active"}]), "KeyError"),  # whose order is this?
-], ids=["silent", "refused", "no_list", "repeats_itself", "no_client_id"])
+], ids=["silent", "silent_after_one_page", "refused", "no_list", "repeats_itself", "no_client_id"])
 async def test_an_exchange_without_an_answer_is_not_an_empty_one(db, monkeypatch, exchange, error):  # noqa: F811
     monkeypatch.setattr(bots_orchestrator, "_EXCHANGE_ANSWER_TIMEOUT", 0.02)
 
@@ -424,20 +557,22 @@ async def test_an_exchange_without_an_answer_is_not_an_empty_one(db, monkeypatch
     assert "private detail" not in run.retirement_evidence
 
 
-@pytest.mark.parametrize("second_controller, reason", [
-    ("connector_name: other\ntrading_pair: XMR-USDT\n", "no connector 'other' for the account 'acct'"),
-    ("connector_name: known\ntrading_pair: XMR-USDT\n", "no way to ask 'known'"),
-    ("connector_name: nonkyc\n", "'second.yml' names no connector and pair (KeyError)"),
-    ("connector_name: [\n", "'second.yml' names no connector and pair (ParserError)"),
-    ("", "'second.yml' names no connector and pair (TypeError)"),
-], ids=["no_connector", "exchange_without_a_question", "no_pair", "broken", "empty"])
-async def test_one_market_that_cannot_be_asked_for_is_enough(db, bots_dir, second_controller, reason):  # noqa: F811
+@pytest.mark.parametrize("second_controller, connector_name, reason", [
+    ("connector_name: other\ntrading_pair: XMR-USDT\n", "other", "no connector 'other' for the account 'acct'"),
+    ("connector_name: known\ntrading_pair: XMR-USDT\n", "known", "no way to ask 'known'"),
+    ("connector_name: nonkyc\n", "nonkyc", "'second.yml' names no connector and pair (KeyError)"),
+    ("connector_name: nonkyc\ntrading_pair: [XMR-USDT]\n", "nonkyc", "'second.yml' names no connector and pair (TypeError)"),
+    ("connector_name: [\n", "nonkyc", "'second.yml' names no connector and pair (ParserError)"),
+    ("", "nonkyc", "'second.yml' names no connector and pair (TypeError)"),
+], ids=["no_connector", "exchange_without_a_question", "no_pair", "pair_is_no_text", "broken", "empty"])
+async def test_one_market_that_cannot_be_asked_for_is_enough(
+        db, bots_dir, second_controller, connector_name, reason):  # noqa: F811
     add_controller(bots_dir, second_controller)
     orch = make_orchestrator(db, StubMQTT())
     connectors = {"nonkyc": StubExchange(), "known": StubExchange()}
     orch.connector_service = SimpleNamespace(get_account_connectors=lambda account: connectors)
 
-    run, ev = await retire(db, orch=orch)
+    run, ev = await retire(db, orch=orch, markets=[MARKET, (connector_name, "XMR-USDT")])
 
     assert run.retirement_status == RETIREMENT_UNVERIFIED
     assert ev["zero_open_orders_basis"].startswith("the exchange cannot be asked: ")
@@ -686,6 +821,101 @@ def test_a_copy_that_is_not_finished_is_not_listed_as_an_archive(instance, monke
     assert listed == [(".bot1.partial", []), ("bot1", archived)]
 
 
+@pytest.mark.parametrize("folders", [(".bot1.partial",), ("bot1", ".bot1.partial")], ids=["first_archive", "second_archive"])
+async def test_a_copy_that_is_not_finished_cannot_be_opened_as_an_archive(bots_dir, folders):  # noqa: F811
+    """It is on no list, but its path can be guessed, and every route for an archived database took it."""
+    path = os.path.join("bots", "archived", *folders, "data", "bot1.sqlite")
+    os.makedirs(os.path.dirname(path))
+    Path(path).write_bytes(b"")
+
+    for answer in (get_database_status(path), delete_archived_bot(path, MagicMock())):
+        with pytest.raises(HTTPException) as refused:
+            await answer
+        assert (refused.value.status_code, refused.value.detail) == (404, f"Database path '{path}' not found")
+    assert os.path.exists(path)
+
+
+NEW_STATE = b'{"rungs": 4}'
+
+
+@pytest.mark.parametrize("archive_locally", [True, False], ids=["local", "s3"])
+@pytest.mark.parametrize("runs_on", [True, False], ids=["runs_on", "ended_again"])
+@pytest.mark.parametrize("writes, reason", [(True, "1 changed (data/ladder.json)"), (False, "not known to have stayed stopped")],
+                         ids=["writes", "writes_nothing"])
+async def test_a_bot_that_is_started_during_the_archive_keeps_its_folder(
+        db, bots_dir, instance, monkeypatch, archive_locally, runs_on, writes, reason):  # noqa: F811
+    """Docker started it again when the archive was complete. The archive no longer held all that the bot had written,
+    and the folder was deleted, also under a bot that trades."""
+    dockermgr, mqtt, rename = StubDockerManager(), StubMQTT(), os.rename
+    orch = make_orchestrator(db, mqtt)
+
+    def start_again():
+        dockermgr.started_at = datetime.now(timezone.utc).isoformat()
+        if runs_on:
+            dockermgr.status = "running"
+        if writes:
+            (instance / "data" / "ladder.json").write_bytes(NEW_STATE)
+
+    class S3(FakeS3):
+        def upload_file(self, path, bucket, key):
+            super().upload_file(path, bucket, key)
+            start_again()
+
+    def publish(source, target):
+        rename(source, target)
+        if os.path.basename(source) == ".bot1.partial":
+            start_again()
+
+    monkeypatch.setattr(os, "rename", publish)
+    files = files_in(instance)
+
+    run, ev = await retire(
+        db, dockermgr=dockermgr, orch=orch, archiver=archiver_with_s3(S3()), archive_locally=archive_locally)
+
+    assert files_in(instance) == {**files, **({"data/ladder.json": NEW_STATE} if writes else {})}
+    assert os.listdir(bots_dir / "archived") == []  # the next archive would go into this one
+    assert dockermgr.remove_calls == []
+    assert (run.run_status, run.deployment_status) == ("CREATED" if runs_on else "ERROR", "DEPLOYED")
+    assert run.retirement_status == RETIREMENT_UNVERIFIED
+    assert reason in ev["archive_error"]
+    assert ev["container_kept"] is True
+    assert "archived_at" not in ev and "state_flushed_at" not in ev
+    assert ev["earlier_exit"]["state_flushed_at"] is not None
+    assert ("bot1" in orch.active_bots) == runs_on
+    assert mqtt.cleared == ([] if runs_on else ["bot1"])
+    if runs_on:
+        assert "before the end of the archive (status: running)" in ev["failure"]
+
+
+async def test_a_container_that_cannot_be_looked_at_keeps_its_folder(db, bots_dir, instance):  # noqa: F811
+    """Docker answers when the bot exits and before the archive, and no longer when the folder is to be deleted."""
+    files, dockermgr = files_in(instance), RestartableDocker(silent_from=3)
+
+    run, ev = await retire(db, dockermgr=dockermgr, archiver=BotArchiver())
+
+    assert files_in(instance) == files
+    assert os.listdir(bots_dir / "archived") == []
+    assert dockermgr.remove_calls == []
+    assert (run.run_status, run.retirement_status) == ("CREATED", RETIREMENT_UNVERIFIED)
+    assert "(status: docker_error)" in ev["failure"]
+
+
+async def test_the_archive_of_an_interrupted_attempt_is_recognised(db, bots_dir, instance):  # noqa: F811
+    """The API ended when the archive had its name and the folder was still there. The next attempt put a second copy into
+    the first, and no bot could go on from either."""
+    files, archive = files_in(instance), bots_dir / "archived" / "bot1"
+    shutil.copytree(instance, archive)
+
+    run, ev = await retire(db, archiver=BotArchiver())
+
+    assert run.retirement_status == RETIREMENT_VERIFIED
+    assert ev["archive"] == what_is_kept(files)
+    assert files_in(archive) == files
+    assert not instance.exists()
+    candidates = _enumerate_candidate_instances(bots_dir, "another")
+    assert [(name, origin) for name, _, origin in candidates] == [("bot1", "archived")]
+
+
 @pytest.mark.parametrize("damaged_copies", [lose_the_purse], indirect=True)
 async def test_the_route_that_removes_a_container_archives_first(instance, damaged_copies):
     """It removed the container and then found out that it had no archive."""
@@ -700,13 +930,16 @@ async def test_the_route_that_removes_a_container_archives_first(instance, damag
 
 
 class Container:
-    """One container behind the real DockerService. ``when_stopped`` is its status after a stop."""
+    """One container behind the real DockerService. ``when_stopped`` is its status after a stop. Docker answers with
+    the ``remove_errors`` to the first requests to remove it."""
 
     name = "bot1"
 
-    def __init__(self, status, when_stopped="exited"):
+    def __init__(self, status, when_stopped="exited", remove_errors=()):
         self.status = status
         self.when_stopped = when_stopped
+        self.remove_errors = list(remove_errors)
+        self.attrs = {"State": {"StartedAt": "2020-01-01T00:00:00.123456789Z"}}
         self.done = []
 
     def stop(self):
@@ -718,7 +951,10 @@ class Container:
         self.status = self.when_stopped
 
     def remove(self, force=False):
+        assert force is False  # Docker then refuses it for a container that runs
         self.done.append("remove")
+        if self.remove_errors:
+            raise self.remove_errors.pop(0)
 
     def service(self):
         service = DockerService.__new__(DockerService)
@@ -788,19 +1024,81 @@ async def test_the_cleanup_keeps_a_container_whose_archive_fails(db, instance, d
     assert files_in(instance) == files
 
 
+async def by_the_route(container):
+    return await remove_container(
+        "bot1", archive_locally=True, docker_service=container.service(), bot_archiver=BotArchiver())
+
+
+async def by_the_cleanup(container):
+    return await clean_exited_containers(container.service())
+
+
+@pytest.mark.parametrize("remove", [by_the_route, by_the_cleanup])
+async def test_a_container_that_docker_does_not_remove_keeps_its_folder(bots_dir, instance, remove):  # noqa: F811
+    """The folder was gone by then, and without it no route finds the container again."""
+    files, container = files_in(instance), Container("exited", remove_errors=[DockerException("private detail")])
+
+    with pytest.raises(HTTPException) as failed:
+        await remove(container)
+
+    assert failed.value.status_code == 502
+    assert "private detail" not in failed.value.detail
+    assert files_in(instance) == files
+    assert os.listdir(bots_dir / "archived") == []
+
+    assert (await remove(container))["success"] is True
+    assert container.done == ["remove", "remove"]
+    assert files_in(bots_dir / "archived" / "bot1") == files
+    assert not instance.exists()
+
+
+@pytest.mark.parametrize("remove", [by_the_route, by_the_cleanup])
+async def test_a_container_that_is_started_during_its_archive_is_not_removed(
+        bots_dir, instance, monkeypatch, remove):  # noqa: F811
+    """It has ended again, so Docker would remove it, and with it the only log of what the bot did meanwhile."""
+    files, container, rename = files_in(instance), Container("exited"), os.rename
+
+    def publish(source, target):
+        rename(source, target)
+        if os.path.basename(source) == ".bot1.partial":
+            container.attrs = {"State": {"StartedAt": "2020-01-02T00:00:00.123456789Z"}}
+
+    monkeypatch.setattr(os, "rename", publish)
+
+    with pytest.raises(HTTPException) as failed:
+        await remove(container)
+
+    assert failed.value.status_code == 500
+    assert container.done == []
+    assert files_in(instance) == files
+    assert os.listdir(bots_dir / "archived") == []
+
+
 def test_a_second_archive_of_a_name_goes_into_the_first(bots_dir, instance):  # noqa: F811
-    """As before. resume_service refuses to choose between the two. A third one has no place and changes nothing."""
+    """As before, when it is another one. resume_service refuses to choose between the two. A third one has no place and
+    changes nothing."""
     files, source = files_in(instance), os.path.join("bots", "instances", "bot1")
     first, second = bots_dir / "archived" / "bot1", bots_dir / "archived" / "bot1" / "bot1"
     shutil.copytree(instance, bots_dir / "again")
 
+    def make_the_folder_again(state):
+        shutil.copytree(bots_dir / "again", instance)
+        (instance / "data" / "ladder.json").write_bytes(state)
+        return files_in(instance)
+
     BotArchiver().archive_locally("bot1", source)
-    shutil.copytree(bots_dir / "again", instance)
+    changed = make_the_folder_again(NEW_STATE)
     BotArchiver().archive_locally("bot1", source)
-    assert files_in(second) == files
+    assert files_in(second) == changed
     assert {name: content for name, content in files_in(first).items() if not name.startswith("bot1/")} == files
 
-    shutil.copytree(bots_dir / "again", instance)
+    make_the_folder_again(NEW_STATE)  # an interrupted attempt leaves it like this
+    BotArchiver().archive_locally("bot1", source)
+    assert files_in(second) == changed
+    assert not instance.exists()
+
+    third = make_the_folder_again(b'{"rungs": 5}')
     with pytest.raises(ArchiveError, match="not overwritten"):
         BotArchiver().archive_locally("bot1", source)
-    assert files_in(instance) == files
+    assert files_in(instance) == third
+    assert files_in(second) == changed

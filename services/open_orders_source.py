@@ -3,6 +3,7 @@
 Only reading. The connectors have no common call for this, so each exchange needs its own question here. One without a
 question cannot be asked, and then nothing is confirmed.
 """
+import asyncio
 import re
 from typing import Any, Dict, List, Optional
 
@@ -23,34 +24,36 @@ def _may_be_of(order: Dict[str, Any], symbol: str) -> bool:
     return len(assets) != 2 or "".join(assets) == re.sub("[^A-Z0-9]", "", symbol.upper())
 
 
-async def _nonkyc_page(connector, symbol: str, skip: int, **state) -> Dict[str, Dict[str, Any]]:
-    """One page of the account's orders on the pair, by the id that the exchange gave them."""
-    page = await connector._api_get(
-        path_url=NONKYC_ORDERS_PATH,
-        params={"symbol": symbol, **state, "limit": str(_NONKYC_PAGE_SIZE), "skip": str(skip)},
-        is_auth_required=True,
-    )
-    if not isinstance(page, list):
-        raise ValueError(f"The exchange answered with {type(page).__name__}, not with a list of orders")
-    return {order.get("id") or order["_id"]: order for order in page}
-
-
-async def _nonkyc_open_orders(connector, trading_pair: str) -> List[Optional[str]]:
-    """Asks twice: for all orders that the exchange calls active, and for one page of orders in any state.
-
-    Nothing here proves that "active" includes an order that is new or filled in part. One that it leaves out is found on
-    the second page, as long as it is among those orders that the exchange lists first."""
-    symbol = await connector.exchange_symbol_associated_to_pair(trading_pair=trading_pair)
+async def _nonkyc_orders(connector, symbol: str, answer_timeout: float, **state) -> Dict[str, Dict[str, Any]]:
+    """The account's orders on the pair, by the id that the exchange gave them. Page after page until one is empty: the
+    exchange may give fewer than it was asked for."""
     received = {}
     while True:
-        new = await _nonkyc_page(connector, symbol, len(received), status="active")
+        page = await asyncio.wait_for(connector._api_get(
+            path_url=NONKYC_ORDERS_PATH,
+            params={"symbol": symbol, **state, "limit": str(_NONKYC_PAGE_SIZE), "skip": str(len(received))},
+            is_auth_required=True,
+        ), timeout=answer_timeout)
+        if not isinstance(page, list):
+            raise ValueError(f"The exchange answered with {type(page).__name__}, not with a list of orders")
+        new = {order.get("id") or order["_id"]: order for order in page}
         if not new:
-            break
+            return received
         if received.keys() >= new.keys():
             raise ValueError("The exchange repeats its orders, so it is not known whether these are all")
-        # Until a page is empty: the exchange may give fewer than it was asked for.
         received.update(new)
-    for order_id, order in (await _nonkyc_page(connector, symbol, 0)).items():
+
+
+async def _nonkyc_open_orders(connector, trading_pair: str, answer_timeout: float) -> List[Optional[str]]:
+    """Asks twice: for the orders that the exchange calls active, and for those in any state.
+
+    Nothing here proves that "active" includes an order that is new or filled in part. Such a one is among the orders of
+    the second question. The exchange lists them in an order that is not known here, so all pages are read. With a long
+    history that takes a while; a page that does not come leaves the question without an answer."""
+    symbol = await asyncio.wait_for(
+        connector.exchange_symbol_associated_to_pair(trading_pair=trading_pair), timeout=answer_timeout)
+    received = await _nonkyc_orders(connector, symbol, answer_timeout, status="active")
+    for order_id, order in (await _nonkyc_orders(connector, symbol, answer_timeout)).items():
         if str(order.get("status")).lower() not in NONKYC_CLOSED_STATES:
             received.setdefault(order_id, order)
     return [order["userProvidedId"] for order in received.values() if _may_be_of(order, symbol)]
@@ -59,8 +62,12 @@ async def _nonkyc_open_orders(connector, trading_pair: str) -> List[Optional[str
 _QUESTIONS = {"nonkyc": _nonkyc_open_orders}
 
 
-async def open_orders_on_exchange(connector: Any, connector_name: str, trading_pair: str) -> List[Optional[str]]:
+async def open_orders_on_exchange(
+    connector: Any, connector_name: str, trading_pair: str, answer_timeout: float
+) -> List[Optional[str]]:
     """The client id of every order that is open on the pair; None for one that was placed without an id.
+
+    ``answer_timeout`` is the longest wait for one answer, in seconds. A question can need several.
 
     Raises:
         OpenOrdersNotAskable: there is no question for this exchange.
@@ -69,4 +76,4 @@ async def open_orders_on_exchange(connector: Any, connector_name: str, trading_p
     question = _QUESTIONS.get(connector_name)
     if question is None:
         raise OpenOrdersNotAskable(f"This API has no way to ask '{connector_name}' for its open orders")
-    return await question(connector, trading_pair)
+    return await question(connector, trading_pair, answer_timeout)

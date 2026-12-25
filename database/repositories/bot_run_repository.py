@@ -75,8 +75,8 @@ REQUIRED_RETIREMENT_EVIDENCE = (
 # completed the evidence above, but an exception anywhere ends the retirement UNVERIFIED.
 # stop_problems is what the engine's stop record says of a stop that was not clean, complete or not:
 # cancellations that failed, orders still in flight, errors, a booking that failed or left orders open.
-# EARLIER_SKIP is when an earlier, interrupted retirement of the run began that told the bot to leave its orders
-# on the exchange. The bot had begun to stop by then, so the request of today to cancel them came too late.
+# EARLIER_SKIP is when the bot was told before this retirement to stop and to leave its orders on the exchange: by a
+# plain stop, or by an earlier retirement that was interrupted. The request of today to cancel them came too late.
 EARLIER_SKIP = "earlier_skip_order_cancellation"
 RETIREMENT_FAILURES = ("failed_writes", "failed_reads", "failed_docker_calls", "stop_problems", EARLIER_SKIP)
 
@@ -211,6 +211,17 @@ class BotRunRepository:
             await self.session.flush()
             await self.session.refresh(bot_run)
         return bot_run
+
+    async def note_skipped_cancellation(self, bot_name: str, asked_at: str) -> None:
+        """Add to the evidence of the open run that a plain stop tells the bot to leave its orders on the exchange.
+
+        No status changes and what is there stays. The retirement that follows reads this. Evidence that cannot be
+        read raises: it is not overwritten."""
+        bot_run = await self._latest_open_run(bot_name)
+        if bot_run:
+            evidence = json.loads(bot_run.retirement_evidence) if bot_run.retirement_evidence else {}
+            bot_run.retirement_evidence = json.dumps({**evidence, EARLIER_SKIP: asked_at})
+            await self.session.flush()
 
     async def finalize_bot_run_retirement(
         self,

@@ -744,6 +744,13 @@ async def test_a_bot_that_runs_already_is_not_stopped_by_another_start(bots, dae
     assert daemon.changes == changes
 
 
+def stand_in_archiver():
+    """Its archive is always complete. As the real one, it then lets its caller remove the container."""
+    archiver = MagicMock()
+    archiver.archive_locally.side_effect = lambda name, instance_dir, before_delete: before_delete()
+    return archiver
+
+
 @pytest.mark.parametrize("stranger", ["gateway", VPN_NAME])
 @pytest.mark.parametrize("length", [4, 64], ids=["beginning_of_the_id", "whole_id"])
 async def test_the_id_of_another_container_is_not_the_name_of_a_bot(bots, daemon, stranger, length):  # noqa: F811
@@ -751,7 +758,7 @@ async def test_the_id_of_another_container_is_not_the_name_of_a_bot(bots, daemon
     daemon.add("gateway", "bridge", "9a" * 32, "running")
     name = daemon.by_name[stranger].id[:length]
     (bots / "instances" / name).mkdir()
-    archiver = MagicMock()
+    archiver = stand_in_archiver()
 
     with pytest.raises(HTTPException) as refused:
         await start_container(name, make_service(daemon))
@@ -787,7 +794,7 @@ def api(monkeypatch, tmp_path, own_login):
     monkeypatch.setattr(main.app.state, "docker_service", make_service(client), raising=False)
     monkeypatch.setattr(main.app.state, "bots_orchestrator", MagicMock(
         stopping_bots=set(), is_bot_stopping=MagicMock(return_value=False)), raising=False)
-    monkeypatch.setattr(main.app.state, "bot_archiver", MagicMock(), raising=False)
+    monkeypatch.setattr(main.app.state, "bot_archiver", stand_in_archiver(), raising=False)
     monkeypatch.setattr(gateway_service, "ensure_gateway_certs", MagicMock())
     http = TestClient(main.app)
     http.auth = own_login

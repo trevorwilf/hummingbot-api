@@ -4,7 +4,7 @@ import os
 import posixpath
 import shutil
 import tarfile
-from typing import Any, Dict, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import boto3
 from botocore.exceptions import NoCredentialsError
@@ -89,6 +89,10 @@ class BotArchiver:
     """Writes the archive of an instance folder and reads it back. Only then the folder is deleted. When anything fails
     before that, the folder stays as it is and the error is raised: the caller must not remove the container then.
 
+    ``before_delete`` is called when the archive is complete and right before the folder goes. It raises when the folder
+    has to stay, for example because the bot runs again. A local archive is then withdrawn: the bot may go on, and its
+    next archive would go into this one.
+
     Both ways return the number of files, their size, and the SHA-256 of each file below data/."""
 
     def __init__(self, aws_access_key_id=None, aws_secret_access_key=None, default_bucket_name=None):
@@ -100,7 +104,8 @@ class BotArchiver:
             self.s3 = None
             self.default_bucket_name = None
 
-    def archive_and_upload(self, instance_name, instance_dir, bucket_name=None):
+    def archive_and_upload(self, instance_name, instance_dir, bucket_name=None,
+                           before_delete: Optional[Callable[[], None]] = None):
         if not self.s3:
             raise ValueError("AWS S3 credentials are not provided.")
 
@@ -121,6 +126,8 @@ class BotArchiver:
         self._read_back_from_s3(written, f"{archive_path}.from_s3", bucket_name, archive_name)
         logger.info(f"Archive {archive_name} uploaded successfully to S3.")
         os.remove(archive_path)  # Remove the local archive file
+        # When this raises, the object stays in S3. The next attempt writes it again under the same name.
+        self._look_once_more(instance_dir, contents, before_delete)
         self._delete_instance(instance_dir)
         return _summary(contents)
 
@@ -155,14 +162,34 @@ class BotArchiver:
         return contents, written
 
     @staticmethod
-    def _copy_and_read_back(instance_dir, archive_path) -> Contents:
+    def _partial_path(archive_path) -> str:
+        """Where a copy is that is not an archive yet, or not any more. utils/file_system.py hides this name."""
+        folder, name = os.path.split(archive_path)
+        return os.path.join(folder, f".{name}.partial")
+
+    @staticmethod
+    def _holds(archive_path, instance: Contents) -> bool:
+        """Whether there is an archive with exactly these files. One that cannot be read is not known to be one."""
+        try:
+            return os.path.isdir(archive_path) and _folder_contents(archive_path) == instance
+        except (OSError, ArchiveError):
+            return False
+
+    @classmethod
+    def _copy_and_read_back(cls, instance_dir, archive_path) -> Tuple[Contents, str]:
+        """What is in the archive, and where it is."""
         if os.path.isdir(archive_path):
+            nested_path = os.path.join(archive_path, os.path.basename(instance_dir))
+            instance = _folder_contents(instance_dir)
+            for path in (archive_path, nested_path):
+                if cls._holds(path, instance):
+                    logger.info(f"{path} is a complete archive of {instance_dir}, from an attempt that was interrupted")
+                    return instance, path
             # The second archive of a name goes into the first one. resume_service knows this.
-            archive_path = os.path.join(archive_path, os.path.basename(instance_dir))
+            archive_path = nested_path
         if os.path.lexists(archive_path):
             raise ArchiveError(f"'{archive_path}' is there already, it is not overwritten")
-        folder, name = os.path.split(archive_path)
-        partial_path = os.path.join(folder, f".{name}.partial")
+        partial_path = cls._partial_path(archive_path)
         shutil.rmtree(partial_path, ignore_errors=True)  # of an attempt that was interrupted
         try:
             shutil.copytree(instance_dir, partial_path, symlinks=True)
@@ -173,18 +200,46 @@ class BotArchiver:
         except BaseException:
             shutil.rmtree(partial_path, ignore_errors=True)
             raise
-        return contents
+        return contents, archive_path
 
-    def archive_locally(self, instance_name, instance_dir, compress=False):
+    def archive_locally(self, instance_name, instance_dir, compress=False,
+                        before_delete: Optional[Callable[[], None]] = None):
         if compress:
             archive_path = os.path.join('bots', 'archived', f"{instance_name}_archive.tar.gz")
             contents, _ = self._compress_and_read_back(instance_dir, archive_path)
         else:
-            contents = self._copy_and_read_back(instance_dir, os.path.join('bots', 'archived', instance_name))
-        if hasattr(os, "sync"):
-            os.sync()  # the copy has to be on the disk before the original goes
+            contents, archive_path = self._copy_and_read_back(
+                instance_dir, os.path.join('bots', 'archived', instance_name))
+        try:
+            if hasattr(os, "sync"):
+                os.sync()  # the copy has to be on the disk before the original goes
+            self._look_once_more(instance_dir, contents, before_delete)
+        except BaseException:
+            self._withdraw(archive_path)  # nothing of the folder is deleted yet
+            raise
         self._delete_instance(instance_dir)
         return _summary(contents)
+
+    @staticmethod
+    def _look_once_more(instance_dir, contents: Contents, before_delete: Optional[Callable[[], None]]):
+        """An upload takes long. A bot that was started again meanwhile has written what the archive does not hold."""
+        _compare(_folder_contents(instance_dir), contents)
+        if before_delete is not None:
+            before_delete()
+
+    @classmethod
+    def _withdraw(cls, archive_path):
+        """Takes back a local archive whose folder stays. An interruption leaves no half archive under its name."""
+        try:
+            if os.path.isdir(archive_path):
+                partial_path = cls._partial_path(archive_path)
+                shutil.rmtree(partial_path, ignore_errors=True)
+                os.rename(archive_path, partial_path)
+                shutil.rmtree(partial_path)
+            else:
+                os.remove(archive_path)
+        except OSError as e:
+            logger.error(f"The folder of the bot stays, but its archive {archive_path} could not be taken back: {e}")
 
     @staticmethod
     def _delete_instance(instance_dir):

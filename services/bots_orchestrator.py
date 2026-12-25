@@ -30,7 +30,7 @@ from services.stop_record_contract import (
     stop_problems,
     stop_record,
 )
-from utils.bot_archiver import BotArchiver
+from utils.bot_archiver import ArchiveError, BotArchiver
 from utils.mqtt_manager import MQTTManager
 
 logger = logging.getLogger(__name__)
@@ -47,8 +47,12 @@ MQTT_RPC_ERROR = 400
 # written. Only its stop record proves the end (services/stop_record_contract.py).
 _NO_STRATEGY_RUNNING = "no strategy is currently running"
 
-# The longest wait for one answer of the exchange about open orders.
+# The longest wait for one answer of the exchange about open orders. A long history takes several.
 _EXCHANGE_ANSWER_TIMEOUT = 30.0
+
+# The connector name and the pair of each controller at the deployment, in the run's deployment config and in the
+# evidence of its retirement.
+DEPLOYED_MARKETS = "controller_markets"
 
 # The prefix by which the container name of an older deployment can differ from the name a caller gives.
 LEGACY_CONTAINER_PREFIX = "hummingbot-"
@@ -108,6 +112,10 @@ class BotsOrchestrator:
     # The UnifiedConnectorService with the API's own connectors. Without it the exchange
     # cannot be asked for open orders, and no retirement is verified.
     connector_service = None
+
+    # When a bot was told by a plain stop to leave its orders on the exchange, by its name. Never
+    # changed in place. The run in the database has it too, see _note_skipped_cancellation.
+    skipped_cancellations: Dict[str, str] = {}
 
     def __init__(self, broker_host, broker_port, broker_username, broker_password,
                  db_manager: AsyncDatabaseManager, performance_dump_interval: int = 5, connector_service=None):
@@ -414,6 +422,8 @@ class BotsOrchestrator:
             "skip_order_cancellation": kwargs.get("skip_order_cancellation", False),
             "async_backend": kwargs.get("async_backend", True),
         }
+        if data["skip_order_cancellation"]:
+            await self._note_skipped_cancellation(bot_name)
 
         success = await self.mqtt_manager.publish_command(bot_name, "stop", data)
 
@@ -422,6 +432,20 @@ class BotsOrchestrator:
             self.mqtt_manager.clear_bot_controller_reports(bot_name)
 
         return {"success": success}
+
+    async def _note_skipped_cancellation(self, bot_name: str):
+        """Keep that the bot is told to stop and to leave its orders on the exchange. Its stop record does not say
+        that, and a retirement that comes later must not be verified.
+
+        This comes before the command, so that an end of the API in between cannot lose it. A failed write does not
+        hold the stop back: this process remembers it as well."""
+        asked_at = self._utc_iso()
+        self.skipped_cancellations = {**self.skipped_cancellations, bot_name: asked_at}
+        try:
+            async with self.db_manager.get_session_context() as session:
+                await BotRunRepository(session).note_skipped_cancellation(bot_name, asked_at)
+        except Exception as e:
+            logger.error(f"Failed to store that {bot_name} leaves its orders on the exchange: {e}")
 
     async def import_strategy_for_bot(self, bot_name, strategy, **kwargs):
         """
@@ -851,8 +875,13 @@ class BotsOrchestrator:
 
     async def create_bot_run(self, **kwargs):
         """Create a bot run record. Errors are logged and swallowed so that a
-        failed tracking write never fails the caller's deployment."""
+        failed tracking write never fails the caller's deployment.
+
+        The deployment config also gets the markets of the bot's controllers. Their files can be
+        edited later, and a retirement has to know where the bot really placed its orders."""
         try:
+            kwargs["deployment_config"] = {
+                **(kwargs.get("deployment_config") or {}), **self._markets_of_deployment(kwargs["instance_name"])}
             async with self.db_manager.get_session_context() as session:
                 bot_run_repo = BotRunRepository(session)
                 await bot_run_repo.create_bot_run(**kwargs)
@@ -911,26 +940,38 @@ class BotsOrchestrator:
     def _utc_iso() -> str:
         return datetime.now(timezone.utc).isoformat()
 
-    async def _bot_run_account(self, bot_name: str, evidence: Dict[str, Any]) -> Optional[str]:
-        """Account of the bot's latest run, or None (no row / DB unavailable).
+    async def _look_up_run(self, bot_name: str, evidence: Dict[str, Any]) -> Tuple[Optional[str], bool]:
+        """The account of the bot's latest run, None without a row or a database. Adds to the evidence:
 
-        An earlier retirement of the run may have been interrupted, and the new evidence is about to replace
-        what it stored. That it told the bot to leave its orders on the exchange has to outlast that."""
+        * the markets that the bot was deployed with;
+        * EARLIER_SKIP, when the bot was told before to stop and to leave its orders on the exchange. The new
+          evidence is about to replace what an interrupted retirement or a plain stop has stored, and this has to
+          outlast that.
+
+        The second value says whether the stop that skipped them was seen to end the strategy."""
         try:
             async with self.db_manager.get_session_context() as session:
                 run = await BotRunRepository(session).get_latest_bot_run(bot_name)
                 if run is None:
-                    return None
+                    return None, False
+                deployed = self._safe_json_loads(getattr(run, "deployment_config", None))
+                if isinstance(deployed, dict) and deployed.get(DEPLOYED_MARKETS):
+                    evidence[DEPLOYED_MARKETS] = deployed[DEPLOYED_MARKETS]
                 earlier = self._safe_json_loads(getattr(run, "retirement_evidence", None))
-                if isinstance(earlier, dict):
-                    skipped_at = earlier.get(EARLIER_SKIP) or (
-                        earlier.get("skip_order_cancellation") and earlier.get("initiated_at"))
-                    if skipped_at:
-                        evidence[EARLIER_SKIP] = skipped_at
-                return run.account_name
+                if not isinstance(earlier, dict):
+                    earlier = {}
+                skipped_at = max(filter(None, (
+                    earlier.get(EARLIER_SKIP),
+                    earlier.get("skip_order_cancellation") and earlier.get("initiated_at"),
+                    self.skipped_cancellations.get(bot_name),
+                )), default=None)
+                if skipped_at is None:
+                    return run.account_name, False
+                evidence[EARLIER_SKIP] = skipped_at
+                return run.account_name, skipped_at < (earlier.get("strategy_stopped_at") or "")
         except Exception as e:
-            logger.error(f"Failed to look up bot run account for {bot_name}: {e}")
-            return None
+            logger.error(f"Failed to look up the run of {bot_name}: {e}")
+            return None, False
 
     async def _persist_retirement_evidence(self, bot_name: str, evidence: Dict[str, Any]):
         """Progressive evidence write; never changes statuses (see repository).
@@ -996,21 +1037,20 @@ class BotsOrchestrator:
         nothing about the bot that may trade now. So the retirement ends like one whose container never
         exited: nothing more is touched, the run keeps its status, and the bot stays in active_bots.
 
-        A container that is stopped, but no longer with the clean exit code or the time of its start that
-        were recorded, ran again. It can be archived and removed, but its state counts as not flushed, so
-        the run is not verified.
+        A container that is stopped, but no longer with the exit code or the time of its start that were
+        recorded, ran again. It can be archived and removed, but its state counts as not flushed, so the
+        run is not verified.
 
         Nothing is awaited between a look that finds the container stopped and the return."""
         state = self._look_at_container(docker_manager, bot_name, evidence)
         status = state.get("status")
         if status in _NOT_RUNNING:
             # A look that failed has neither of the two, and the failure is in the evidence already.
-            exit_code = state.get("exit_code", 0)
-            started_at = state.get("started_at", evidence.get("container_started_at"))
-            if evidence.get("container_exit_code") == 0 and (
-                    exit_code != 0 or started_at != evidence.get("container_started_at")):
+            seen = (evidence.get("container_exit_code"), evidence.get("container_started_at"))
+            exit_code, started_at = state.get("exit_code", seen[0]), state.get("started_at", seen[1])
+            if (exit_code, started_at) != seen:
                 logger.warning(
-                    f"Container {bot_name} exited with code 0 and shows {exit_code!r} and its last start at "
+                    f"Container {bot_name} exited with code {seen[0]!r} and shows {exit_code!r} and its last start at "
                     f"{started_at} before {next_step} — state flush unconfirmed, retirement cannot be verified"
                 )
                 self._set_exit_aside(evidence)
@@ -1238,10 +1278,11 @@ class BotsOrchestrator:
             raise OpenOrdersNotAskable(
                 f"The keys of '{connector_name}' in the account '{account_name}' are not those of the bot any more")
 
-    def _markets_of_bot(self, account_name: str, instance_dir: str) -> List[Tuple[Any, str, str]]:
-        """The API's own connector, its name and the pair, for each market of the bot's controllers.
+    @classmethod
+    def _markets_of_controllers(cls, instance_dir: str) -> set:
+        """The connector name and the pair of each controller, as the files in the bot's folder have them now.
 
-        Raises OpenOrdersNotAskable unless every controller file names a market that can be asked for."""
+        Raises OpenOrdersNotAskable unless every controller of the bot has a file that names both."""
         folder = os.path.join(instance_dir, "conf", "controllers")
         files = sorted(os.listdir(folder)) if os.path.isdir(folder) else []
         markets = set()
@@ -1251,15 +1292,44 @@ class BotsOrchestrator:
             try:
                 with open(os.path.join(folder, name), encoding="utf-8") as file:
                     config = yaml.safe_load(file)
-                markets.add((config["connector_name"], config["trading_pair"]))
+                market = (config["connector_name"], config["trading_pair"])
+                if not all(isinstance(name_of_it, str) for name_of_it in market):
+                    raise TypeError("not a text")
+                markets.add(market)
             except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError) as e:
                 raise OpenOrdersNotAskable(
                     f"The controller file '{name}' names no connector and pair ({type(e).__name__})") from e
         if not markets:
             raise OpenOrdersNotAskable("The bot has no controller file that names a pair")
-        missing = sorted(self._controllers_of_script(instance_dir) - set(files))
+        missing = sorted(cls._controllers_of_script(instance_dir) - set(files))
         if missing:
             raise OpenOrdersNotAskable(f"The bot's script names controller files that are not there: {', '.join(missing)}")
+        return markets
+
+    def _markets_of_deployment(self, instance_name: str) -> Dict[str, Any]:
+        """What the run keeps of the markets that its bot starts with. Nothing for a bot whose files do not tell them:
+        its orders can never be confirmed. Whatever fails here, the bot runs already and must not lose its record."""
+        try:
+            markets = self._markets_of_controllers(os.path.join("bots", "instances", instance_name))
+        except Exception as e:
+            logger.warning(f"The open orders of {instance_name} can never be confirmed: {e}")
+            return {}
+        return {DEPLOYED_MARKETS: [list(market) for market in sorted(markets)]}
+
+    def _markets_of_bot(
+        self, account_name: str, instance_dir: str, deployed: Optional[List[List[str]]]
+    ) -> List[Tuple[Any, str, str]]:
+        """The API's own connector, its name and the pair, for each market of the bot's controllers.
+
+        ``deployed`` are the markets that the run was deployed with. A controller file can be edited after that,
+        through this API too, and the bot has its orders where it was deployed to.
+
+        Raises OpenOrdersNotAskable unless these are the markets of the files too, and all can be asked for."""
+        markets = self._markets_of_controllers(instance_dir)
+        if not deployed:
+            raise OpenOrdersNotAskable("The run does not say which markets the bot was deployed with")
+        if {tuple(market) for market in deployed} != markets:
+            raise OpenOrdersNotAskable("The controller files name other markets than those that the bot was deployed with")
 
         connectors = self.connector_service.get_account_connectors(account_name) if self.connector_service else {}
         for connector_name, _ in markets:
@@ -1268,14 +1338,15 @@ class BotsOrchestrator:
                     f"This API has no connector '{connector_name}' for the account '{account_name}'")
         return [(connectors[connector_name], connector_name, pair) for connector_name, pair in sorted(markets)]
 
-    async def _open_orders_of_bot(self, account_name: str, instance_dir: str) -> int:
-        """How many orders with the client id prefix of a bot the exchange shows as open, on the pairs of
-        the bot's controllers. It is only asked, nothing is cancelled. Raises when it cannot be asked or
+    async def _open_orders_of_bot(self, account_name: str, instance_dir: str, evidence: Dict[str, Any]) -> int:
+        """How many orders with the client id prefix of a bot the exchange shows as open, on the pairs that
+        the bot was deployed with. It is only asked, nothing is cancelled. Raises when it cannot be asked or
         gives no answer that can be read; never zero instead."""
         count = 0
-        for connector, connector_name, pair in self._markets_of_bot(account_name, instance_dir):
-            client_ids = await asyncio.wait_for(
-                open_orders_on_exchange(connector, connector_name, pair), timeout=_EXCHANGE_ANSWER_TIMEOUT)
+        for connector, connector_name, pair in self._markets_of_bot(
+                account_name, instance_dir, evidence.get(DEPLOYED_MARKETS)):
+            client_ids = await open_orders_on_exchange(
+                connector, connector_name, pair, answer_timeout=_EXCHANGE_ANSWER_TIMEOUT)
             self._check_keys_of_bot(account_name, connector_name, instance_dir)
             prefix = connector.client_order_id_prefix
             count += sum(client_id is not None and client_id.startswith(prefix) for client_id in client_ids)
@@ -1298,7 +1369,7 @@ class BotsOrchestrator:
         remaining = None
         while True:
             try:
-                remaining = await self._open_orders_of_bot(account_name, instance_dir)
+                remaining = await self._open_orders_of_bot(account_name, instance_dir, evidence)
             except OpenOrdersNotAskable as e:
                 logger.warning(f"The exchange cannot be asked for open orders of account {account_name}: {e}")
                 evidence["zero_open_orders_basis"] = f"the exchange cannot be asked: {e}"
@@ -1344,7 +1415,7 @@ class BotsOrchestrator:
         stays unconfirmed and the run finalizes UNVERIFIED — never fabricated,
         never defaulted to verified. The same holds for a stop that is complete
         but not clean, and for one with ``skip_order_cancellation``, also when
-        that was asked by an earlier attempt that was interrupted. Archival
+        that was asked by a plain stop or an interrupted attempt before. Archival
         proceeds regardless; only the VERIFIED marker is withheld. The container
         is removed only after the archive was read back; when that fails, the
         container and the folder stay. The bot_runs row is flipped to STOPPED
@@ -1395,7 +1466,7 @@ class BotsOrchestrator:
             self.set_bot_stopping(bot_name)
 
             timeouts = retirement_timeouts or RetirementTimeouts.from_env()
-            account_name = await self._bot_run_account(bot_name, evidence)
+            account_name, skipped_stop_ended = await self._look_up_run(bot_name, evidence)
             await self._persist_retirement_evidence(bot_name, evidence)
 
             # Step 2: Request the stop, waiting for the bot's OWN response —
@@ -1410,9 +1481,10 @@ class BotsOrchestrator:
 
             # What the bot reports before the stop tells the record of this stop from an older one.
             status_before = await self._ask_status(bot_name, timeouts)
-            if (status_before is not None and status_before.get("status") == MQTT_RPC_SUCCESS
+            if (skipped_stop_ended and status_before is not None and status_before.get("status") == MQTT_RPC_SUCCESS
                     and stop_record(status_before) is None):
-                # The bot trades and no stop has begun, so what an earlier retirement asked for was not done.
+                # The stop that left the orders open had ended the strategy, and now one trades that nobody has told
+                # to stop. So this is another run. Without the first of the two that stop may still be on its way.
                 evidence.pop(EARLIER_SKIP, None)
 
             logger.info(f"Stopping bot trading process for {bot_name}")
@@ -1485,7 +1557,7 @@ class BotsOrchestrator:
                 if evidence.get("zero_open_orders_confirmed_at"):
                     await asyncio.sleep(timeouts.fill_drain_seconds)
                     try:
-                        remaining = await self._open_orders_of_bot(account_name, instance_dir)
+                        remaining = await self._open_orders_of_bot(account_name, instance_dir, evidence)
                     except Exception as e:
                         self._note_database_failure(evidence, "failed_reads", e)
                         remaining = None
@@ -1577,20 +1649,33 @@ class BotsOrchestrator:
                 return
             logger.info(f"Archiving bot data from {instance_dir}")
 
+            def still_the_same_exit():
+                """The archiver calls this when the archive is complete, right before the folder goes. An
+                upload takes long, and what a bot has written meanwhile would be lost with the folder."""
+                look = self._look_at_container(docker_manager, bot_name, evidence)
+                started_at = evidence.get("container_started_at")
+                if look.get("status") not in _NOT_RUNNING or look.get("started_at", started_at) != started_at:
+                    raise ArchiveError("The container is not known to have stayed stopped while its folder was archived")
+
             try:
                 # The archiver returns only after it has read the archive back. That reads every
                 # file several times, so it runs in a thread.
                 if archive_locally:
-                    archive = await asyncio.to_thread(bot_archiver.archive_locally, bot_name, instance_dir)
+                    archive = await asyncio.to_thread(
+                        bot_archiver.archive_locally, bot_name, instance_dir, before_delete=still_the_same_exit)
                 else:
                     archive = await asyncio.to_thread(
-                        bot_archiver.archive_and_upload, bot_name, instance_dir, bucket_name=s3_bucket)
+                        bot_archiver.archive_and_upload, bot_name, instance_dir, bucket_name=s3_bucket,
+                        before_delete=still_the_same_exit)
                 evidence["archive"] = archive
                 evidence["archived_at"] = self._utc_iso()
                 logger.info(f"Successfully archived bot data for {bot_name}")
             except Exception as e:
                 logger.error(f"Archive failed, container {bot_name} is kept: {str(e)}")
                 evidence["archive_error"] = str(e)[:500]
+                # The reason can be that the bot runs again. Then the run is not over.
+                if await self._exit_no_longer_holds(docker_manager, bot_name, evidence, "the end of the archive"):
+                    return
                 # The container's own log exists nowhere else, so without an archive
                 # the container stays. It has exited: the run is over, but not archived.
                 evidence["container_kept"] = True

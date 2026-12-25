@@ -8,6 +8,7 @@ import socket
 import threading
 import time
 from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -28,7 +29,7 @@ from services.resume_service import (
 )
 from models.bot_orchestration import validate_safe_config_name
 from services.gateway_service import GatewayService
-from utils.bot_archiver import BotArchiver
+from utils.bot_archiver import ArchiveError, BotArchiver
 from utils.file_system import fs_util
 from utils.gateway_certs import ensure_gateway_certs, gateway_certs_dir
 
@@ -63,6 +64,11 @@ _VPN_NETWORK_MODE = re.compile(r"container:[A-Za-z0-9][A-Za-z0-9_.-]*")
 
 # What Docker says of a container in which no bot runs.
 _STOPPED = ("created", "exited", "dead", "removing")
+
+
+def _last_start(container) -> Optional[str]:
+    """When the container was started last, as Docker writes it. Docker keeps this after the exit."""
+    return (container.attrs.get("State") or {}).get("StartedAt")
 
 
 def _image_repository(image: str) -> str:
@@ -548,6 +554,9 @@ class DockerService:
         Such a folder also means that the bot is not archived yet: an archive takes the
         folder away. So it is archived first, locally, and read back. When that fails, the
         container and the folder stay, and the answer names them.
+
+        The folder goes last. When Docker does not remove the container, both stay and the
+        archive is taken back, so the next cleanup finds everything as this one did.
         """
         try:
             exited = self.client.containers.list(filters={"status": "exited"}, all=True)
@@ -561,12 +570,15 @@ class DockerService:
                     continue
                 if os.path.isdir(instance_dir):
                     try:
-                        BotArchiver().archive_locally(container.name, instance_dir)
+                        BotArchiver().archive_locally(
+                            container.name, instance_dir,
+                            before_delete=partial(self._remove_archived, container, _last_start(container)))
+                    except DockerException:
+                        raise  # the archive was fine, the daemon was not
                     except Exception as e:
                         logger.error(f"Archive failed, container {container.name} is kept: {e}")
                         kept.append(container.name)
                         continue
-                    container.remove()
                     removed.append(container.name)
             message = f"Removed {len(removed)} exited bot container(s): {removed}."
             if kept:
@@ -575,6 +587,16 @@ class DockerService:
         except DockerException as e:
             logger.error(f"Error removing exited bot containers: {e}")
             return self._failure("Could not remove exited containers")
+
+    @staticmethod
+    def _remove_archived(container, started_at):
+        """Remove a container whose folder has just been archived, before that folder is deleted. ``started_at`` is
+        its last start from before the archive. Docker refuses to remove it while it runs; one that ran meanwhile
+        and has ended again can have written what the archive does not hold."""
+        container.reload()
+        if _last_start(container) != started_at:
+            raise ArchiveError("The container was started while its folder was being archived")
+        container.remove()
 
     def is_docker_running(self):
         try:
@@ -617,7 +639,7 @@ class DockerService:
         """Stop the container of exactly this name, before its folder is archived and deleted.
 
         Success means that it was seen stopped: a bot that still runs would trade on without its folder, and what it
-        writes after the archive would be lost.
+        writes after the archive would be lost. The answer then has the time of its last start, for ``remove_container``.
         """
         try:
             container = self._container_named(container_name)
@@ -627,7 +649,8 @@ class DockerService:
             if container.status not in _STOPPED:
                 logger.error(f"Container {container_name} did not stop, its status is {container.status}")
                 return self._failure(f"Container '{container_name}' did not stop")
-            return {"success": True, "message": f"Container {container_name} is stopped."}
+            return {"success": True, "message": f"Container {container_name} is stopped.",
+                    "started_at": _last_start(container)}
         except NotFound:
             return self._failure(f"No such container: {container_name}", error="not_found")
         except DockerException as e:
@@ -688,9 +711,17 @@ class DockerService:
             logger.error(f"Error reading status of container {container_name}: {e}")
             return self._failure(f"Could not read the status of container '{container_name}'")
 
-    def remove_container(self, container_name, force=True):
+    def remove_container(self, container_name, force=True, started_at=None):
+        """Remove the container of exactly this name.
+
+        With ``started_at``, its last start from before its folder was archived, a container that was started since
+        is kept: it can have written what the archive does not hold.
+        """
         try:
             container = self._container_named(container_name)
+            if started_at is not None and _last_start(container) != started_at:
+                return self._failure(f"Container '{container_name}' was started while its folder was being archived, "
+                                     f"it is kept", error="archive_failed")
             container.remove(force=force)
             return {"success": True, "message": f"Container {container_name} removed successfully."}
         except NotFound:

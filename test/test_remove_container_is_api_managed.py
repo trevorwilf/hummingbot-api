@@ -27,7 +27,7 @@ class _StubDocker:
     def stop_for_removal(self, container_name):
         return {"success": True, "message": f"Container {container_name} is stopped."}
 
-    def remove_container(self, container_name):
+    def remove_container(self, container_name, force=True, started_at=None):
         self.removed.append(container_name)
         return {"success": True, "message": f"Container {container_name} removed successfully."}
 
@@ -36,8 +36,9 @@ class _StubArchiver:
     def __init__(self):
         self.archived = []
 
-    def archive_locally(self, instance_name, instance_dir):
+    def archive_locally(self, instance_name, instance_dir, before_delete):
         self.archived.append((instance_name, instance_dir))
+        before_delete()  # as the real one does, when the archive is complete
 
 
 @pytest.fixture

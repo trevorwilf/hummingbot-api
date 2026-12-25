@@ -1144,13 +1144,14 @@ class TestActiveOrderStates:
         orchestrator.db_manager = db
         orchestrator.connector_service = SimpleNamespace(
             get_account_connectors=lambda account: {CONNECTOR: exchange} if account == ACCOUNT else {})
-        evidence = {}
+        deployed_with = {"controller_markets": [[CONNECTOR, "XMR-USDT"]]}
+        evidence = dict(deployed_with)
 
         await orchestrator._await_zero_open_orders(
             ACCOUNT, str(tmp_path / "instances" / "bot1"), evidence,
             RetirementTimeouts(zero_open_orders_timeout=0, poll_interval=0))
 
-        assert evidence == {"open_orders_remaining": 1, "zero_open_orders_basis": "timeout"}
+        assert evidence == {**deployed_with, "open_orders_remaining": 1, "zero_open_orders_basis": "timeout"}
 
     @pytest.mark.asyncio
     async def test_every_active_state_survives_a_restart(self, db):
