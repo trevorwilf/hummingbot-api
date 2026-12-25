@@ -1,0 +1,39 @@
+{
+  "allow_initialized_with_unavailable_wallet_funds": "False",
+  "base_asset": "XMR",
+  "booked_fill_progress": {
+    "exec-buy-2": {
+      "base": "0.05",
+      "fees": "0.0318",
+      "quote": "15.9"
+    }
+  },
+  "connector_name": "nonkyc",
+  "controller_id": "ctrl_a",
+  "controller_name": "range_inventory_ladder",
+  "controller_type": "market_making",
+  "flow_arm_token": null,
+  "flow_arm_ts": null,
+  "flow_arm_wallet_base": null,
+  "flow_arm_wallet_quote": null,
+  "initial_claimed_base_amount": "0",
+  "initial_managed_quote": "600",
+  "initial_reference_price": "300",
+  "initialized": true,
+  "initialized_timestamp": "1700000000.0",
+  "last_flow_token": "1:deposit:quote:100",
+  "last_reseed_token": "1:1000",
+  "owned_base": "0.05",
+  "owned_quote": "584.0682",
+  "pending_flow_record": null,
+  "purse_initialized": true,
+  "quote_asset": "USDT",
+  "reanchor_offset_base": "0",
+  "reanchor_offset_quote": "0",
+  "reserve_base_balance": "0.1537",
+  "reserve_quote_balance": "0",
+  "schema_version": 10,
+  "seed_value_quote": "600",
+  "tracked_fill_executor_ids": [],
+  "trading_pair": "XMR-USDT"
+}

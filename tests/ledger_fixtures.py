@@ -20,6 +20,8 @@ else. A real v10 ledger carries far more (positions, executors, owned_quote,
 payload the engine would accept, which is precisely what a boundary fixture
 should be. Extra keys are the caller's to add via ``**overrides``.
 """
+import json
+from pathlib import Path
 
 # Mirrors range_inventory_ladder.py:1385 — what a current engine writes (:2329).
 CURRENT_LEDGER_SCHEMA_VERSION = 10
@@ -310,6 +312,16 @@ def checkpoint_record(seq=2, ts=1700000100.0, *, epoch_id="epoch-1", **overrides
 # Put together from the fields that the engine checks (``upgrade/ENGINE_REFERENCE.md``)
 # and the journal contract above. NOT copied from a running bot: nobody who works on
 # this repository has such a file.
+
+
+def file_of_the_running_build(name, controller_id="ctrl_a", connector_name="nonkyc"):
+    """The bytes of ``state.json`` or ``state.purse.json`` as today's ladder really wrote them (see the README beside
+    them). Only the id of the controller and the name of the connector can be exchanged."""
+    content = (Path(__file__).parent / "fixtures" / "running_build" / name).read_bytes()
+    for old, new in ((b'"ctrl_a"', controller_id), (b'"nonkyc"', connector_name)):
+        assert old in content or old == b'"nonkyc"'
+        content = content.replace(old, json.dumps(new).encode("utf-8"))
+    return content
 
 
 def running_build_ledger(controller_id="ctrl_a", **overrides):

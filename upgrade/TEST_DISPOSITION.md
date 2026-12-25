@@ -220,6 +220,11 @@ rehearsal in the Linux image has run them.
 
 ## Known weaknesses, written down and not fixed
 
+- API-3.3, closed by the operator after its third fix round (21 of 23 points verified; the files that the running build really wrote are now in `tests/fixtures/running_build`). What is left:
+  - A source folder that contains a link to one of its own folders: a journal that is reached through the link is not found by its name among the recorded checksums. The bots make no such links.
+  - A SQLite main file whose own name ends in `-wal`, or a WAL file that was overwritten with a main file, is taken for the other one. The preview then refuses, or needs `resume_accept_ungraceful`.
+  - An owner file beside an unknown state file whose `controller_id` is a list or an object makes the refused preview fail with a server error. Look into the source folder then.
+
 - API-3.3: a purse journal that differs from the one of the retirement refuses the resume, and `resume_accept_ungraceful` does not change that
   (`_plan_purse` in `services/resume_service.py`). A bot that was started again after its retirement has such a journal. It has to be
   retired again, or the journal of the retirement put back.

@@ -50,6 +50,7 @@ from ledger_fixtures import (
     checkpoint_record,
     opening_epoch_record,
     reseed_epoch_record,
+    file_of_the_running_build,
     running_build_journal,
     running_build_ledger,
     valid_ledger_payload,
@@ -1583,12 +1584,14 @@ class TestOrderLeftOpen:
 # ===========================================================================
 
 @pytest.mark.asyncio
-async def test_the_files_of_the_running_build_go_over_byte_for_byte(tmp_path, monkeypatch, patched_security):
+@pytest.mark.parametrize("ledger, purse", [
+    (file_of_the_running_build("state.json", CID, "kraken"), file_of_the_running_build("state.purse.json", CID, "kraken")),
+    (json.dumps(running_build_ledger(CID, connector_name="kraken"), indent=2).encode("utf-8"),
+     json.dumps(running_build_journal(CID), indent=2).encode("utf-8")),
+], ids=["written_by_it", "with_every_field"])
+async def test_the_files_of_the_running_build_go_over_byte_for_byte(tmp_path, monkeypatch, patched_security, ledger, purse):
     bots = _build_bots_tree(tmp_path, monkeypatch, with_purse=True)
-    files = {
-        LEDGER: json.dumps(running_build_ledger(CID, connector_name="kraken"), indent=2).encode("utf-8"),
-        PURSE: json.dumps(running_build_journal(CID), indent=2).encode("utf-8"),
-    }
+    files = {LEDGER: ledger, PURSE: purse}
     for name, content in files.items():
         (bots / "instances" / SRC_NAME / "data" / name).write_bytes(content)
 

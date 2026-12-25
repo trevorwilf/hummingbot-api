@@ -2,3 +2,6 @@
 # breaks them. Pin them to LF so a Windows checkout (core.autocrlf=true) cannot corrupt
 # the copy that gets built into the image.
 *.sh text eol=lf
+
+# Written by the running build of the ladder; a test compares their bytes.
+tests/fixtures/running_build/* -text

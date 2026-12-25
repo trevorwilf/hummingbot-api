@@ -14,7 +14,9 @@ import pytest
 
 from controllers._shared import purse_ledger
 from controllers.market_making.range_inventory_ladder import RangeInventoryLadderConfig, RangeInventoryLadderController
-from ledger_fixtures import CURRENT_LEDGER_SCHEMA_VERSION, running_build_ledger, valid_ledger_payload
+from ledger_fixtures import (
+    CURRENT_LEDGER_SCHEMA_VERSION, file_of_the_running_build, running_build_ledger, valid_ledger_payload,
+)
 from services import ledger_envelope_contract as ledger_contract
 from services import purse_envelope_contract as purse_contract
 
@@ -180,7 +182,8 @@ def test_a_config_that_names_only_its_id_has_the_defaults_of_the_engine():
 
 
 WHOLE_FILES = pytest.mark.parametrize(
-    "state", [running_build_ledger(), valid_ledger_payload()], ids=["the build of today", "the least"])
+    "state", [json.loads(file_of_the_running_build("state.json")), running_build_ledger(), valid_ledger_payload()],
+    ids=["written by the build of today", "the build of today", "the least"])
 
 
 @WHOLE_FILES
