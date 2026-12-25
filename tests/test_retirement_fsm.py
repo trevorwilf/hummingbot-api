@@ -482,8 +482,8 @@ class CrashDuringAckWaitMQTT(StubMQTT):
 
 
 def open_order(client_order_id, order_id="1", symbol="XMR/USDT", status="Active"):
-    """An order as NonKYC lists it."""
-    return {"id": order_id, "userProvidedId": client_order_id, "status": status, "market": {"symbol": symbol}}
+    """An order as NonKYC lists it (the fields of the owner's account on 2026-12-24)."""
+    return {"id": order_id, "userProvidedId": client_order_id, "status": status, "symbol": symbol}
 
 
 class StubExchange:
@@ -492,6 +492,7 @@ class StubExchange:
     "active" lets through; which ones the real filter does is not known here."""
 
     client_order_id_prefix = "HBOT"
+    ignores_market = False
 
     def __init__(self, open_orders=(), error=None, active_states=("New", "Active", "Partly Filled")):
         self.open_orders = list(open_orders)
@@ -503,16 +504,20 @@ class StubExchange:
         return trading_pair.replace("-", "/")
 
     async def _api_get(self, path_url, params, is_auth_required):
+        """As the exchange answered on 2026-12-24: it filters by ``market`` and takes no notice of ``symbol``, lists only
+        active orders when it gets no status, and takes ``skip`` off inside ``limit``."""
         assert (path_url, is_auth_required) == ("/account/orders", True)
         if self.error is not None:
             raise self.error
-        orders, first = self.open_orders, int(params["skip"])
-        if "status" in params:
-            assert params["status"] == "active"
+        orders, status = self.open_orders, params.get("status", "active")
+        assert status in ("active", "all")
+        if "market" in params:
+            wanted = params["market"].replace("_", "/")
+            orders = [order for order in orders if order.get("symbol") in (wanted, None) or self.ignores_market]
+        if status == "active":
             orders = [order for order in orders if order["status"] in self.active_states]
-            if first == 0:
-                self.asked.append(params["symbol"])
-        return orders[first:first + int(params["limit"])]
+            self.asked.append(params.get("market"))
+        return orders[:min(int(params.get("limit", 80)), 3000)][int(params.get("skip", 0)):]
 
 
 class StubConnectorService:

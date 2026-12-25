@@ -188,15 +188,9 @@ rehearsal in the Linux image has run them.
 
 ## What only the real exchange and a real bot can prove
 
-- API-3.2 asks NonKYC for `GET /account/orders` with `symbol`, `status=active`, `limit` and `skip` (`services/open_orders_source.py`). That
-  `active` includes orders that are new or filled in part, is read from no document here. So it also asks without `status`, reads all
-  pages until one is empty, and counts every order whose state is not known as closed. That a question without `status` gives orders of
-  every state, and that `skip` counts orders, is not known either. To be checked once, with one open order of a bot and one that is
-  filled in part: both have to be in the first answer. And once on a pair with more than 500 orders: the second page has to go on
-  where the first one ends.
-- That a bot's orders come back with their client id in `userProvidedId`. An answer without that field is taken for no answer.
-- How the answer writes the pair in `market.symbol`. Capitals and separators do not matter, and an order whose market cannot be read
-  counts for the pair that was asked for. Only one that names two other assets is left out.
+- **Settled 2026-12-24 with read-only requests on the owner's account** (`services/open_orders_source.py`): `GET /account/orders` filters by `market`, also written `DASH_USDT`, and takes no notice of `symbol`. Without `status` it lists only the active
+  orders. It gives up to 3000 orders in one answer, newest first; `skip` is taken off inside `limit`, so there is no second page. A row has `symbol` and `userProvidedId` and no `market`. Before that, API-3.2 asked with `symbol` and
+  counted the orders of every bot on the account for every pair. Not proven yet, because there was none: that `active` includes an order that is filled in part. The API looks through the newest 3000 orders in any state as well.
 - The stop record of a real bot over MQTT, from the first status after the stop to `stop_complete`. Here a stand-in sends it, with the
   format of `upgrade/ENGINE_REFERENCE.md`; that the engine's reply takes that format is tested with its own class.
 

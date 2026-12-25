@@ -352,11 +352,14 @@ async def test_only_the_orders_of_a_bot_count(db):  # noqa: F811
     assert run.retirement_status == RETIREMENT_VERIFIED
 
 
-@pytest.mark.parametrize("market", [{"symbol": "XMR_USDT"}, {"symbol": "xmr-usdt"}, {"id": "64"}, None],
-                         ids=["other_separator", "lower_case", "no_symbol", "no_market"])
+@pytest.mark.parametrize("market", [
+    {"symbol": "XMR_USDT"}, {"symbol": "xmr-usdt"}, {"symbol": None, "market": {"symbol": "XMR/USDT"}},
+    {"symbol": None, "market": {"id": "64"}}, {"symbol": None},
+], ids=["other_separator", "lower_case", "in_the_market", "no_symbol", "no_market"])
 async def test_an_order_whose_market_is_written_otherwise_counts(db, market):  # noqa: F811
     """Only an order that clearly names another pair is left out. One that is left out by mistake would be a false zero."""
-    exchange = StubExchange([{**open_order("HBOT-1"), "market": market}])
+    exchange = StubExchange([{**open_order("HBOT-1"), **market}])
+    exchange.ignores_market = True
 
     run, ev = await retire(db, orch=make_orchestrator(db, StubMQTT(), exchange=exchange))
 
@@ -364,7 +367,18 @@ async def test_an_order_whose_market_is_written_otherwise_counts(db, market):  #
     assert ev["open_orders_remaining"] == 1
 
 
-async def test_an_order_behind_the_first_page_is_found(db):  # noqa: F811
+async def test_the_orders_of_other_bots_on_the_account_do_not_count(db):  # noqa: F811
+    """Several ladders run on one account. The exchange takes no notice of ``symbol``, so asking with it gave the orders of
+    all of them, and no stop could be verified while another bot was running."""
+    exchange = StubExchange([open_order("HBOT-dash", "1", symbol="DASH/USDT"), open_order("HBOT-sal", "2", symbol="SAL/USDT")])
+
+    run, ev = await retire(db, orch=make_orchestrator(db, StubMQTT(), exchange=exchange))
+
+    assert run.retirement_status == RETIREMENT_VERIFIED
+    assert ev["zero_open_orders_basis"] == "the exchange shows no open order of the bot"
+
+
+async def test_an_order_behind_five_hundred_others_is_found(db):  # noqa: F811
     exchange = StubExchange([open_order(None, str(n)) for n in range(500)] + [open_order("HBOT-1", "500")])
 
     run, ev = await retire(db, orch=make_orchestrator(db, StubMQTT(), exchange=exchange))
@@ -516,18 +530,11 @@ class SilentExchange(StubExchange):
         await asyncio.Event().wait()
 
 
-class SilentAfterOnePageExchange(StubExchange):
+class SilentAboutOldOrdersExchange(StubExchange):
     async def _api_get(self, path_url, params, is_auth_required):
-        if params["skip"] != "0":
+        if params["status"] == "all":
             await asyncio.Event().wait()
         return await super()._api_get(path_url, params, is_auth_required)
-
-
-class RepeatingExchange(StubExchange):
-    """It ignores where the page starts, so nobody knows whether there are more orders."""
-
-    async def _api_get(self, *args, **kwargs):
-        return [open_order(None)]
 
 
 class WordyExchange(StubExchange):
@@ -537,12 +544,12 @@ class WordyExchange(StubExchange):
 
 @pytest.mark.parametrize("exchange, error", [
     (SilentExchange(), "TimeoutError"),
-    (SilentAfterOnePageExchange(CLOSED_ORDERS), "TimeoutError"),
+    (SilentAboutOldOrdersExchange(CLOSED_ORDERS), "TimeoutError"),
     (StubExchange(error=ConnectionError("private detail")), "ConnectionError"),
     (WordyExchange(), "ValueError"),
-    (RepeatingExchange(), "ValueError"),
+    (StubExchange([open_order(None, str(n)) for n in range(3000)]), "ValueError"),  # there can be more than one answer has
     (StubExchange([{"id": "1", "status": "Active"}]), "KeyError"),  # whose order is this?
-], ids=["silent", "silent_after_one_page", "refused", "no_list", "repeats_itself", "no_client_id"])
+], ids=["silent", "silent_about_old_orders", "refused", "no_list", "full_answer", "no_client_id"])
 async def test_an_exchange_without_an_answer_is_not_an_empty_one(db, monkeypatch, exchange, error):  # noqa: F811
     monkeypatch.setattr(bots_orchestrator, "_EXCHANGE_ANSWER_TIMEOUT", 0.02)
 
