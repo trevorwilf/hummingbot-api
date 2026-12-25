@@ -45,8 +45,10 @@ dev = [
 # No setup.py/Cython build of its own -- uv only needs to manage the dependency venv.
 package = false
 # scripts/set_engine.sh writes `environments` here and `hummingbot` below: the wheel of the owner's engine, see vendor/README.md.
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
 
 [tool.uv.sources]
+hummingbot = { path = "vendor/hummingbot-20261118+nonkyc.2ae31e29a-cp312-cp312-linux_x86_64.whl" }
 
 [tool.black]
 line-length = 130
