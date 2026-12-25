@@ -83,14 +83,16 @@ def link_dir_out_of_tree(link: "os.PathLike", target: "os.PathLike") -> None:
 
 
 def put_a_link_to_a_file(link: Path, target: Path, monkeypatch) -> None:
-    """Windows allows a link to a file only with a special right. Without it a copy of the file is taken for a link, so
-    that the test never skips."""
+    """Windows allows a link to a file only with a special right. Without it a copy of the file is taken for a link that
+    leads to ``target``, so that the test never skips."""
     try:
         os.symlink(target, link)
     except OSError:
         link.write_bytes(target.read_bytes())
-        is_a_link = Path.is_symlink
+        is_a_link, resolve = Path.is_symlink, Path.resolve
         monkeypatch.setattr(Path, "is_symlink", lambda path: path.name == link.name or is_a_link(path))
+        monkeypatch.setattr(
+            Path, "resolve", lambda path, strict=False: resolve(target if path.name == link.name else path, strict))
 
 
 def make_dep(extra_paths=None, allow_absolute_state_file_name=False):
@@ -883,6 +885,55 @@ class TestExtraPaths:
         for extra_paths in (["notes"], ["notes-wal"]):
             plan = compute_copy_plan(new, src, make_dep(extra_paths=extra_paths))
             assert [item.dst for item in plan.files_to_copy] == [new / "data" / name for name in extra_paths]
+
+    @pytest.mark.parametrize("ending", ["-journal", "-wal", "-shm"])
+    def test_the_file_next_to_it_is_not_read_outside_of_the_source(self, tmp_path, monkeypatch, ending):
+        """To know whether ``notes-wal`` belongs to a database, ``notes`` is looked at. Nobody has asked for that one."""
+        src, new = make_source(tmp_path), new_instance(tmp_path)
+        outside = tmp_path / "outside.txt"
+        outside.write_bytes(b"text of somebody else")
+        (src.data_dir / f"notes{ending}").write_bytes(b"text")
+        put_a_link_to_a_file(src.data_dir / "notes", outside, monkeypatch)
+        write_controller(new, "c.yml", controller_id="ctrl_a")
+        opened, open_file = [], Path.open
+
+        def noted(path, *args, **kwargs):
+            opened.append(path.name)
+            return open_file(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", noted)
+        with pytest.raises(ResumeError) as exc:
+            compute_copy_plan(new, src, make_dep(extra_paths=[f"notes{ending}"]))
+
+        assert exc.value.reason is ResumeAbortReason.EXTRA_PATH_ESCAPE
+        assert f"notes{ending}" in opened  # the one that was asked for
+        assert not {"notes", "outside.txt"} & set(opened)
+
+    @pytest.mark.parametrize("extra_path", ["sub/history.db", "sub/history.db-wal", "sub"])
+    def test_a_file_that_cannot_be_read_is_not_taken_for_an_ordinary_one(self, tmp_path, monkeypatch, extra_path):
+        """It could be a database, and would go over without its companions."""
+        src, new = make_source(tmp_path), new_instance(tmp_path)
+        (src.data_dir / "sub").mkdir()
+        with contextlib.closing(sqlite3.connect(src.data_dir / "sub" / "history.db")) as db:
+            db.execute("CREATE TABLE trades (amount TEXT)")
+            db.commit()
+        (src.data_dir / "sub" / "history.db-wal").write_bytes(b"")
+        write_controller(new, "c.yml", controller_id="ctrl_a")
+        failures, open_file = [PermissionError("locked for a moment")], Path.open
+
+        def fails_once(path, *args, **kwargs):
+            if path.name == "history.db" and failures:
+                raise failures.pop()
+            return open_file(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", fails_once)
+        with pytest.raises(ResumeError) as exc:
+            compute_copy_plan(new, src, make_dep(extra_paths=[extra_path]))
+        assert exc.value.reason is ResumeAbortReason.COPY_IO_ERROR
+        assert "history.db" in exc.value.message
+
+        _execute_copy_plan(compute_copy_plan(new, src, make_dep(extra_paths=[extra_path])), new / "data")
+        assert {path.name for path in (new / "data" / "sub").iterdir()} == {"history.db", "history.db-wal"}
 
     @pytest.mark.parametrize("extra_path", ["history.db", "history.db-wal"])
     def test_a_database_with_another_ending_is_known_by_its_content(self, tmp_path, extra_path):

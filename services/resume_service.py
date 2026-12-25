@@ -28,8 +28,10 @@ import secrets
 import shutil
 import stat
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import partial
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -1773,6 +1775,15 @@ def _expected_ledger_name(
     return f"range_inventory_ladder_{canonical_controller_id}.json"
 
 
+def _ledger_name_in_data(config: dict, canonical_controller_id: str) -> Optional[str]:
+    """The path below ``data/`` where the engine looks for the state file of a controller. None when its
+    ``state_file_name`` is absolute or invalid."""
+    verdict = classify_state_file_name(config.get("state_file_name"))
+    if verdict.status in (StateFileStatus.ABSOLUTE, StateFileStatus.INVALID):
+        return None
+    return _expected_ledger_name(canonical_controller_id, verdict.canonical)
+
+
 def _expected_purse_name(ledger_name: str) -> str:
     """Return the purse-journal filename for a controller (PINNED contract v1).
 
@@ -2058,47 +2069,79 @@ def _state_declares_purse(state_payload) -> bool:
     return isinstance(state_payload, dict) and state_payload.get("purse_initialized") is True
 
 
-def _retired_purse_hashes(evidence: Optional[dict], controller_id: Optional[str], purse_name: str) -> "tuple[set, set]":
+def _retired_purse_hashes(
+    evidence: Optional[dict], controller_id: Optional[str], purse_name: str
+) -> "tuple[set, Counter]":
     """The SHA-256 that a purse journal had when its bot was retired (API-3.3): those that are stored for this file, and
-    those that are stored for its controller id only.
+    those that are stored for its controller id only, each as often as it was stored.
 
     The archive has the hash of every file below ``data/`` (API-3.2), and the harvest right before it has the one of
     each journal. Both saw the same stopped bot, unless the container ran again in between (``earlier_exit``): then the
     harvest counts for nothing.
 
-    The harvest of an older build does not name the file. Two controllers can share an id and have a journal each, and
-    then it is not known which hash belongs to which: the journal has to have one of them. When one of the two could not
-    be read, nothing can be said, and the second set is empty."""
+    The harvest of an older build does not name the file, and two controllers can share an id and have a journal each.
+    So its hashes belong to all journals of the id together (:func:`_journals_of_id`): each of them has to be there
+    still. One that the harvest could not read has no hash, and says nothing about the others."""
     evidence = evidence or {}
     name = Path(purse_name).as_posix()
     archived = ((evidence.get("archive") or {}).get("sha256") or {}).get(f"data/{name}")
     snapshots = [] if "earlier_exit" in evidence else evidence.get("purse_snapshots") or []
     of_the_file = {archived, *(entry.get("sha256") for entry in snapshots if entry.get("purse_name") == name)} - {None}
-    of_the_id = {entry.get("sha256") for entry in snapshots
-                 if "purse_name" not in entry and entry.get("controller_id") == controller_id}
-    return of_the_file, set() if None in of_the_id else of_the_id
+    of_the_id = Counter(entry["sha256"] for entry in snapshots
+                        if "purse_name" not in entry and entry.get("controller_id") == controller_id and entry.get("sha256"))
+    return of_the_file, of_the_id
+
+
+def _journals_of_id(source: "ResolvedSource", controller_id: Optional[str]) -> Dict[Path, Optional[str]]:
+    """The purse journals of a controller id in the source, each with the SHA-256 that it has now, or None when it is not
+    there or cannot be read. The controller files of the source name them, as they did for the harvest, which took the
+    default name for an absolute or invalid ``state_file_name``. Empty when the source has no such file."""
+    journals: Dict[Path, Optional[str]] = {}
+    for _yaml_path, config in _iter_staged_controllers(source.instance_dir):
+        verdict = classify_controller_id(config.get("id"))
+        if (config.get("controller_name") != RANGE_LADDER_CONTROLLER_NAME or not verdict.is_valid
+                or verdict.canonical != controller_id):
+            continue
+        ledger_name = _ledger_name_in_data(config, controller_id) or _expected_ledger_name(controller_id, None)
+        name = Path(_expected_purse_name(ledger_name))
+        try:
+            path = _assert_contained(source.data_dir / name, source.data_dir, "source purse path", controller_id)
+            journals[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        except (ResumeError, OSError):
+            journals[name] = None
+    return journals
 
 
 def _compare_purse_with_retirement(
-    src_purse: Path, sha256: str, evidence: Optional[dict], controller_id: Optional[str], purse_name: str
+    src_purse: Path, sha256: str, evidence: Optional[dict], controller_id: Optional[str], purse_name: str,
+    source: "ResolvedSource",
 ) -> bool:
     """True when the retirement stored a hash of this journal, and it is the same. False when it stored none.
 
     Raises:
         ResumeError: ``PURSE_CHANGED`` when one that it stored is another. That includes an archive and a harvest that
-            differ from each other: the journal changed between the two, and nobody can say which is right.
+            differ from each other: the journal changed between the two, and nobody can say which is right. Of the
+            hashes that are stored for the id only, one is lost when no journal has it any more. Then this journal is
+            refused, unless it is one of the stored ones itself. It is not when another file has the same content: one
+            of the two was put in the place of the lost one.
     """
     of_the_file, of_the_id = _retired_purse_hashes(evidence, controller_id, purse_name)
-    if of_the_file - {sha256} or (of_the_id and sha256 not in of_the_id):
-        recorded = ", ".join(sorted((of_the_file | of_the_id) - {sha256}))
+    journals = {**_journals_of_id(source, controller_id), Path(purse_name): sha256}
+    present = Counter(journals.values())
+    lost = of_the_id - present
+    is_one_of_the_id = present[sha256] <= of_the_id[sha256]
+    if of_the_file - {sha256} or (lost and not is_one_of_the_id):
+        recorded = ", ".join(sorted((of_the_file - {sha256}) | set(lost)))
+        twins = sorted(name.as_posix() for name, other in journals.items() if other == sha256 and name != Path(purse_name))
         raise ResumeError(
             ResumeAbortReason.PURSE_CHANGED,
             f"Controller '{controller_id}': the purse journal '{src_purse}' is not the one that was "
             f"recorded when its bot was retired (SHA-256 {sha256} now, {recorded} then). It was "
             f"changed during or after the retirement, or the bot ran again. Refusing to deploy: put the "
-            f"recorded journal back, or retire the bot again if it ran again.",
+            f"recorded journal back, or retire the bot again if it ran again."
+            + (f" The same content is in '{', '.join(twins)}', so one of them is a copy of the other." if twins else ""),
         )
-    return bool(of_the_file or of_the_id)
+    return bool(of_the_file or is_one_of_the_id)
 
 
 def _plan_purse(
@@ -2149,7 +2192,9 @@ def _plan_purse(
     if src_purse.exists():
         sha256 = _validate_purse(src_purse, controller_id, config)  # PURSE_INVALID on failure
         # PURSE_CHANGED on a difference.
-        recorded = _compare_purse_with_retirement(src_purse, sha256, retirement_evidence, controller_id, purse_name)
+        recorded = _compare_purse_with_retirement(
+            src_purse, sha256, retirement_evidence, controller_id, purse_name, source
+        )
         plan.items.append(CopyItem(src=src_purse, dst=dst_purse, controller_id=controller_id, kind="purse"))
         plan.purse_sha256[dst_purse] = sha256
         decision = {
@@ -2164,11 +2209,13 @@ def _plan_purse(
         plan.purse_decisions.append(decision)
         return
 
-    # Purse ABSENT. A hash that is stored for the id only can be the one of another controller with the same id.
+    # Purse ABSENT. A hash that is stored for the id only counts when no journal of that id has it any more, and only
+    # for a journal that the bot could have had: one that its own controller files name.
     declared = ledger_present and _state_declares_purse(state_payload)
     of_the_file, of_the_id = _retired_purse_hashes(retirement_evidence, controller_id, purse_name)
-    shares_its_id = [other for other, _ in _ledgers_of(source.instance_dir)].count(controller_id) > 1
-    if declared or of_the_file or (of_the_id and not shares_its_id):
+    journals = _journals_of_id(source, controller_id) or {Path(purse_name): None}
+    lost = of_the_id - Counter(journals.values())
+    if declared or of_the_file or (lost and Path(purse_name) in journals):
         evidence = (
             f"its state file '{src_ledger.name}' declares 'purse_initialized: true'" if declared
             else "its bot had a purse journal when it was retired"
@@ -2488,9 +2535,13 @@ _SQLITE_COMPANIONS = ("-journal", "-wal", "-shm")
 _SQLITE_HEADER = b"SQLite format 3\x00"
 
 
-def _database_of(path: Path) -> Optional[Path]:
+def _database_of(path: Path, resolve_contained) -> Optional[Path]:
     """The SQLite database that ``path`` is, or whose companion it is. None for any other file. A database is known
-    by the ending ``.sqlite``, as in :func:`_plan_sqlite`, or by its content."""
+    by the ending ``.sqlite``, as in :func:`_plan_sqlite`, or by its content.
+
+    ``resolve_contained`` refuses a file outside the source before it is read: the one next to ``path`` was not asked
+    for, so nobody has looked where it leads to. A file that cannot be read is refused as well (``COPY_IO_ERROR``).
+    Taken for an ordinary one, it would go over without the companions that it may have."""
     for ending in ("", *_SQLITE_COMPANIONS):
         name = path.name.removesuffix(ending)
         if not name or not path.name.endswith(ending):
@@ -2498,13 +2549,18 @@ def _database_of(path: Path) -> Optional[Path]:
         database = path.with_name(name)
         if name.endswith(".sqlite"):
             return database
+        resolved = resolve_contained(database)
         try:
-            if database.is_file():
-                with database.open("rb") as file:
+            if resolved.is_file():
+                with resolved.open("rb") as file:
                     if file.read(len(_SQLITE_HEADER)) == _SQLITE_HEADER:
                         return database
         except OSError as exc:
-            logger.warning("'%s' cannot be read, so it is not known whether it is a database: %s", database, exc)
+            raise ResumeError(
+                ResumeAbortReason.COPY_IO_ERROR,
+                f"'{database}' cannot be read, so it is not known whether it is an SQLite database whose companions "
+                f"have to go over with it: {exc}. Refusing to resume.",
+            )
     return None
 
 
@@ -2587,7 +2643,8 @@ def _files_of_folder(folder: Path, name: Path, resolve_contained, above: tuple =
 
 
 def _check_purse_of_extra_path(
-    src: Path, name: Path, new_data_dir: Path, plan: CopyPlan, retirement_evidence: Optional[dict]
+    src: Path, name: Path, source: "ResolvedSource", new_data_dir: Path, plan: CopyPlan,
+    retirement_evidence: Optional[dict],
 ) -> None:
     """A purse journal that goes over because an extra path names it or its folder (API-3.3). The engine loads it like
     any other, so it is compared like any other: with the one of the retirement, and after the copy."""
@@ -2603,7 +2660,7 @@ def _check_purse_of_extra_path(
     except (ValueError, AttributeError, RecursionError):
         controller_id = None  # the hash of an older build is then not found, the one of the file is
     sha256 = hashlib.sha256(raw).hexdigest()
-    _compare_purse_with_retirement(src, sha256, retirement_evidence, controller_id, str(name))
+    _compare_purse_with_retirement(src, sha256, retirement_evidence, controller_id, str(name), source)
     plan.purse_sha256[dst] = sha256
     plan._warn_structured(
         "PURSE_IN_EXTRA_PATH",
@@ -2615,69 +2672,88 @@ def _check_purse_of_extra_path(
     )
 
 
-def _plan_extra_paths(
-    deployment, source: "ResolvedSource", new_data_dir: Path, plan: CopyPlan, accept_ungraceful: bool,
-    retirement_evidence: Optional[dict],
-) -> None:
-    """Add ``resume_extra_paths`` after a symlink-safe containment check (§6.4).
+def _resolve_in_source(path: Path, source: "ResolvedSource", rel) -> Path:
+    """Where ``path`` leads to, which has to be in the source ``data/`` — else ``EXTRA_PATH_ESCAPE``. ``rel`` is the
+    entry of ``resume_extra_paths`` that asks for it."""
+    data_root = source.data_dir.resolve()
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError) as exc:  # RuntimeError: a link that leads back to itself
+        raise ResumeError(
+            ResumeAbortReason.EXTRA_PATH_ESCAPE,
+            f"resume_extra_paths entry '{rel}': it is not known where '{path}' leads to ({exc}). Failing closed.",
+        )
+    if not resolved.is_relative_to(data_root):
+        raise ResumeError(
+            ResumeAbortReason.EXTRA_PATH_ESCAPE,
+            f"resume_extra_paths entry '{rel}': '{path}' resolves to '{resolved}', outside source data/ "
+            f"'{data_root}' — containment violation, failing closed.",
+        )
+    return resolved
+
+
+def _files_of_extra_paths(deployment, source: "ResolvedSource") -> List[tuple]:
+    """``(rel, resolved, files)`` for each entry ``rel`` of ``resume_extra_paths``, after a symlink-safe containment
+    check (§6.4). ``files`` has every file that goes over with it, by its path in the new ``data/``. A link counts by
+    its own name there, not by the one of its target.
 
     Each must resolve (``Path.resolve()``) to a location WITHIN the source
     ``data/`` — else ``EXTRA_PATH_ESCAPE`` (covers a symlink pointing outside);
     and it must exist — else ``EXTRA_PATH_MISSING``. The same goes for what a
     link inside a folder leads to.
 
-    An SQLite database goes over as in :func:`_plan_sqlite` (API-3.3): with its
-    companions, whichever of the files is named, and not when it was not closed.
-    A folder has the companions in it. A purse journal:
-    :func:`_check_purse_of_extra_path`.
+    An SQLite database goes over with its companions, whichever of the files is
+    named (API-3.3). A folder has the companions in it.
     """
-    extra_paths = getattr(deployment, "resume_extra_paths", None) or []
-    if not extra_paths:
-        return
-    data_root = source.data_dir.resolve()
-
-    def resolve_contained(path: Path, rel) -> Path:
-        resolved = path.resolve()
-        if not resolved.is_relative_to(data_root):
-            raise ResumeError(
-                ResumeAbortReason.EXTRA_PATH_ESCAPE,
-                f"resume_extra_paths entry '{rel}' resolves to '{resolved}', outside source data/ "
-                f"'{data_root}' — containment violation, failing closed.",
-            )
-        return resolved
-
-    for rel in extra_paths:
-        resolved = resolve_contained(source.data_dir / rel, rel)
+    extra_paths = []
+    for rel in getattr(deployment, "resume_extra_paths", None) or []:
+        resolve_contained = partial(_resolve_in_source, source=source, rel=rel)
+        resolved = resolve_contained(source.data_dir / rel)
         if not resolved.exists():
             raise ResumeError(
                 ResumeAbortReason.EXTRA_PATH_MISSING,
-                f"resume_extra_paths entry '{rel}' does not exist under source data/ '{data_root}'.",
+                f"resume_extra_paths entry '{rel}' does not exist under source data/ '{source.data_dir}'.",
             )
-        # The files by their path in data/. A link counts by its own name there, not by the one of its target.
         if resolved.is_dir():
-            plan.items.append(CopyItem(src=resolved, dst=new_data_dir / rel, controller_id=None, kind="extra"))
-            files = _files_of_folder(resolved, Path(rel), lambda path: resolve_contained(path, rel))
+            files = _files_of_folder(resolved, Path(rel), resolve_contained)
         else:
             path = (source.data_dir / rel).parent.resolve() / Path(rel).name
-            database = _database_of(path)
+            database = _database_of(path, resolve_contained)
             if database is None:
                 files = {Path(rel): path}
             else:
                 whole = [database, *(database.with_name(database.name + ending) for ending in _SQLITE_COMPANIONS)]
                 files = {Path(rel).with_name(file.name): file for file in whole if file.is_symlink() or file.is_file()}
+        extra_paths.append((rel, resolved, files))
+    return extra_paths
+
+
+def _plan_extra_paths(
+    extra_paths: List[tuple], source: "ResolvedSource", new_data_dir: Path, plan: CopyPlan, accept_ungraceful: bool,
+    retirement_evidence: Optional[dict],
+) -> None:
+    """Add what :func:`_files_of_extra_paths` found.
+
+    A database that was not closed, or that has a link in the place of one of its
+    files, is refused as in :func:`_plan_sqlite` (API-3.3). A purse journal:
+    :func:`_check_purse_of_extra_path`.
+    """
+    for rel, resolved, files in extra_paths:
+        resolve_contained = partial(_resolve_in_source, source=source, rel=rel)
+        if resolved.is_dir():
+            plan.items.append(CopyItem(src=resolved, dst=new_data_dir / rel, controller_id=None, kind="extra"))
+        else:
             for name, file in files.items():
                 plan.items.append(
-                    CopyItem(
-                        src=resolve_contained(file, rel), dst=new_data_dir / name, controller_id=None, kind="extra"
-                    )
+                    CopyItem(src=resolve_contained(file), dst=new_data_dir / name, controller_id=None, kind="extra")
                 )
         for name, file in files.items():
-            if _database_of(file) is not None:
+            if _database_of(file, resolve_contained) is not None:
                 _refuse_linked_database(file)
                 if file.name.endswith("-wal"):
                     _check_wal(file, name.as_posix(), plan, accept_ungraceful)
             if file.name.endswith(".purse.json"):
-                _check_purse_of_extra_path(file, name, new_data_dir, plan, retirement_evidence)
+                _check_purse_of_extra_path(file, name, source, new_data_dir, plan, retirement_evidence)
 
 
 # ---------------------------------------------------------------------------
@@ -2710,7 +2786,9 @@ def compute_copy_plan(
             controller YAML filenames that carried ``resume_mode: latest``. A
             staged controller whose filename is NOT in this set is NOT copied even
             when the source holds its ledger — it is recorded
-            ``skipped_not_flagged`` with a structured warning. ``None`` (the
+            ``skipped_not_flagged`` with a structured warning. Unless
+            ``resume_extra_paths`` brings that ledger: then the controller goes on
+            from it, and is planned and checked like a flagged one. ``None`` (the
             request-level default) copies every staged controller exactly as
             today — zero regression on the ``explicit``/``latest`` paths.
         retirement_evidence: What the retirement of the source recorded, from the
@@ -2724,8 +2802,8 @@ def compute_copy_plan(
         ResumeError: fail-closed on ``LEDGER_INVALID`` / ``OWNER_MISMATCH`` /
             ``STATE_FILE_PATH_INVALID`` / ``CONTROLLER_ID_INVALID`` /
             ``PURSE_INVALID`` / ``PURSE_MISSING`` / ``PURSE_CHANGED`` /
-            ``UNGRACEFUL_SOURCE`` / ``EXTRA_PATH_ESCAPE`` / ``EXTRA_PATH_MISSING``
-            (§11).
+            ``UNGRACEFUL_SOURCE`` / ``EXTRA_PATH_ESCAPE`` / ``EXTRA_PATH_MISSING`` /
+            ``COPY_IO_ERROR`` (§11).
     """
     new_instance_dir = Path(new_instance_dir)
     new_data_dir = new_instance_dir / "data"
@@ -2744,6 +2822,11 @@ def compute_copy_plan(
     # partial one. Raises CONTROLLER_ID_INVALID; nothing below has run yet.
     staged_controllers = _validate_staged_controller_ids(new_instance_dir)
 
+    # What resume_extra_paths brings along, by its path in data/. Known before the controllers are planned,
+    # because the state file of one of them can be among it.
+    extra_paths = _files_of_extra_paths(deployment, source)
+    extra_names = {name for _rel, _resolved, files in extra_paths for name in files}
+
     # Per-controller: range-ladder controllers in the new deploy (staged YAMLs).
     # ``controller_id`` is C2-canonical and drives every identity derivation from
     # here down — deployed_ids, the ledger filename, the '.owner' match.
@@ -2755,8 +2838,23 @@ def compute_copy_plan(
         # just fresh-seeded), so the orphan scan below does not double-classify
         # its source ledger. Request-level resumes pass ``None`` and skip this.
         if flagged_config_names is not None and config_name not in flagged_config_names:
-            _record_skipped_not_flagged(config, controller_id, source, plan)
-            continue
+            ledger_name = _ledger_name_in_data(config, controller_id)
+            purse_name = ledger_name and _expected_purse_name(ledger_name)
+            if ledger_name is None or Path(ledger_name) not in extra_names:
+                _record_skipped_not_flagged(config, controller_id, source, plan)
+                if purse_name and Path(purse_name) in extra_names:
+                    # It starts fresh, but next to the journal that an extra path brings.
+                    _validate_purse(source.data_dir / purse_name, controller_id, config)
+                continue
+            # API-3.3: an extra path puts a state file where this controller looks for its own, so it goes on
+            # from that one, flag or not. It is planned as such: checked, and with its sidecar and its journal.
+            plan._warn_structured(
+                "RESUMED_BY_EXTRA_PATH",
+                f"Controller '{controller_id}' is NOT flagged resume_mode: latest, but resume_extra_paths names its "
+                f"state file '{ledger_name}' or the folder of it. It goes on from that file and does not start fresh.",
+                controller_id=controller_id,
+                ledger_name=ledger_name,
+            )
         handled = _plan_controller(
             config, controller_id, source, new_data_dir, plan, allow_absolute, retirement_evidence
         )
@@ -2778,7 +2876,7 @@ def compute_copy_plan(
         _plan_sqlite(source, new_data_dir, plan, accept_ungraceful)
 
     # resume_extra_paths (containment-validated within source data/).
-    _plan_extra_paths(deployment, source, new_data_dir, plan, accept_ungraceful, retirement_evidence)
+    _plan_extra_paths(extra_paths, source, new_data_dir, plan, accept_ungraceful, retirement_evidence)
 
     logger.info(
         "Copy plan for '%s' from '%s': %d file(s) to copy, decisions=%s, %d warning(s).",

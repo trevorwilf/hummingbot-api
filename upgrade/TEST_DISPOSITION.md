@@ -217,8 +217,12 @@ rehearsal in the Linux image has run them.
 - The stop record of a real bot over MQTT, from the first status after the stop to `stop_complete`. Here a stand-in sends it, with the
   format of `upgrade/ENGINE_REFERENCE.md`; that the engine's reply takes that format is tested with its own class.
 - API-3.3: the state file and the journal "of the build that runs today" (`tests/ledger_fixtures.py`, `running_build_ledger` and
-  `running_build_journal`) are put together from the fields that the engine checks. Nobody here has a file of a real bot. To be run once
-  before the first deployment: the preview (`POST /bot-orchestration/deploy-v2-controllers/resume-preview`) with each bot that runs today.
+  `running_build_journal`) are put together from the fields that the engine checks. Nobody here has a file of a real bot, so that a file
+  which today's build has **written** is accepted is not proven. To be run once for each bot that runs today, after it was retired and
+  before its successor is deployed: the preview (`POST /bot-orchestration/deploy-v2-controllers/resume-preview`). It refuses a bot that
+  still runs. It has to show the controller as `copied`, and the journal as `copied` with a `retired_sha256`. It changes nothing, so
+  a refusal costs nothing. The bot of today's build does not send the stop record, so its retirement is not verified and the preview needs
+  `resume_accept_ungraceful: true`. Look for open orders on the exchange first.
 
 ## Known weaknesses, written down and not fixed
 
@@ -229,8 +233,15 @@ rehearsal in the Linux image has run them.
   retired before API-3.2 without a harvest, there is none, and the preview then has no `retired_sha256` at the journal.
 - API-3.3: when the archive and the harvest of one retirement stored different hashes, no journal is accepted, because nobody can say which one is
   right. The harvested one is in the table `purse_snapshots` (`records_json`), the other one in the archive. Compare them by hand.
-- API-3.3: the harvest of an older build does not name the journal, only the controller id. When two controllers of a bot share an id, a journal
-  is accepted if it has one of their hashes, so two journals that changed places are not noticed there. The archive names each file.
+- API-3.3: the harvest of an older build does not name the journal, only the controller id. When two controllers of a bot share an id, every
+  hash that was stored has to be there still, as often as it was stored (`_compare_purse_with_retirement`). Two journals that changed
+  places are not noticed there. When that harvest has no hash of one of them, it is not known which one, and a journal without a stored
+  hash is copied without `retired_sha256` as long as the stored ones are all there. The archive names each file.
+- API-3.3: a controller without `resume_mode: latest` starts fresh, but not when `resume_extra_paths` names its state file or the folder of it
+  (`compute_copy_plan`). The bot would load that file in any case. So the controller is then resumed like one with the flag, with every check,
+  and the answer says `RESUMED_BY_EXTRA_PATH`. To let it start fresh, name the other files one by one.
+- API-3.3: `resume_extra_paths` refuses a file that cannot be read, and one with an ending of SQLite's companions (`notes-wal`) next to which a
+  link `notes` leads out of the source (`_database_of`). It is not known then whether a database belongs to it.
 - API-3.3: a link in the place of an SQLite database or of one of its companions refuses the resume, also when it leads to another place in
   `data/` (`_refuse_linked_database`). So does a link in a folder of `resume_extra_paths` that leads out of the source. Put the file itself there.
 - API-3.3: a database in a folder below `data/` is only copied when `resume_extra_paths` names it or its folder, as before. The preview does not

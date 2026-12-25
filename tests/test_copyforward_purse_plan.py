@@ -106,7 +106,7 @@ def new_instance(tmp_path, name="NEW"):
 
 
 def write_controller(new_instance_dir, filename, *, controller_id,
-                     state_file_name=None, controller_name="range_inventory_ladder"):
+                     state_file_name=None, controller_name="range_inventory_ladder", trading_pair="XMR-USDT"):
     cdir = new_instance_dir / "conf" / "controllers"
     cdir.mkdir(parents=True, exist_ok=True)
     doc = {
@@ -114,7 +114,7 @@ def write_controller(new_instance_dir, filename, *, controller_id,
         "controller_name": controller_name,
         "controller_type": "market_making",
         "connector_name": "nonkyc",
-        "trading_pair": "XMR-USDT",
+        "trading_pair": trading_pair,
     }
     if state_file_name is not None:
         doc["state_file_name"] = state_file_name
@@ -1102,10 +1102,15 @@ class TestTwoJournalsOfOneId:
         assert exc.value.reason is ResumeAbortReason.PURSE_CHANGED
         assert "b.purse.json" in exc.value.message
 
-    def test_the_journal_of_the_other_one_is_refused(self, two):
+    @pytest.mark.parametrize("by_name", [True, False], ids=["the present build", "an older build"])
+    @pytest.mark.parametrize("deployed", [("a", "b"), ("b",)], ids=["both go over", "only the overwritten one"])
+    def test_the_journal_of_the_other_one_is_refused(self, two, by_name, deployed):
+        """Both files have a hash that was recorded then, but the journal of the second controller is gone."""
         src, new, journals = two
-        evidence = self.evidence(journals, by_name=True)
+        evidence = self.evidence(journals, by_name)
         journals[1].write_bytes(journals[0].read_bytes())
+        if "a" not in deployed:
+            (new / "conf" / "controllers" / "a.yml").unlink()
 
         with pytest.raises(ResumeError) as exc:
             compute_copy_plan(new, src, make_dep(), retirement_evidence=evidence)
@@ -1113,16 +1118,50 @@ class TestTwoJournalsOfOneId:
         assert exc.value.reason is ResumeAbortReason.PURSE_CHANGED
         assert "b.purse.json" in exc.value.message
 
-    def test_nothing_is_compared_when_an_older_build_could_not_read_one_of_them(self, two):
-        """It is not known which of the two the only hash belongs to."""
+    @pytest.mark.parametrize("unread", [
+        [{"controller_id": "ctrl_a", "decision": "io_error", "reason": "locked"}], []], ids=["could not be read", "not stored"])
+    def test_the_hash_of_one_counts_when_an_older_build_has_none_of_the_other_one(self, two, unread):
+        """Which of the two it belongs to is not known, but one of them has to have it."""
         src, new, journals = two
         evidence = self.evidence(journals[:1], by_name=False)
-        evidence["purse_snapshots"].append({"controller_id": "ctrl_a", "decision": "io_error", "reason": "locked"})
+        evidence["purse_snapshots"] += unread
+        recorded = sha256_of(journals[0].read_bytes())
 
         plan = compute_copy_plan(new, src, make_dep(), retirement_evidence=evidence)
-
         assert [decision["decision"] for decision in plan.purse_decisions] == ["copied", "copied"]
-        assert not any("retired_sha256" in decision for decision in plan.purse_decisions)
+        assert [decision.get("retired_sha256") for decision in plan.purse_decisions] == [recorded, None]
+
+        write_purse(src, "a.purse.json", valid_purse_payload("ctrl_a", records=[opening_epoch_record(owned_quote="999")]))
+        with pytest.raises(ResumeError) as exc:
+            compute_copy_plan(new, src, make_dep(), retirement_evidence=evidence)
+        assert exc.value.reason is ResumeAbortReason.PURSE_CHANGED
+        assert "a.purse.json" in exc.value.message
+        assert recorded in exc.value.message
+
+    @pytest.mark.parametrize("by_name", [True, False], ids=["the present build", "an older build"])
+    def test_one_that_is_gone_since_the_retirement_is_missing(self, two, by_name):
+        src, new, journals = two
+        evidence = self.evidence(journals, by_name)
+        journals[1].unlink()
+
+        with pytest.raises(ResumeError) as exc:
+            compute_copy_plan(new, src, make_dep(), retirement_evidence=evidence)
+
+        assert exc.value.reason is ResumeAbortReason.PURSE_MISSING
+        assert "b.purse.json" in exc.value.message
+
+    @pytest.mark.parametrize("by_name", [True, False], ids=["the present build", "an older build"])
+    def test_a_controller_that_is_new_in_this_deployment_misses_no_journal(self, two, by_name):
+        """The old bot had only the first one. The hash of that journal says nothing about the second."""
+        src, new, journals = two
+        for path in (journals[1], src.data_dir / "b.json", src.data_dir / "b.json.owner",
+                     src.instance_dir / "conf" / "controllers" / "b.yml"):
+            path.unlink()
+
+        plan = compute_copy_plan(new, src, make_dep(), retirement_evidence=self.evidence(journals[:1], by_name))
+
+        assert [(decision["purse_name"], decision["decision"]) for decision in plan.purse_decisions] == [
+            ("a.purse.json", "copied"), ("b.purse.json", "bootstrap_pending")]
 
     @pytest.mark.parametrize("by_name", [True, False], ids=["the present build", "an older build"])
     def test_the_hash_of_one_does_not_make_the_other_one_missing(self, two, by_name):
@@ -1189,6 +1228,82 @@ class TestJournalInAnExtraPath:
         plan = compute_copy_plan(new, src, make_dep(["range_inventory_ladder_ctrl_a.purse.json"]))
 
         assert plan.structured_warnings == []
+
+    def test_one_that_the_engine_would_not_take_is_refused(self, tmp_path):
+        """The retirement recorded it as it is, but the controller that finds it trades another pair now."""
+        sha256 = sha256_of(json.dumps(valid_purse_payload(trading_pair="ETH-USDT")).encode("utf-8"))
+        src, _new, plan = self.planned(tmp_path, "sub", archived_with(sha256, name="sub/x.purse.json"))
+        write_purse(src, "sub/x.purse.json", valid_purse_payload(trading_pair="ETH-USDT"))
+
+        with pytest.raises(ResumeError) as exc:
+            plan()
+
+        assert exc.value.reason is ResumeAbortReason.PURSE_INVALID
+
+
+class TestStateFileInAnExtraPath:
+    """A controller without the flag starts fresh, unless an extra path puts a state file where it looks for one."""
+
+    @pytest.fixture
+    def not_flagged(self, tmp_path):
+        """The source, the new instance and what gives the plan for some extra paths."""
+        src, new = make_source(tmp_path), new_instance(tmp_path)
+        (src.data_dir / "sub").mkdir()
+        (src.data_dir / "sub" / "other.bin").write_bytes(b"other")
+        write_ledger(src, "sub/x.json", owner_id="ctrl_a", ledger_overrides={"purse_initialized": True})
+        write_purse(src, "sub/x.purse.json")
+        write_controller(new, "c.yml", controller_id="ctrl_a", state_file_name="sub/x.json")
+        evidence = archived_with(sha256_of((src.data_dir / "sub" / "x.purse.json").read_bytes()), name="sub/x.purse.json")
+        return src, new, lambda extra_path: compute_copy_plan(
+            new, src, make_dep([extra_path]), flagged_config_names=set(), retirement_evidence=evidence)
+
+    @pytest.mark.parametrize("extra_path", ["sub", "sub/x.json"])
+    def test_it_goes_over_as_the_one_of_a_controller_that_is_resumed(self, not_flagged, extra_path):
+        """With its sidecar and its journal, whatever the extra path names, and the answer says so."""
+        src, new, plan = not_flagged
+
+        planned = plan(extra_path)
+        _execute_copy_plan(planned, new / "data")
+
+        assert planned.decisions == {"ctrl_a": "copied"}
+        assert planned.purse_decisions[0]["retired_sha256"] == planned.purse_decisions[0]["sha256"]
+        codes = [warning["code"] for warning in planned.structured_warnings]
+        assert "RESUMED_BY_EXTRA_PATH" in codes
+        assert "RESUME_SKIPPED_NOT_FLAGGED" not in codes
+        for name in ("x.json", "x.json.owner", "x.purse.json"):
+            assert (new / "data" / "sub" / name).read_bytes() == (src.data_dir / "sub" / name).read_bytes()
+
+    @pytest.mark.parametrize("extra_path", ["sub", "sub/x.json"])
+    @pytest.mark.parametrize("fault, reason", [
+        ("another pair", ResumeAbortReason.LEDGER_INVALID),
+        ("another owner", ResumeAbortReason.OWNER_MISMATCH),
+        ("no journal", ResumeAbortReason.PURSE_MISSING),
+        ("another journal", ResumeAbortReason.PURSE_CHANGED),
+    ])
+    def test_it_is_refused_for_the_same_reasons(self, not_flagged, extra_path, fault, reason):
+        src, new, plan = not_flagged
+        if fault == "another pair":
+            write_controller(new, "c.yml", controller_id="ctrl_a", state_file_name="sub/x.json", trading_pair="ETH-USDT")
+        elif fault == "another owner":
+            write_ledger(src, "sub/x.json", owner_id="ctrl_b")
+        elif fault == "no journal":
+            (src.data_dir / "sub" / "x.purse.json").unlink()
+        else:
+            write_purse(src, "sub/x.purse.json", valid_purse_payload(records=[opening_epoch_record(owned_quote="999")]))
+
+        with pytest.raises(ResumeError) as exc:
+            plan(extra_path)
+
+        assert exc.value.reason is reason
+
+    def test_one_that_stays_behind_is_not_checked(self, not_flagged):
+        src, _new, plan = not_flagged
+        (src.data_dir / "sub" / "x.json").write_text("{", encoding="utf-8")
+
+        planned = plan("sub/other.bin")
+
+        assert planned.decisions == {"ctrl_a": "skipped_not_flagged"}
+        assert [item.src.name for item in planned.files_to_copy] == ["other.bin"]
 
 
 # ===========================================================================
