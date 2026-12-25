@@ -291,7 +291,8 @@ class BotRunRepository:
         run_status: Optional[str] = None,
         deployment_status: Optional[str] = None,
         limit: int = 100,
-        offset: int = 0
+        offset: int = 0,
+        instance_name: Optional[str] = None,
     ) -> List[BotRun]:
         """Get bot runs with optional filters."""
         stmt = select(BotRun)
@@ -299,6 +300,8 @@ class BotRunRepository:
         conditions = []
         if bot_name:
             conditions.append(BotRun.bot_name == bot_name)
+        if instance_name:
+            conditions.append(BotRun.instance_name == instance_name)
         if account_name:
             conditions.append(BotRun.account_name == account_name)
         if strategy_type:

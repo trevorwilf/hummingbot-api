@@ -295,7 +295,8 @@ async def harvest_instance_purses(
     Called from the retirement finalization path BEFORE archive. NEVER raises: on any
     error it logs and returns whatever was harvested so far. Returns a list of
     per-controller outcome dicts (``decision`` in ``harvested`` | ``skipped_duplicate``
-    | ``invalid`` | ``io_error``) for the retirement evidence trail.
+    | ``invalid`` | ``io_error``) for the retirement evidence trail. ``purse_name`` is the
+    journal's path below ``data/`` (API-3.3); outcomes of older builds do not have it.
 
     Args:
         instance_dir: The retiring instance directory (``bots/instances/<container>``).
@@ -322,7 +323,9 @@ async def harvest_instance_purses(
                     final_status,
                 )
                 if outcome is not None:
-                    outcomes.append(outcome)
+                    # Two controllers can share an id and have a journal each, so the id does not name the file.
+                    purse_path = _expected_purse_path(instance_path, config).relative_to(instance_path / "data")
+                    outcomes.append({**outcome, "purse_name": purse_path.as_posix()})
             except Exception as exc:  # per-controller isolation
                 logger.error(
                     "purse harvest: unexpected error harvesting a controller in %s "

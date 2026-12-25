@@ -434,6 +434,21 @@ class TestPreview409:
         assert body["detail"]["reason"] == reason.value
         assert "test:" in body["detail"]["detail"]
 
+    def test_a_refused_preview_shows_its_warnings(self):
+        """API-3.3: the orders that the old bot left open, when its stop was not a clean one."""
+        err = ResumeError(ResumeAbortReason.UNGRACEFUL_SOURCE, "test: not verified")
+        err.warnings = [{"code": "ORDER_LEFT_OPEN", "message": "test", "trading_pair": "XMR-USDT"}]
+
+        with patch("routers.bot_orchestration.preview_resume", AsyncMock(side_effect=err)):
+            resp = _test_client(_default_docker_manager()).post(
+                "/bot-orchestration/deploy-v2-controllers/resume-preview",
+                json=CTRL_RESUME,
+            )
+
+        assert resp.status_code == 409
+        assert resp.json()["detail"] == {
+            "reason": "UNGRACEFUL_SOURCE", "detail": "test: not verified", "warnings": err.warnings}
+
 
 # ===========================================================================
 # 7.  Preview: zero writes to the bot tree (real preview_resume integration)

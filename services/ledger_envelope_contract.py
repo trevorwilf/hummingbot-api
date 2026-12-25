@@ -91,11 +91,12 @@ field yields an expected value, and every comparison runs:
 What this module deliberately does NOT check (honest limits)
 -------------------------------------------------------------
 It mirrors the check that the engine makes when it loads the file, and nothing
-after that. It does not RUN the v9->v10 migration (:2531-2545) — it cannot derive
-a missing ``owned_quote`` — nor touch anything requiring live exchange/wallet
-state. Keys that the engine's check does not look at are accepted whatever they
-hold: ``unresolved_orders``, the orders that the old bot left open (HB-4.3), is
-one of them. ``resume_service`` shows those in the preview. The controller-owned
+after that. It does not RUN the v9->v10 migration (:2531-2545): it only tries whether
+a missing ``seed_value_quote`` can be calculated, and returns no migrated state. Nor
+does it touch anything requiring live exchange/wallet state. Keys that the engine's
+check does not look at are accepted whatever they hold: ``unresolved_orders``, the
+orders that the old bot left open (HB-4.3), is one of them. ``resume_service`` shows
+those in the preview. The controller-owned
 PURSE journal is a wholly separate contract with its own version — see
 :mod:`services.purse_envelope_contract`; it does NOT ride this envelope and is
 not coupled to :data:`SUPPORTED_LEDGER_SCHEMA_VERSIONS` (F22).
@@ -127,7 +128,7 @@ class of defect, unrecoverable accounting loss). The tests with the installed en
 """
 
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, DecimalException, InvalidOperation
 from typing import Optional
 
 
@@ -602,6 +603,18 @@ def classify_ledger_envelope(
     #    is the case the engine quarantines at :2551-2558 — and the case the old
     #    six-field mirror silently blessed, letting the API say "yes" to a ledger the
     #    engine then quarantines and wallet-reseeds. Same parse discipline as the six.
+    #    The engine calculates a missing seed value here, and numbers too large for that
+    #    make it set the file aside (API-3.3). The other two are only copied.
+    if "seed_value_quote" not in payload:
+        try:
+            parsed_numerics["initial_managed_quote"] + (
+                parsed_numerics["initial_claimed_base_amount"] * parsed_numerics["initial_reference_price"])
+        except DecimalException as exc:
+            return _invalid(
+                f"ledger has no seed_value_quote, and the engine cannot calculate it from "
+                f"initial_managed_quote, initial_claimed_base_amount and initial_reference_price "
+                f"({type(exc).__name__}); it quarantines the state."
+            )
     for field_name in OPTIONAL_MONETARY_LEDGER_FIELDS:
         if field_name not in payload:
             continue  # engine derives it via v9->v10 migration; absent is valid.

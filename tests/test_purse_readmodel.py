@@ -427,6 +427,20 @@ class TestHarvest:
         # ...and still semantically the same document.
         assert json.loads(row.records_json) == payload
 
+    @pytest.mark.parametrize("state_file_name, purse_name", [
+        (None, "range_inventory_ladder_ctrl_a.purse.json"), ("sub/x.json", "sub/x.purse.json")])
+    @pytest.mark.asyncio
+    async def test_the_outcome_names_the_journal(self, tmp_path, db, state_file_name, purse_name):
+        """API-3.3: the resume compares the journal with the hash in the outcome. Two controllers can share an id."""
+        inst, _ = build_instance(tmp_path, state_file_name=state_file_name)
+        purse = inst / "data" / purse_name
+        purse.parent.mkdir(exist_ok=True)
+
+        for content, decision in ((json.dumps(comprehensive_purse()).encode("utf-8"), "harvested"), (b"", "invalid")):
+            purse.write_bytes(content)
+            [outcome] = await harvest_instance_purses(str(inst), db_manager=db, source_instance_name="inst1")
+            assert (outcome["decision"], outcome["purse_name"]) == (decision, purse_name)
+
     @pytest.mark.asyncio
     async def test_reharvest_identical_purse_is_idempotent(self, tmp_path, db):
         inst, _ = build_instance(tmp_path, purse_payload=comprehensive_purse())

@@ -23,6 +23,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -79,6 +80,17 @@ def link_dir_out_of_tree(link: "os.PathLike", target: "os.PathLike") -> None:
                 f"({junction_exc}) for this containment test. Refusing to skip: that "
                 f"would leave CONTRACT C1's runtime half unverified on this host."
             )
+
+
+def put_a_link_to_a_file(link: Path, target: Path, monkeypatch) -> None:
+    """Windows allows a link to a file only with a special right. Without it a copy of the file is taken for a link, so
+    that the test never skips."""
+    try:
+        os.symlink(target, link)
+    except OSError:
+        link.write_bytes(target.read_bytes())
+        is_a_link = Path.is_symlink
+        monkeypatch.setattr(Path, "is_symlink", lambda path: path.name == link.name or is_a_link(path))
 
 
 def make_dep(extra_paths=None, allow_absolute_state_file_name=False):
@@ -737,6 +749,25 @@ class TestSqlite:
 
         assert {it.kind for it in compute_copy_plan(new, src, make_dep()).files_to_copy} == {"ledger", "owner"}
 
+    @pytest.mark.parametrize("name", ["trades.sqlite", "trades.sqlite-journal", "trades.sqlite-wal", "trades.sqlite-shm"])
+    @pytest.mark.parametrize("leads_out", [True, False], ids=["out of the source", "to another place in data"])
+    def test_a_link_in_the_place_of_one_of_the_files_is_refused(self, tmp_path, monkeypatch, name, leads_out):
+        """SQLite puts the companions next to the file that a link leads to, and that can be outside of the source."""
+        src, new = make_source(tmp_path), new_instance(tmp_path)
+        target = (tmp_path if leads_out else src.data_dir) / "elsewhere"
+        target.write_bytes(b"")
+        (src.data_dir / "trades.sqlite").write_bytes(b"db")
+        (src.data_dir / name).unlink(missing_ok=True)
+        put_a_link_to_a_file(src.data_dir / name, target, monkeypatch)
+        write_controller(new, "c.yml", controller_id="ctrl_a")
+        write_conf_client(new, db_engine="sqlite")
+
+        with pytest.raises(ResumeError) as exc:
+            compute_copy_plan(new, src, make_dep())
+
+        assert exc.value.reason is ResumeAbortReason.EXTRA_PATH_ESCAPE
+        assert name in exc.value.message
+
 
 # ---------------------------------------------------------------------------
 # resume_extra_paths
@@ -768,8 +799,9 @@ class TestExtraPaths:
         write_conf_client(new, db_engine="postgresql")
         return src, new
 
-    @pytest.mark.parametrize("extra_path", ["sub/x.sqlite", "sub"])
+    @pytest.mark.parametrize("extra_path", ["sub/x.sqlite", "sub", "sub/x.sqlite-wal", "sub/x.sqlite-shm"])
     def test_a_database_goes_over_with_its_companions(self, with_database, extra_path):
+        """All of them, whichever is named. A companion without its database is of no use."""
         src, new = with_database
 
         plan = compute_copy_plan(new, src, make_dep(extra_paths=[extra_path]))
@@ -793,7 +825,82 @@ class TestExtraPaths:
         plan = compute_copy_plan(new, src, deployment)
         _execute_copy_plan(plan, new / "data")
         assert [w["file"] for w in plan.structured_warnings if w["code"] == "SQLITE_NOT_CLOSED"] == ["sub/x.sqlite-wal"]
-        assert (new / "data" / "sub" / "x.sqlite-wal").read_bytes() == b"not in the database yet"
+        assert {path.name: path.read_bytes() for path in (new / "data" / "sub").iterdir()} == {
+            "x.sqlite": b"db", "x.sqlite-wal": b"not in the database yet", "x.sqlite-shm": b"index"}
+
+    @pytest.mark.parametrize("extra_path", ["sub/x.sqlite", "sub", "sub/x.sqlite-shm"])
+    @pytest.mark.parametrize("leads_out", [True, False], ids=["out of the source", "to another place in data"])
+    def test_a_link_in_the_place_of_a_companion_is_refused(self, with_database, tmp_path, monkeypatch, extra_path, leads_out):
+        src, new = with_database
+        target = (tmp_path if leads_out else src.data_dir) / "elsewhere"
+        target.write_bytes(b"")
+        (src.data_dir / "sub" / "x.sqlite-wal").unlink()
+        put_a_link_to_a_file(src.data_dir / "sub" / "x.sqlite-wal", target, monkeypatch)
+
+        with pytest.raises(ResumeError) as exc:
+            compute_copy_plan(new, src, make_dep(extra_paths=[extra_path]))
+
+        assert exc.value.reason is ResumeAbortReason.EXTRA_PATH_ESCAPE
+
+    def test_a_database_behind_a_link_in_a_folder_is_looked_at_too(self, with_database):
+        """The copy of a folder follows a link to another one, so that database goes over as well."""
+        src, new = with_database
+        (src.data_dir / "sub" / "x.sqlite-wal").write_bytes(b"not in the database yet")
+        (src.data_dir / "folder").mkdir()
+        link_dir_out_of_tree(src.data_dir / "folder" / "link", src.data_dir / "sub")
+        deployment = make_dep(extra_paths=["folder"])
+
+        with pytest.raises(ResumeError) as exc:
+            compute_copy_plan(new, src, deployment)
+        assert exc.value.reason is ResumeAbortReason.UNGRACEFUL_SOURCE
+
+        deployment.resume_accept_ungraceful = True
+        plan = compute_copy_plan(new, src, deployment)
+        _execute_copy_plan(plan, new / "data")
+        name = "folder/link/x.sqlite-wal"
+        assert [w["file"] for w in plan.structured_warnings if w["code"] == "SQLITE_NOT_CLOSED"] == [name]
+        assert (new / "data" / name).read_bytes() == b"not in the database yet"
+
+    @pytest.mark.parametrize("leads_to", ["out of the source", "back"])
+    def test_a_folder_with_a_link_that_cannot_be_copied_is_refused(self, with_database, tmp_path, leads_to):
+        src, new = with_database
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        link_dir_out_of_tree(src.data_dir / "sub" / "link", src.data_dir / "sub" if leads_to == "back" else outside)
+
+        with pytest.raises(ResumeError) as exc:
+            compute_copy_plan(new, src, make_dep(extra_paths=["sub"]))
+
+        assert exc.value.reason is ResumeAbortReason.EXTRA_PATH_ESCAPE
+
+    def test_a_file_that_is_no_database_brings_nothing_along(self, tmp_path):
+        """These only have the endings that SQLite uses. Each goes over when it is named, whatever it holds."""
+        src, new = make_source(tmp_path), new_instance(tmp_path)
+        for name in ("notes", "notes-journal", "notes-wal", "notes-shm"):
+            (src.data_dir / name).write_bytes(b"text")
+        write_controller(new, "c.yml", controller_id="ctrl_a")
+
+        for extra_paths in (["notes"], ["notes-wal"]):
+            plan = compute_copy_plan(new, src, make_dep(extra_paths=extra_paths))
+            assert [item.dst for item in plan.files_to_copy] == [new / "data" / name for name in extra_paths]
+
+    @pytest.mark.parametrize("extra_path", ["history.db", "history.db-wal"])
+    def test_a_database_with_another_ending_is_known_by_its_content(self, tmp_path, extra_path):
+        src, new = make_source(tmp_path), new_instance(tmp_path)
+        with contextlib.closing(sqlite3.connect(src.data_dir / "history.db")) as db:
+            db.execute("CREATE TABLE trades (amount TEXT)")
+            db.commit()
+        (src.data_dir / "history.db-wal").write_bytes(b"not in the database yet")
+        write_controller(new, "c.yml", controller_id="ctrl_a")
+        deployment = make_dep(extra_paths=[extra_path])
+
+        with pytest.raises(ResumeError) as exc:
+            compute_copy_plan(new, src, deployment)
+        assert exc.value.reason is ResumeAbortReason.UNGRACEFUL_SOURCE
+
+        deployment.resume_accept_ungraceful = True
+        plan = compute_copy_plan(new, src, deployment)
+        assert {item.dst.name for item in plan.files_to_copy} == {"history.db", "history.db-wal"}
 
     def test_a_database_that_is_planned_twice_is_reported_once(self, with_database):
         src, new = with_database

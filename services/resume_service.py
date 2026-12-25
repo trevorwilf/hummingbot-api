@@ -151,11 +151,15 @@ class ResumeError(Exception):
     Carries a :class:`ResumeAbortReason` so callers (the hook, the router's
     error mapping) can branch on the machine-readable reason while still
     surfacing a human-readable message.
+
+    ``warnings`` is what a refused preview has to show all the same, in the form
+    of ``CopyPlan.structured_warnings`` (API-3.3, see :func:`preview_resume`).
     """
 
     def __init__(self, reason: ResumeAbortReason, message: str):
         self.reason = reason
         self.message = message
+        self.warnings: List[dict] = []
         super().__init__(f"{reason.value}: {message}")
 
 
@@ -1394,15 +1398,12 @@ class CopyItem:
         kind: One of ``ledger`` / ``owner`` / ``sqlite`` / ``sqlite_journal`` /
             ``sqlite_wal`` / ``sqlite_shm`` / ``extra`` / ``purse`` (copyable), or
             ``absolute_skipped`` (audit marker).
-        sha256: What the copy must have (API-3.3). Only set for a ``purse``: the hash
-            of the source as it was validated.
     """
 
     src: Path
     dst: Optional[Path]
     controller_id: Optional[str]
     kind: str
-    sha256: Optional[str] = None
 
     @property
     def copyable(self) -> bool:
@@ -1434,6 +1435,9 @@ class CopyPlan:
             ``*.purse.json`` that matched no copy kind and was left behind:
             ``{"name", "category", "note"}``. Purely observational (logged +
             surfaced), never a copy or an abort.
+        purse_sha256: API-3.3 — where each purse journal lands, and the hash that it
+            must have there: the one of the source when it was checked. Also for a
+            journal that an extra path brings along.
     """
 
     items: List[CopyItem] = field(default_factory=list)
@@ -1442,6 +1446,7 @@ class CopyPlan:
     structured_warnings: List[dict] = field(default_factory=list)
     purse_decisions: List[dict] = field(default_factory=list)
     orphan_notes: List[dict] = field(default_factory=list)
+    purse_sha256: Dict[Path, str] = field(default_factory=dict)
 
     @property
     def files_to_copy(self) -> List[CopyItem]:
@@ -1575,8 +1580,6 @@ def _record_skipped_not_flagged(
         source_instance=source.instance_name,
         ledger_present=present,
     )
-    if present:
-        _warn_orders_of_ledger_left_behind(source.data_dir / ledger_name, controller_id, ledger_name, plan)
 
 
 _ORDER_AMOUNTS = ("filled_base", "filled_quote", "booked_base", "booked_quote", "booked_fees")
@@ -1608,15 +1611,64 @@ def _warn_orders_left_open(state, controller_id: str, ledger_name: str, plan: Co
         )
 
 
-def _warn_orders_of_ledger_left_behind(path: Path, controller_id: str, ledger_name: str, plan: CopyPlan) -> None:
-    """The same for a ledger that is not copied. Nobody else reads that file, so one that cannot be read is logged
-    and stops nothing."""
+def _warn_orders_of_ledger(source: "ResolvedSource", controller_id: str, ledger_name: str, plan: CopyPlan) -> bool:
+    """The orders that one state file of the source names. False when the source has no such file. One that cannot be
+    read, or that lies outside ``data/`` and is not read, is reported and stops nothing."""
+    path = source.data_dir / ledger_name
     try:
+        _assert_contained(path, source.data_dir, "source ledger path", controller_id)
+        if not path.exists():
+            return False
         state = json.loads(path.read_bytes())
-    except (OSError, ValueError, RecursionError) as exc:
-        logger.warning("Ledger '%s' cannot be read, so it is not known whether it names an open order: %s", path, exc)
+        if not isinstance(state, dict):
+            raise ValueError("it is not a JSON object")
+        _warn_orders_left_open(state, controller_id, ledger_name, plan)
+    except (ResumeError, OSError, ValueError, RecursionError) as exc:
+        plan._warn_structured(
+            "ORDERS_NOT_KNOWN",
+            f"Controller '{controller_id}': the state file '{path}' cannot be read, so it is not known whether the old "
+            f"bot left an order open: {exc}",
+            controller_id=controller_id,
+            ledger_name=ledger_name,
+        )
+    return True
+
+
+def _ledgers_of(instance_dir: Path) -> List[tuple]:
+    """``(controller_id, ledger_name)`` of each range-ladder controller in the controller files of an instance. An
+    absolute ``state_file_name`` is returned as it is. The engine starts no controller with an invalid one."""
+    ledgers = []
+    for _yaml_path, config in _iter_staged_controllers(instance_dir):
+        id_verdict = classify_controller_id(config.get("id"))
+        name_verdict = classify_state_file_name(config.get("state_file_name"))
+        if (config.get("controller_name") == RANGE_LADDER_CONTROLLER_NAME and id_verdict.is_valid
+                and name_verdict.status is not StateFileStatus.INVALID):
+            ledgers.append((id_verdict.canonical, _expected_ledger_name(id_verdict.canonical, name_verdict.canonical)))
+    return ledgers
+
+
+def _show_orders_left_open(source: "ResolvedSource", new_instance_dir: Path, plan: CopyPlan) -> None:
+    """Every order that the old bot left open, whether the state file that names it is copied or not (API-3.3).
+
+    Its own controller files say where the state files are, also of a controller that is not deployed again. The
+    controller files to deploy name the ones that go over. A file that is only known by its name or its owner sidecar
+    counts for a controller without one of these: next to one it is older and says nothing about today."""
+    seen, known = set(), set()
+    for controller_id, ledger_name in _ledgers_of(source.instance_dir) + _ledgers_of(new_instance_dir):
+        if Path(ledger_name) in seen:
+            continue
+        seen.add(Path(ledger_name))
+        if _warn_orders_of_ledger(source, controller_id, ledger_name, plan):
+            known.add(controller_id)
+    if not source.data_dir.is_dir():
         return
-    _warn_orders_left_open(state, controller_id, ledger_name, plan)
+    for json_path in sorted(source.data_dir.glob("*.json")):
+        name = json_path.name
+        if Path(name) in seen or _is_excluded(name) or name.endswith(".purse.json") or name == "resume.manifest.json":
+            continue
+        controller_id = _source_ledger_controller_id(json_path)
+        if controller_id is not None and controller_id not in known:
+            _warn_orders_of_ledger(source, controller_id, name, plan)
 
 
 _DB_ENGINE_SQLITE = "sqlite"
@@ -2006,20 +2058,47 @@ def _state_declares_purse(state_payload) -> bool:
     return isinstance(state_payload, dict) and state_payload.get("purse_initialized") is True
 
 
-def _retired_purse_sha256(evidence: Optional[dict], controller_id: str, purse_name: str) -> Optional[str]:
-    """The SHA-256 that a purse journal had when its bot was retired (API-3.3), or None if none is stored.
+def _retired_purse_hashes(evidence: Optional[dict], controller_id: Optional[str], purse_name: str) -> "tuple[set, set]":
+    """The SHA-256 that a purse journal had when its bot was retired (API-3.3): those that are stored for this file, and
+    those that are stored for its controller id only.
 
-    The archive has the hash of every file below ``data/`` (API-3.2). A retirement whose archive failed has
-    only the one of the harvest, which counts for nothing when the container ran again after it
-    (``earlier_exit``)."""
+    The archive has the hash of every file below ``data/`` (API-3.2), and the harvest right before it has the one of
+    each journal. Both saw the same stopped bot, unless the container ran again in between (``earlier_exit``): then the
+    harvest counts for nothing.
+
+    The harvest of an older build does not name the file. Two controllers can share an id and have a journal each, and
+    then it is not known which hash belongs to which: the journal has to have one of them. When one of the two could not
+    be read, nothing can be said, and the second set is empty."""
     evidence = evidence or {}
-    archived = (evidence.get("archive") or {}).get("sha256") or {}
-    stored = archived.get(f"data/{Path(purse_name).as_posix()}")
-    if stored is None and "earlier_exit" not in evidence:
-        for snapshot in evidence.get("purse_snapshots") or []:
-            if snapshot.get("controller_id") == controller_id:
-                stored = snapshot.get("sha256")
-    return stored
+    name = Path(purse_name).as_posix()
+    archived = ((evidence.get("archive") or {}).get("sha256") or {}).get(f"data/{name}")
+    snapshots = [] if "earlier_exit" in evidence else evidence.get("purse_snapshots") or []
+    of_the_file = {archived, *(entry.get("sha256") for entry in snapshots if entry.get("purse_name") == name)} - {None}
+    of_the_id = {entry.get("sha256") for entry in snapshots
+                 if "purse_name" not in entry and entry.get("controller_id") == controller_id}
+    return of_the_file, set() if None in of_the_id else of_the_id
+
+
+def _compare_purse_with_retirement(
+    src_purse: Path, sha256: str, evidence: Optional[dict], controller_id: Optional[str], purse_name: str
+) -> bool:
+    """True when the retirement stored a hash of this journal, and it is the same. False when it stored none.
+
+    Raises:
+        ResumeError: ``PURSE_CHANGED`` when one that it stored is another. That includes an archive and a harvest that
+            differ from each other: the journal changed between the two, and nobody can say which is right.
+    """
+    of_the_file, of_the_id = _retired_purse_hashes(evidence, controller_id, purse_name)
+    if of_the_file - {sha256} or (of_the_id and sha256 not in of_the_id):
+        recorded = ", ".join(sorted((of_the_file | of_the_id) - {sha256}))
+        raise ResumeError(
+            ResumeAbortReason.PURSE_CHANGED,
+            f"Controller '{controller_id}': the purse journal '{src_purse}' is not the one that was "
+            f"recorded when its bot was retired (SHA-256 {sha256} now, {recorded} then). It was "
+            f"changed during or after the retirement, or the bot ran again. Refusing to deploy: put the "
+            f"recorded journal back, or retire the bot again if it ran again.",
+        )
+    return bool(of_the_file or of_the_id)
 
 
 def _plan_purse(
@@ -2067,21 +2146,12 @@ def _plan_purse(
     _assert_contained(src_purse, source.data_dir, "source purse path", controller_id)
     _assert_contained(dst_purse, new_data_dir, "purse destination", controller_id)
 
-    retired_sha256 = _retired_purse_sha256(retirement_evidence, controller_id, purse_name)
-
     if src_purse.exists():
         sha256 = _validate_purse(src_purse, controller_id, config)  # PURSE_INVALID on failure
-        if retired_sha256 not in (None, sha256):
-            raise ResumeError(
-                ResumeAbortReason.PURSE_CHANGED,
-                f"Controller '{controller_id}': the purse journal '{src_purse}' is not the one that was "
-                f"recorded when its bot was retired (SHA-256 {sha256} now, {retired_sha256} then). It was "
-                f"changed after the retirement, or the bot ran again. Refusing to deploy: put the recorded "
-                f"journal back, or retire the bot again if it ran again.",
-            )
-        plan.items.append(
-            CopyItem(src=src_purse, dst=dst_purse, controller_id=controller_id, kind="purse", sha256=sha256)
-        )
+        # PURSE_CHANGED on a difference.
+        recorded = _compare_purse_with_retirement(src_purse, sha256, retirement_evidence, controller_id, purse_name)
+        plan.items.append(CopyItem(src=src_purse, dst=dst_purse, controller_id=controller_id, kind="purse"))
+        plan.purse_sha256[dst_purse] = sha256
         decision = {
             "controller_id": controller_id,
             "kind": "purse",
@@ -2089,14 +2159,16 @@ def _plan_purse(
             "purse_name": purse_name,
             "sha256": sha256,
         }
-        if retired_sha256 is not None:
-            decision["retired_sha256"] = retired_sha256
+        if recorded:
+            decision["retired_sha256"] = sha256
         plan.purse_decisions.append(decision)
         return
 
-    # Purse ABSENT.
+    # Purse ABSENT. A hash that is stored for the id only can be the one of another controller with the same id.
     declared = ledger_present and _state_declares_purse(state_payload)
-    if declared or retired_sha256 is not None:
+    of_the_file, of_the_id = _retired_purse_hashes(retirement_evidence, controller_id, purse_name)
+    shares_its_id = [other for other, _ in _ledgers_of(source.instance_dir)].count(controller_id) > 1
+    if declared or of_the_file or (of_the_id and not shares_its_id):
         evidence = (
             f"its state file '{src_ledger.name}' declares 'purse_initialized: true'" if declared
             else "its bot had a purse journal when it was retired"
@@ -2312,7 +2384,6 @@ def _plan_controller(
         CopyItem(src=src_ledger, dst=new_data_dir / ledger_name, controller_id=controller_id, kind="ledger")
     )
     plan.decisions[controller_id] = "copied"
-    _warn_orders_left_open(state_payload, controller_id, ledger_name, plan)
 
     # Purse (F14): carry the money journal forward alongside the state file, all
     # branches fail-closed (copy valid / abort invalid or changed / abort
@@ -2396,10 +2467,6 @@ def _scan_orphan_source_ledgers(source: "ResolvedSource", deployed_ids: set, han
         if orphan_id in deployed_ids:
             # The controller IS deployed, just under a different (custom) name or as
             # a stale default-named twin: its real ledger was already handled.
-            if plan.decisions.get(orphan_id) == "fresh_seed":
-                # API-3.3: not handled, the source has no ledger of the new name. So
-                # this is the last one that the old bot wrote for the controller.
-                _warn_orders_of_ledger_left_behind(json_path, orphan_id, name, plan)
             continue
         plan.decisions.setdefault(orphan_id, "skipped")
         logger.info(
@@ -2407,7 +2474,6 @@ def _scan_orphan_source_ledgers(source: "ResolvedSource", deployed_ids: set, han
             name,
             orphan_id,
         )
-        _warn_orders_of_ledger_left_behind(json_path, orphan_id, name, plan)
 
 
 _SQLITE_KINDS = {
@@ -2418,6 +2484,39 @@ _SQLITE_KINDS = {
 }
 # What SQLite puts next to a database, by the ending that it adds to the name of the file.
 _SQLITE_COMPANIONS = ("-journal", "-wal", "-shm")
+# How the content of every database begins.
+_SQLITE_HEADER = b"SQLite format 3\x00"
+
+
+def _database_of(path: Path) -> Optional[Path]:
+    """The SQLite database that ``path`` is, or whose companion it is. None for any other file. A database is known
+    by the ending ``.sqlite``, as in :func:`_plan_sqlite`, or by its content."""
+    for ending in ("", *_SQLITE_COMPANIONS):
+        name = path.name.removesuffix(ending)
+        if not name or not path.name.endswith(ending):
+            continue
+        database = path.with_name(name)
+        if name.endswith(".sqlite"):
+            return database
+        try:
+            if database.is_file():
+                with database.open("rb") as file:
+                    if file.read(len(_SQLITE_HEADER)) == _SQLITE_HEADER:
+                        return database
+        except OSError as exc:
+            logger.warning("'%s' cannot be read, so it is not known whether it is a database: %s", database, exc)
+    return None
+
+
+def _refuse_linked_database(path: Path) -> None:
+    """SQLite puts the companions next to the file that a link leads to. Beside the link nobody would miss them, and
+    what a link leads to can lie outside the source. So neither a database nor a companion may be one (API-3.3)."""
+    if path.is_symlink():
+        raise ResumeError(
+            ResumeAbortReason.EXTRA_PATH_ESCAPE,
+            f"'{path}' belongs to an SQLite database and is a link, so it is not known whether the database is "
+            f"complete here. Refusing to resume. Put the file itself in its place.",
+        )
 
 
 def _check_wal(path: Path, name: str, plan: CopyPlan, accept_ungraceful: bool) -> None:
@@ -2437,7 +2536,7 @@ def _check_wal(path: Path, name: str, plan: CopyPlan, accept_ungraceful: bool) -
         return  # an extra path that names a database of the bot
     plan._warn_structured(
         "SQLITE_NOT_CLOSED",
-        f"{message} It is copied with the database because resume_accept_ungraceful is set.",
+        f"{message} It is copied all the same because resume_accept_ungraceful is set.",
         file=name,
     )
 
@@ -2447,31 +2546,90 @@ def _plan_sqlite(
 ) -> None:
     """Add ``*.sqlite`` with its companions (``-journal``, ``-wal``, ``-shm``) from
     source ``data/`` for sqlite deployments only (§6.3). Postgres deployments add
-    nothing here. A database that was not closed: :func:`_check_wal`."""
+    nothing here. A database that was not closed: :func:`_check_wal`. A link in the
+    place of one of the files: :func:`_refuse_linked_database`."""
     if not source.data_dir.is_dir():
         return
     for path in sorted(source.data_dir.iterdir()):
-        if not path.is_file() or _is_excluded(path.name):
+        if _is_excluded(path.name):
             continue
         kind = next((kind for suffix, kind in _SQLITE_KINDS.items() if path.name.endswith(suffix)), None)
         if kind is None:
+            continue
+        _refuse_linked_database(path)
+        if not path.is_file():
             continue
         if kind == "sqlite_wal":
             _check_wal(path, path.name, plan, accept_ungraceful)
         plan.items.append(CopyItem(src=path, dst=new_data_dir / path.name, controller_id=None, kind=kind))
 
 
+def _files_of_folder(folder: Path, name: Path, resolve_contained, above: tuple = ()) -> Dict[Path, Path]:
+    """Every file that a copy of ``folder`` will hold, by its path in the new ``data/``. The copy follows links, so this
+    does too. ``folder`` is resolved; ``resolve_contained`` refuses what lies outside the source."""
+    files: Dict[Path, Path] = {}
+    try:
+        children = sorted(folder.iterdir())
+    except OSError as exc:
+        raise ResumeError(ResumeAbortReason.COPY_IO_ERROR, f"The folder '{folder}' cannot be read: {exc}.")
+    for path in children:
+        resolved = resolve_contained(path)
+        if resolved.is_dir():
+            if resolved in (*above, folder):
+                raise ResumeError(
+                    ResumeAbortReason.EXTRA_PATH_ESCAPE,
+                    f"'{path}' leads back into a folder that it is in, so the folder cannot be copied.",
+                )
+            files.update(_files_of_folder(resolved, name / path.name, resolve_contained, (*above, folder)))
+        elif resolved.is_file():
+            files[name / path.name] = path
+    return files
+
+
+def _check_purse_of_extra_path(
+    src: Path, name: Path, new_data_dir: Path, plan: CopyPlan, retirement_evidence: Optional[dict]
+) -> None:
+    """A purse journal that goes over because an extra path names it or its folder (API-3.3). The engine loads it like
+    any other, so it is compared like any other: with the one of the retirement, and after the copy."""
+    dst = new_data_dir / name
+    if dst in plan.purse_sha256:
+        return  # its controller goes over too, and has checked it
+    try:
+        raw = src.read_bytes()
+    except OSError as exc:
+        raise ResumeError(ResumeAbortReason.PURSE_INVALID, f"Purse journal '{src}' could not be read: {exc}.")
+    try:
+        controller_id = json.loads(raw).get("controller_id")
+    except (ValueError, AttributeError, RecursionError):
+        controller_id = None  # the hash of an older build is then not found, the one of the file is
+    sha256 = hashlib.sha256(raw).hexdigest()
+    _compare_purse_with_retirement(src, sha256, retirement_evidence, controller_id, str(name))
+    plan.purse_sha256[dst] = sha256
+    plan._warn_structured(
+        "PURSE_IN_EXTRA_PATH",
+        f"The purse journal '{src}' of controller '{controller_id}' goes over because resume_extra_paths names it or "
+        f"its folder. A controller with its state file next to it uses it, also one that is said to start fresh.",
+        controller_id=controller_id,
+        purse_name=name.as_posix(),
+        sha256=sha256,
+    )
+
+
 def _plan_extra_paths(
-    deployment, source: "ResolvedSource", new_data_dir: Path, plan: CopyPlan, accept_ungraceful: bool
+    deployment, source: "ResolvedSource", new_data_dir: Path, plan: CopyPlan, accept_ungraceful: bool,
+    retirement_evidence: Optional[dict],
 ) -> None:
     """Add ``resume_extra_paths`` after a symlink-safe containment check (§6.4).
 
     Each must resolve (``Path.resolve()``) to a location WITHIN the source
     ``data/`` — else ``EXTRA_PATH_ESCAPE`` (covers a symlink pointing outside);
-    and it must exist — else ``EXTRA_PATH_MISSING``.
+    and it must exist — else ``EXTRA_PATH_MISSING``. The same goes for what a
+    link inside a folder leads to.
 
     An SQLite database goes over as in :func:`_plan_sqlite` (API-3.3): with its
-    companions, and not when it was not closed. A folder has the companions in it.
+    companions, whichever of the files is named, and not when it was not closed.
+    A folder has the companions in it. A purse journal:
+    :func:`_check_purse_of_extra_path`.
     """
     extra_paths = getattr(deployment, "resume_extra_paths", None) or []
     if not extra_paths:
@@ -2495,23 +2653,31 @@ def _plan_extra_paths(
                 ResumeAbortReason.EXTRA_PATH_MISSING,
                 f"resume_extra_paths entry '{rel}' does not exist under source data/ '{data_root}'.",
             )
-        dst = new_data_dir / rel
-        plan.items.append(CopyItem(src=resolved, dst=dst, controller_id=None, kind="extra"))
+        # The files by their path in data/. A link counts by its own name there, not by the one of its target.
         if resolved.is_dir():
-            files = sorted(path for path in resolved.rglob("*-wal") if path.is_file())
+            plan.items.append(CopyItem(src=resolved, dst=new_data_dir / rel, controller_id=None, kind="extra"))
+            files = _files_of_folder(resolved, Path(rel), lambda path: resolve_contained(path, rel))
         else:
-            files = [resolved]
-            for suffix in _SQLITE_COMPANIONS:
-                companion = resolved.with_name(resolved.name + suffix)
-                if companion.is_file():
-                    companion = resolve_contained(companion, rel)
-                    plan.items.append(
-                        CopyItem(src=companion, dst=dst.with_name(dst.name + suffix), controller_id=None, kind="extra")
+            path = (source.data_dir / rel).parent.resolve() / Path(rel).name
+            database = _database_of(path)
+            if database is None:
+                files = {Path(rel): path}
+            else:
+                whole = [database, *(database.with_name(database.name + ending) for ending in _SQLITE_COMPANIONS)]
+                files = {Path(rel).with_name(file.name): file for file in whole if file.is_symlink() or file.is_file()}
+            for name, file in files.items():
+                plan.items.append(
+                    CopyItem(
+                        src=resolve_contained(file, rel), dst=new_data_dir / name, controller_id=None, kind="extra"
                     )
-                    files.append(companion)
-        for path in files:
-            if path.name.endswith("-wal"):
-                _check_wal(path, path.relative_to(data_root).as_posix(), plan, accept_ungraceful)
+                )
+        for name, file in files.items():
+            if _database_of(file) is not None:
+                _refuse_linked_database(file)
+                if file.name.endswith("-wal"):
+                    _check_wal(file, name.as_posix(), plan, accept_ungraceful)
+            if file.name.endswith(".purse.json"):
+                _check_purse_of_extra_path(file, name, new_data_dir, plan, retirement_evidence)
 
 
 # ---------------------------------------------------------------------------
@@ -2604,6 +2770,7 @@ def compute_copy_plan(
 
     # Source ledgers for controllers NOT in this deploy -> skipped (logged).
     _scan_orphan_source_ledgers(source, deployed_ids, handled_names, plan)
+    _show_orders_left_open(source, new_instance_dir, plan)
 
     # SQLite half — only for sqlite deployments.
     accept_ungraceful = bool(getattr(deployment, "resume_accept_ungraceful", False))
@@ -2611,7 +2778,7 @@ def compute_copy_plan(
         _plan_sqlite(source, new_data_dir, plan, accept_ungraceful)
 
     # resume_extra_paths (containment-validated within source data/).
-    _plan_extra_paths(deployment, source, new_data_dir, plan, accept_ungraceful)
+    _plan_extra_paths(deployment, source, new_data_dir, plan, accept_ungraceful, retirement_evidence)
 
     logger.info(
         "Copy plan for '%s' from '%s': %d file(s) to copy, decisions=%s, %d warning(s).",
@@ -2894,13 +3061,13 @@ def _guard_destination_empty(new_data_dir: Path, report: GuardReport) -> None:
 async def _latest_source_run(source: "ResolvedSource", bot_run_repo):
     """Return the source's most recent ``bot_runs`` row, or ``None``.
 
-    Filters ``get_bot_runs`` (already ordered newest-first by ``deployed_at``,
-    bot_run_repository.py:121) by ``instance_name`` — the repo has no
-    instance-name filter, mirroring ``resolve_source``'s in-Python match. A repo
-    error is swallowed to ``None`` (unknown history → treated as ungraceful).
+    Asks ``get_bot_runs`` (newest-first by ``deployed_at``) for this instance
+    alone, so that a source is found however many runs came after it: its row
+    holds the hash of the purse journal (API-3.3). A repo error is swallowed to
+    ``None`` (unknown history → treated as ungraceful).
     """
     try:
-        runs = await bot_run_repo.get_bot_runs(limit=1000)
+        runs = await bot_run_repo.get_bot_runs(instance_name=source.instance_name, limit=1)
     except Exception as exc:  # DB unavailable → unknown history, fail-closed below.
         logger.warning(
             "bot_runs lookup for ungraceful-source guard failed (%s); "
@@ -3247,17 +3414,15 @@ def _execute_copy_plan(plan: CopyPlan, new_data_dir: Path) -> List[dict]:
             )
 
     # API-3.3. After all copies: an extra path can lead to the same file.
-    for item in plan.files_to_copy:
-        if item.sha256 is None:
-            continue
+    for dst, sha256 in plan.purse_sha256.items():
         try:
-            copied_sha256 = hashlib.sha256(Path(item.dst).read_bytes()).hexdigest()
+            copied_sha256 = hashlib.sha256(dst.read_bytes()).hexdigest()
         except OSError as exc:
-            raise ResumeError(ResumeAbortReason.COPY_IO_ERROR, f"The copy '{item.dst}' cannot be read back: {exc}.")
-        if copied_sha256 != item.sha256:
+            raise ResumeError(ResumeAbortReason.COPY_IO_ERROR, f"The copy '{dst}' cannot be read back: {exc}.")
+        if copied_sha256 != sha256:
             raise ResumeError(
                 ResumeAbortReason.PURSE_CHANGED,
-                f"The purse journal '{item.src}' did not arrive as it was checked (SHA-256 {item.sha256} then, "
+                f"The purse journal '{dst}' did not arrive as it was checked in the source (SHA-256 {sha256} then, "
                 f"{copied_sha256} in the copy). Aborting before container start.",
             )
     return entries
@@ -3820,6 +3985,8 @@ async def preview_resume(
 
     Raises:
         ResumeError: fail-closed on any §11 condition (caller maps to HTTP 409).
+            With ``UNGRACEFUL_SOURCE`` its ``warnings`` name the orders that the
+            old bot left open (API-3.3).
     """
     import tempfile
 
@@ -3932,20 +4099,29 @@ async def preview_resume(
             # ``target_dir`` adds the §7.0 exclusive-creation check (DEST_EXISTS),
             # and DEST_NOT_EMPTY now inspects the path the deploy would actually
             # write to. Neither creates anything — both are read-only stats.
-            guard_report = await run_guards(
-                source,
-                target_dir / "data",
-                deployment,
-                docker_client,
-                repo,
-                target_dir=target_dir,
-            )
-            _preview_base_name_collision(bots_path, base_name, guard_report)
-            plan = compute_copy_plan(
-                tmp_instance_dir, source, deployment,
-                flagged_config_names=flagged_config_names,
-                retirement_evidence=guard_report.retirement_evidence,
-            )
+            try:
+                guard_report = await run_guards(
+                    source,
+                    target_dir / "data",
+                    deployment,
+                    docker_client,
+                    repo,
+                    target_dir=target_dir,
+                )
+                _preview_base_name_collision(bots_path, base_name, guard_report)
+                plan = compute_copy_plan(
+                    tmp_instance_dir, source, deployment,
+                    flagged_config_names=flagged_config_names,
+                    retirement_evidence=guard_report.retirement_evidence,
+                )
+            except ResumeError as err:
+                if err.reason is ResumeAbortReason.UNGRACEFUL_SOURCE:
+                    # API-3.3: a stop that left an order open is never a clean one, so this refusal is what the
+                    # owner sees first. Whether to accept the source depends on that order.
+                    left_open = CopyPlan()
+                    _show_orders_left_open(source, tmp_instance_dir, left_open)
+                    err.warnings = left_open.structured_warnings
+                raise
             # CLA-M01: the same diff the deploy runs, against the same two
             # inputs — the source instance's live YAMLs and the staged templates
             # (which is exactly what ``tmp_instance_dir/conf/controllers`` holds

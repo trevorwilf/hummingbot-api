@@ -150,8 +150,10 @@ names that this API reads (from `upgrade/ENGINE_REFERENCE.md`) with the engine t
 API-3.3 changes no entry. The copied check of the ladder's state file gives the engine's answer, a purse journal is compared with the
 one of the retirement, and an SQLite database goes over with its companions. New: `tests/test_ledger_contract_with_engine.py`, which gives
 the same files to the engine's own check and to the copy and compares the copied constants, and `tests/test_files_stand_alone.py`. The
-other new tests are in `test_copyforward_purse_plan` (sections 11 to 13) and `test_copyforward_copyset` (`TestSqlite`, and `TestExtraPaths`
-for a database that `resume_extra_paths` names). Tests that changed:
+other new tests are in `test_copyforward_purse_plan` (sections 11 to 13), `test_copyforward_copyset` (`TestSqlite`, and `TestExtraPaths`
+for a database that `resume_extra_paths` names), `test_copyforward_router` (the warnings of a refused preview) and `test_purse_readmodel`
+(the harvest names the journal). The tests of links make real ones. Where Windows does not allow a link to a file, a file is taken for
+one, so they never skip. Tests that changed:
 
 - `test_non_int_version_rejected` demanded that a `schema_version` of `"10"` or `10.0` is refused. The engine accepts both, and a file that
   it accepts must not be refused. `test_a_version_that_the_engine_reads_as_a_number_is_accepted` demands that; the other values stay refused.
@@ -225,8 +227,16 @@ rehearsal in the Linux image has run them.
   retired again, or the journal of the retirement put back.
 - API-3.3: the hash of the retirement is compared only when the run is found in the database. Without a database, or for a bot that was
   retired before API-3.2 without a harvest, there is none, and the preview then has no `retired_sha256` at the journal.
+- API-3.3: when the archive and the harvest of one retirement stored different hashes, no journal is accepted, because nobody can say which one is
+  right. The harvested one is in the table `purse_snapshots` (`records_json`), the other one in the archive. Compare them by hand.
+- API-3.3: the harvest of an older build does not name the journal, only the controller id. When two controllers of a bot share an id, a journal
+  is accepted if it has one of their hashes, so two journals that changed places are not noticed there. The archive names each file.
+- API-3.3: a link in the place of an SQLite database or of one of its companions refuses the resume, also when it leads to another place in
+  `data/` (`_refuse_linked_database`). So does a link in a folder of `resume_extra_paths` that leads out of the source. Put the file itself there.
 - API-3.3: a database in a folder below `data/` is only copied when `resume_extra_paths` names it or its folder, as before. The preview does not
   say that it stays behind.
+- API-3.3: `resume_mode: latest` in a request looks for its source among the newest 1,000 runs, as before (`_collect_latest_candidates`). An older
+  one is not found, and the resume is refused. `resume_mode: explicit` finds it.
 
 - API-3.2, closed by the operator after its second fix round (15 of 17 points verified; last review V002, V003, R2-001, R2-002). What is left:
   - A controller file that is changed to another market, traded with, and changed back before the retirement: the check for open orders asks only about the market of today. Do not edit the files of a deployed bot.

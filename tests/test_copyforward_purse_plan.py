@@ -43,6 +43,7 @@ import pytest
 import yaml
 from docker.errors import NotFound
 
+from database.models import BotRun
 from database.repositories.bot_run_repository import REQUIRED_RETIREMENT_EVIDENCE
 from docker_stand_in import with_vpn
 from ledger_fixtures import (
@@ -66,6 +67,8 @@ from services.resume_service import (
     preview_resume,
     _execute_copy_plan,
 )
+from test_copyforward_copyset import link_dir_out_of_tree
+from test_retirement_fsm import RealSqliteDBManager
 from utils.bot_archiver import BotArchiver
 
 # The staged config a purse fixture's identity agrees with — controller_name /
@@ -890,8 +893,13 @@ def archived_with(sha256, name=PURSE):
     return {"archive": {"files": 3, "bytes": 1, "sha256": {f"data/{name}": sha256}}}
 
 
-def harvested_with(sha256, controller_id=CID):
-    return {"purse_snapshots": [{"controller_id": controller_id, "decision": "harvested", "sha256": sha256}]}
+def harvested_with(sha256, controller_id=CID, **changes):
+    """What the harvest of an older build stored. The present one also gives the ``purse_name``."""
+    return {"purse_snapshots": [{"controller_id": controller_id, "decision": "harvested", "sha256": sha256, **changes}]}
+
+
+def harvested_by_name_with(sha256):
+    return harvested_with(sha256, purse_name=PURSE)
 
 
 def repo_with_evidence(**evidence):
@@ -937,7 +945,7 @@ class TestJournalOfTheRetirement:
             await preview(bots, repo, **request)
         assert exc.value.reason is ResumeAbortReason.PURSE_CHANGED
 
-    @pytest.mark.parametrize("stored", [archived_with, harvested_with])
+    @pytest.mark.parametrize("stored", [archived_with, harvested_with, harvested_by_name_with])
     @pytest.mark.asyncio
     async def test_another_journal_than_at_the_retirement_is_refused(
             self, tmp_path, monkeypatch, patched_security, stored):
@@ -963,6 +971,8 @@ class TestJournalOfTheRetirement:
                      id="the harvest could not read it"),
         pytest.param({**harvested_with(sha256_of(OTHER_PURSE_BYTES)), "earlier_exit": {}}, id="the bot ran after the harvest"),
         pytest.param(archived_with(sha256_of(OTHER_PURSE_BYTES), name="another.purse.json"), id="another file"),
+        pytest.param(harvested_with(sha256_of(OTHER_PURSE_BYTES), purse_name="another.purse.json"),
+                     id="another file of the same controller"),
     ])
     @pytest.mark.asyncio
     async def test_a_hash_that_is_not_of_this_journal_is_not_compared(self, tmp_path, monkeypatch, evidence):
@@ -973,22 +983,28 @@ class TestJournalOfTheRetirement:
         assert result["purse"][0]["decision"] == "copied"
         assert "retired_sha256" not in result["purse"][0]
 
+    @pytest.mark.parametrize("harvested", [harvested_with, harvested_by_name_with])
     @pytest.mark.asyncio
-    async def test_the_archive_counts_before_the_harvest(self, tmp_path, monkeypatch):
+    async def test_an_archive_and_a_harvest_that_differ_refuse_the_resume(self, tmp_path, monkeypatch, harvested):
+        """The journal changed between the two, and nobody can say which is right."""
         bots = _build_bots_tree(tmp_path, monkeypatch, with_purse=True)
-        repo = repo_with_evidence(**archived_with(sha256_of(PURSE_BYTES)), **harvested_with(sha256_of(OTHER_PURSE_BYTES)))
+        repo = repo_with_evidence(**archived_with(sha256_of(PURSE_BYTES)), **harvested(sha256_of(OTHER_PURSE_BYTES)))
 
-        result = await preview(bots, repo)
+        for journal in (PURSE_BYTES, OTHER_PURSE_BYTES):
+            (bots / "instances" / SRC_NAME / "data" / PURSE).write_bytes(journal)
+            with pytest.raises(ResumeError) as exc:
+                await preview(bots, repo)
+            assert exc.value.reason is ResumeAbortReason.PURSE_CHANGED
+            assert PURSE in exc.value.message
 
-        assert result["purse"][0]["retired_sha256"] == sha256_of(PURSE_BYTES)
-
+    @pytest.mark.parametrize("stored", [archived_with, harvested_with, harvested_by_name_with])
     @pytest.mark.asyncio
-    async def test_a_journal_that_is_gone_since_the_retirement_is_missing(self, tmp_path, monkeypatch):
+    async def test_a_journal_that_is_gone_since_the_retirement_is_missing(self, tmp_path, monkeypatch, stored):
         """The state file does not declare one here, so only the retirement knows of it."""
         bots = _build_bots_tree(tmp_path, monkeypatch, with_purse=False)
 
         with pytest.raises(ResumeError) as exc:
-            await preview(bots, repo_with_evidence(**archived_with(sha256_of(PURSE_BYTES))))
+            await preview(bots, repo_with_evidence(**stored(sha256_of(PURSE_BYTES))))
 
         assert exc.value.reason is ResumeAbortReason.PURSE_MISSING
         assert PURSE in exc.value.message
@@ -1028,6 +1044,151 @@ class TestJournalOfTheRetirement:
         assert PURSE in exc.value.message
         client.containers.create.assert_not_called()
         assert not (bots / "instances" / NEW_NAME).exists()
+
+    @pytest.mark.asyncio
+    async def test_it_is_compared_however_many_runs_came_later(self, tmp_path, monkeypatch):
+        bots = _build_bots_tree(tmp_path, monkeypatch, with_purse=True)
+        evidence = {**json.loads(_VERIFIED_EVIDENCE_JSON), **archived_with(sha256_of(OTHER_PURSE_BYTES))}
+
+        def run(name, day, **fields):
+            return BotRun(bot_name=name, instance_name=name, deployed_at=datetime(2026, 7, day), strategy_type="controller",
+                          strategy_name="v2_with_controllers", account_name="master_account", **fields)
+
+        db = RealSqliteDBManager()
+        async with db.get_session_context() as session:
+            session.add(run(SRC_NAME, 10, run_status="STOPPED", stopped_at=datetime(2026, 7, 10, 12),
+                            retirement_status="VERIFIED", retirement_evidence=json.dumps(evidence)))
+            for number in range(1000):
+                session.add(run(f"another-{number}", 11))
+
+        with pytest.raises(ResumeError) as exc:
+            await preview_resume(deployment=make_deployment(), bots_path=bots, docker_client=make_docker_client(), db_manager=db)
+
+        assert exc.value.reason is ResumeAbortReason.PURSE_CHANGED
+
+
+class TestTwoJournalsOfOneId:
+    """Two controllers of a bot can share an id when each has a state file of its own."""
+
+    @pytest.fixture
+    def two(self, tmp_path):
+        """The source, the new instance and the two journals in the source."""
+        src, new = make_source(tmp_path), new_instance(tmp_path)
+        for name in ("a", "b"):
+            write_ledger(src, f"{name}.json", owner_id="ctrl_a")
+            write_purse(src, f"{name}.purse.json", valid_purse_payload("ctrl_a", records=[opening_epoch_record(note=name)]))
+            for instance in (src.instance_dir, new):
+                write_controller(instance, f"{name}.yml", controller_id="ctrl_a", state_file_name=f"{name}.json")
+        return src, new, [src.data_dir / "a.purse.json", src.data_dir / "b.purse.json"]
+
+    @staticmethod
+    def evidence(journals, by_name):
+        return {"purse_snapshots": [
+            {"controller_id": "ctrl_a", "decision": "harvested", "sha256": sha256_of(journal.read_bytes()),
+             **({"purse_name": journal.name} if by_name else {})} for journal in journals]}
+
+    @pytest.mark.parametrize("by_name", [True, False], ids=["the present build", "an older build"])
+    def test_each_is_compared_with_the_harvest(self, two, by_name):
+        src, new, journals = two
+        evidence = self.evidence(journals, by_name)
+
+        plan = compute_copy_plan(new, src, make_dep(), retirement_evidence=evidence)
+        assert [decision["retired_sha256"] for decision in plan.purse_decisions] == [
+            sha256_of(journal.read_bytes()) for journal in journals]
+
+        write_purse(src, "b.purse.json", valid_purse_payload("ctrl_a", records=[opening_epoch_record(owned_quote="999")]))
+        with pytest.raises(ResumeError) as exc:
+            compute_copy_plan(new, src, make_dep(), retirement_evidence=evidence)
+        assert exc.value.reason is ResumeAbortReason.PURSE_CHANGED
+        assert "b.purse.json" in exc.value.message
+
+    def test_the_journal_of_the_other_one_is_refused(self, two):
+        src, new, journals = two
+        evidence = self.evidence(journals, by_name=True)
+        journals[1].write_bytes(journals[0].read_bytes())
+
+        with pytest.raises(ResumeError) as exc:
+            compute_copy_plan(new, src, make_dep(), retirement_evidence=evidence)
+
+        assert exc.value.reason is ResumeAbortReason.PURSE_CHANGED
+        assert "b.purse.json" in exc.value.message
+
+    def test_nothing_is_compared_when_an_older_build_could_not_read_one_of_them(self, two):
+        """It is not known which of the two the only hash belongs to."""
+        src, new, journals = two
+        evidence = self.evidence(journals[:1], by_name=False)
+        evidence["purse_snapshots"].append({"controller_id": "ctrl_a", "decision": "io_error", "reason": "locked"})
+
+        plan = compute_copy_plan(new, src, make_dep(), retirement_evidence=evidence)
+
+        assert [decision["decision"] for decision in plan.purse_decisions] == ["copied", "copied"]
+        assert not any("retired_sha256" in decision for decision in plan.purse_decisions)
+
+    @pytest.mark.parametrize("by_name", [True, False], ids=["the present build", "an older build"])
+    def test_the_hash_of_one_does_not_make_the_other_one_missing(self, two, by_name):
+        """The second controller never had a journal."""
+        src, new, journals = two
+        journals[1].unlink()
+
+        plan = compute_copy_plan(new, src, make_dep(), retirement_evidence=self.evidence(journals[:1], by_name))
+
+        assert [decision["decision"] for decision in plan.purse_decisions] == ["copied", "bootstrap_pending"]
+
+
+class TestJournalInAnExtraPath:
+    """A controller that is said to start fresh uses the journal next to its state file, also one that an extra path brought."""
+
+    @staticmethod
+    def planned(tmp_path, extra_path, evidence=None):
+        """The source, the new instance and what gives the plan."""
+        src, new = make_source(tmp_path), new_instance(tmp_path)
+        (src.data_dir / "sub").mkdir()
+        write_purse(src, "sub/x.purse.json")
+        write_controller(new, "c.yml", controller_id="ctrl_a", state_file_name="sub/x.json")
+        return src, new, lambda: compute_copy_plan(
+            new, src, make_dep([extra_path]), flagged_config_names=set(), retirement_evidence=evidence)
+
+    @pytest.mark.parametrize("extra_path", ["sub/x.purse.json", "sub"])
+    @pytest.mark.parametrize("stored", [
+        lambda sha256: archived_with(sha256, name="sub/x.purse.json"),
+        lambda sha256: harvested_with(sha256, controller_id="ctrl_a"),
+    ], ids=["archived", "harvested by an older build"])
+    def test_it_is_compared_with_the_retirement(self, tmp_path, extra_path, stored):
+        sha256 = sha256_of(json.dumps(valid_purse_payload()).encode("utf-8"))
+        src, new, plan = self.planned(tmp_path, extra_path, stored(sha256))
+
+        [warning] = [w for w in plan().structured_warnings if w["code"] == "PURSE_IN_EXTRA_PATH"]
+        assert (warning["controller_id"], warning["purse_name"], warning["sha256"]) == ("ctrl_a", "sub/x.purse.json", sha256)
+        _execute_copy_plan(plan(), new / "data")
+        assert sha256_of((new / "data" / "sub" / "x.purse.json").read_bytes()) == sha256
+
+        write_purse(src, "sub/x.purse.json", valid_purse_payload(records=[opening_epoch_record(owned_quote="999")]))
+        with pytest.raises(ResumeError) as exc:
+            plan()
+        assert exc.value.reason is ResumeAbortReason.PURSE_CHANGED
+        assert "x.purse.json" in exc.value.message
+
+    @pytest.mark.parametrize("extra_path", ["sub/x.purse.json", "sub"])
+    def test_a_copy_that_is_not_the_one_that_was_checked_is_refused(self, tmp_path, extra_path):
+        src, new, plan = self.planned(tmp_path, extra_path)
+        checked = plan()
+        write_purse(src, "sub/x.purse.json", raw=OTHER_PURSE_BYTES)
+
+        with pytest.raises(ResumeError) as exc:
+            _execute_copy_plan(checked, new / "data")
+
+        assert exc.value.reason is ResumeAbortReason.PURSE_CHANGED
+        assert "x.purse.json" in exc.value.message
+
+    def test_the_journal_of_a_controller_that_is_resumed_is_not_reported(self, tmp_path):
+        src, new = make_source(tmp_path), new_instance(tmp_path)
+        write_ledger(src, "range_inventory_ladder_ctrl_a.json", owner_id="ctrl_a")
+        write_purse(src, "range_inventory_ladder_ctrl_a.purse.json")
+        write_controller(new, "c.yml", controller_id="ctrl_a")
+
+        plan = compute_copy_plan(new, src, make_dep(["range_inventory_ladder_ctrl_a.purse.json"]))
+
+        assert plan.structured_warnings == []
 
 
 # ===========================================================================
@@ -1112,15 +1273,66 @@ class TestOrderLeftOpen:
         assert plan.decisions == {"ctrl_a": "copied" if has_the_new_name_too else "fresh_seed"}
         assert [warning["order"] for warning in orders_left_open(plan.structured_warnings)] == shown
 
-    def test_a_state_file_that_stays_behind_and_cannot_be_read_is_logged(self, tmp_path, caplog):
+    @pytest.mark.parametrize("why", ["the stop is not verified", "the database was not closed"])
+    @pytest.mark.asyncio
+    async def test_a_refused_preview_shows_it_too(self, tmp_path, monkeypatch, why):
+        """The stop of a bot that left an order open is never verified. So the first preview, which accepts nothing, is
+        refused, and whoever decides about ``resume_accept_ungraceful`` has to see the order."""
+        bots = _build_bots_tree(tmp_path, monkeypatch, ledger_overrides={"unresolved_orders": [ORDER]})
+        repo = graceful_repo(SRC_NAME)
+        if why == "the stop is not verified":
+            repo.get_bot_runs.return_value[0].retirement_status = "UNVERIFIED"
+        else:
+            (bots / "credentials" / "master_account" / "conf_client.yml").write_text("{}", encoding="utf-8")
+            (bots / "instances" / SRC_NAME / "data" / "trades.sqlite").write_bytes(b"db")
+            (bots / "instances" / SRC_NAME / "data" / "trades.sqlite-wal").write_bytes(b"not in the database yet")
+
+        with pytest.raises(ResumeError) as exc:
+            await preview(bots, repo, resume_accept_ungraceful=False)
+
+        assert exc.value.reason is ResumeAbortReason.UNGRACEFUL_SOURCE
+        [warning] = orders_left_open(exc.value.warnings)
+        assert (warning["controller_id"], warning["trading_pair"], warning["order"]) == (CID, "XMR-USDT", ORDER)
+        assert "filled_base 0.5" in warning["message"]
+
+    def test_it_is_shown_when_only_the_old_controller_file_knows_the_state_file(self, tmp_path):
+        """The controller is not deployed again, and its state file is in a folder."""
         src, new = make_source(tmp_path), new_instance(tmp_path)
-        (src.data_dir / "range_inventory_ladder_ctrl_a.json").write_text("{", encoding="utf-8")
+        (src.data_dir / "sub").mkdir()
+        write_ledger(src, "sub/x.json", ledger_overrides={"unresolved_orders": [ORDER]})
+        write_controller(src.instance_dir, "old.yml", controller_id="ctrl_a", state_file_name="sub/x.json")
+        write_controller(new, "c.yml", controller_id="ctrl_b")
+
+        [warning] = orders_left_open(compute_copy_plan(new, src, make_dep()).structured_warnings)
+
+        assert (warning["controller_id"], warning["ledger_name"], warning["order"]) == ("ctrl_a", "sub/x.json", ORDER)
+
+    def test_a_state_file_outside_of_the_source_is_not_read(self, tmp_path):
+        """It can be the one of another bot. That it was not looked at is said."""
+        src, new, other = make_source(tmp_path), new_instance(tmp_path), make_source(tmp_path, "OTHER")
+        write_ledger(other, "x.json", ledger_overrides={"unresolved_orders": [ORDER]})
+        link_dir_out_of_tree(src.data_dir / "sub", other.data_dir)
+        write_controller(new, "c.yml", controller_id="ctrl_a", state_file_name="sub/x.json")
+
+        plan = compute_copy_plan(new, src, make_dep(), flagged_config_names=set())
+
+        assert orders_left_open(plan.structured_warnings) == []
+        [warning] = [w for w in plan.structured_warnings if w["code"] == "ORDERS_NOT_KNOWN"]
+        assert (warning["controller_id"], warning["ledger_name"]) == ("ctrl_a", "sub/x.json")
+        assert "HBOT-1" not in json.dumps(plan.structured_warnings)
+
+    @pytest.mark.parametrize("content", ["{", "[]", ""])
+    def test_a_state_file_that_stays_behind_and_cannot_be_read_is_reported(self, tmp_path, content):
+        src, new = make_source(tmp_path), new_instance(tmp_path)
+        (src.data_dir / "range_inventory_ladder_ctrl_a.json").write_text(content, encoding="utf-8")
         write_controller(new, "c.yml", controller_id="ctrl_b")
 
         plan = compute_copy_plan(new, src, make_dep())
 
         assert plan.decisions == {"ctrl_a": "skipped", "ctrl_b": "fresh_seed"}
-        assert any("range_inventory_ladder_ctrl_a.json' cannot be read" in r.getMessage() for r in caplog.records)
+        [warning] = [w for w in plan.structured_warnings if w["code"] == "ORDERS_NOT_KNOWN"]
+        assert warning["controller_id"] == "ctrl_a"
+        assert "range_inventory_ladder_ctrl_a.json' cannot be read" in warning["message"]
 
 
 # ===========================================================================

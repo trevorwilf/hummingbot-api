@@ -49,7 +49,7 @@ def refusals(state, config=None):
     try:
         RangeInventoryLadderController._validate_loaded_state(ladder, json.loads(text))
         engine = None
-    except (ValueError, OverflowError) as exc:  # anything else is a mistake of this test
+    except (ValueError, ArithmeticError) as exc:  # anything else is a mistake of this test
         engine = str(exc)
     api = ledger_contract.classify_ledger_envelope(
         json.loads(text), canonical_controller_id=config["id"], staged_config=config, now_timestamp=NOW)
@@ -158,6 +158,19 @@ def test_what_is_no_state_file_is_refused(state):
 def test_the_pair_is_split_as_in_the_engine(pair, assets, answer):
     state = {**valid_ledger_payload(), "trading_pair": pair, "base_asset": assets[0], "quote_asset": assets[1]}
     assert accepted(state, {**CONFIG, "trading_pair": pair}) == (answer, answer)
+
+
+@pytest.mark.parametrize("claimed, price, managed", [
+    pytest.param("1e999999", "150", "100", id="the product is too large"),
+    pytest.param("1e999999", "1", "9e999999", id="the sum is too large"),
+])
+def test_a_missing_seed_value_has_to_be_one_that_can_be_calculated(claimed, price, managed):
+    """Each number is allowed on its own. The engine calculates with them only when the seed value is not in the file."""
+    state = {**valid_ledger_payload(), "initial_claimed_base_amount": claimed, "initial_reference_price": price,
+             "initial_managed_quote": managed}
+
+    assert accepted(state) == (False, False)
+    assert accepted({**state, "seed_value_quote": "100"}) == (True, True)
 
 
 def test_a_config_that_names_only_its_id_has_the_defaults_of_the_engine():

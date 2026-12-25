@@ -702,7 +702,9 @@ async def preview_v2_controllers_resume(
         guard_report, and would_succeed.
 
     Raises:
-        HTTP 409 if any guard would abort the deploy (reason + detail returned).
+        HTTP 409 if any guard would abort the deploy (reason + detail returned). When the source did not
+        stop cleanly, ``warnings`` names the orders that the old bot left open: whoever decides about
+        resume_accept_ungraceful has to know them.
         HTTP 422 on model validation errors (Pydantic, standard FastAPI).
     """
     try:
@@ -716,7 +718,7 @@ async def preview_v2_controllers_resume(
     except ResumeError as e:
         raise HTTPException(
             status_code=409,
-            detail={"reason": e.reason.value, "detail": e.message},
+            detail={"reason": e.reason.value, "detail": e.message, "warnings": e.warnings},
         )
     except Exception as e:
         logging.error(f"Error in resume preview: {str(e)}")
