@@ -202,6 +202,12 @@ rehearsal in the Linux image has run them.
 
 ## Known weaknesses, written down and not fixed
 
+- API-3.2, closed by the operator after its second fix round (15 of 17 points verified; last review V002, V003, R2-001, R2-002). What is left:
+  - A controller file that is changed to another market, traded with, and changed back before the retirement: the check for open orders asks only about the market of today. Do not edit the files of a deployed bot.
+  - A bot that somebody restarts between the last look at its container and the removal of its folder, a moment later. The owner works alone and does not restart a bot that is being archived.
+  - The look through the whole order history has no deadline of its own; a slow exchange can make a retirement take longer than its limits say.
+  - Bulk cleanup says that a container was kept when it was removed and only the renaming of its folder failed. The archive is complete then; remove the folder by hand after comparing.
+
 - API-3.2: only NonKYC can be asked for open orders. A bot with a controller on another exchange, or with one whose file does not name
   `connector_name` and `trading_pair` (arbitrage, for example), is retired but never verified. The evidence names the reason.
 - API-3.2: the client id prefix is the one of the engine, so an order of another bot, or one that this API placed itself, counts as the
