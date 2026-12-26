@@ -26,10 +26,17 @@ def _may_be_of(order: Dict[str, Any], symbol: str) -> bool:
     return len(assets) != 2 or "".join(assets) == re.sub("[^A-Z0-9]", "", symbol.upper())
 
 
+def _is_closed(order: Dict[str, Any]) -> bool:
+    return str(order.get("status")).lower() in NONKYC_CLOSED_STATES
+
+
 async def _nonkyc_orders(connector, symbol: str, status: str, answer_timeout: float) -> Dict[str, Dict[str, Any]]:
-    """The account's newest orders on the pair, by the id that the exchange gave them: as many as the answer has rows. An
-    answer with the same id twice is no answer, because the second one can stand in the place of an order that is
-    missing."""
+    """The account's newest orders on the pair, by the id that the exchange gave them.
+
+    An answer with the same id twice is no answer, because the second one can stand in the place of an order that is
+    missing. There is one exception: NonKYC lists some finished orders several times, word for word (one of the owner's
+    account three times, seen on 2026-12-25, so no stop could be verified). In an answer that is not full, such a row has
+    taken no place."""
     orders = await asyncio.wait_for(connector._api_get(
         path_url=NONKYC_ORDERS_PATH,
         params={"market": symbol, "status": status, "limit": str(NONKYC_ORDERS_LIMIT)},
@@ -37,9 +44,13 @@ async def _nonkyc_orders(connector, symbol: str, status: str, answer_timeout: fl
     ), timeout=answer_timeout)
     if not isinstance(orders, list):
         raise ValueError(f"The exchange answered with {type(orders).__name__}, not with a list of orders")
-    by_id = {order.get("id") or order["_id"]: order for order in orders}
-    if len(by_id) != len(orders):
-        raise ValueError(f"The exchange listed {len(orders)} orders with only {len(by_id)} different ids")
+    by_id: Dict[str, Dict[str, Any]] = {}
+    for order in orders:
+        order_id = order.get("id") or order["_id"]
+        if order_id in by_id and not (
+                by_id[order_id] == order and _is_closed(order) and len(orders) < NONKYC_ORDERS_LIMIT):
+            raise ValueError("The exchange listed two orders with the same id")
+        by_id[order_id] = order
     return by_id
 
 
@@ -56,7 +67,7 @@ async def _nonkyc_open_orders(connector, trading_pair: str, answer_timeout: floa
     if len(received) >= NONKYC_ORDERS_LIMIT:
         raise ValueError("The exchange has as many active orders as fit into one answer, so there can be more")
     for order_id, order in (await _nonkyc_orders(connector, symbol, "all", answer_timeout)).items():
-        if str(order.get("status")).lower() not in NONKYC_CLOSED_STATES:
+        if not _is_closed(order):
             received.setdefault(order_id, order)
     return [order["userProvidedId"] for order in received.values() if _may_be_of(order, symbol)]
 

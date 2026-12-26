@@ -559,7 +559,8 @@ class RepeatsActiveOrdersExchange(StubExchange):
     (StubExchange([open_order(None, str(n)) for n in range(3000)]), "ValueError"),  # there can be more than one answer has
     (StubExchange([open_order(None, str(n)) for n in range(2999)] + [open_order(None, "0")]), "ValueError"),  # as full
     (StubExchange([open_order(None, "1"), open_order(None, "1")]), "ValueError"),  # in the place of another one?
-    (StubExchange([open_order(None, "1", status="Filled")] * 2), "ValueError"),  # only among the newest ones
+    # Only among the newest ones, and not word for word (see test_only_a_finished_order_may_be_listed_twice)
+    (StubExchange([open_order(None, "1", status="Filled"), open_order(None, "1", status="Cancelled")]), "ValueError"),
     (RepeatsActiveOrdersExchange([open_order(None, "1")]), "ValueError"),  # only among the active ones
     (StubExchange([{"id": "1", "status": "Active"}]), "KeyError"),  # whose order is this?
 ], ids=["silent", "silent_about_old_orders", "refused", "no_list", "full_answer", "full_answer_with_an_id_twice",

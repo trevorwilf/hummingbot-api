@@ -831,6 +831,30 @@ class TestStopAndArchiveStateMachine:
         assert "zero_open_orders_confirmed_at" in ev["missing_evidence"]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("orders, is_read", [
+        # As the exchange answered on 2026-12-25 after a clean stop: one filled order three times, word for word
+        ([open_order("HBOT-1", status="Filled")] * 3 + [open_order("HBOT-2", "2", status="Cancelled")], True),
+        ([open_order("HBOT-1", status="Filled"), open_order("HBOT-2", status="Filled")], False),
+        ([open_order("HBOT-1", status="Filled"), open_order("HBOT-1", status="Active")], False),
+        ([open_order("HBOT-1", status="Active")] * 2, False),
+        ([open_order(None, status="Active")] * 2, False),
+        # A full answer can lack an order that the second row has pushed out
+        ([open_order("HBOT-1", status="Filled")] * 3000, False),
+    ])
+    async def test_only_a_finished_order_may_be_listed_twice(self, db, orders, is_read):
+        await seed_bot_run(db)
+        orch = make_orchestrator(db, StubMQTT(), exchange=StubExchange([dict(order) for order in orders]))
+
+        await run_fsm(orch, StubDockerManager(), StubArchiver())
+
+        run = await fetch_run(db)
+        ev = evidence_of(run)
+        assert (ev.get("zero_open_orders_confirmed_at") is not None) == is_read
+        assert {failed["error"] for failed in ev.get("failed_reads", [])} == (set() if is_read else {"ValueError"})
+        if not is_read:
+            assert run.retirement_status == RETIREMENT_UNVERIFIED
+
+    @pytest.mark.asyncio
     async def test_an_account_without_a_connector_fails_closed(self, db):
         """Without a connector of the account the exchange cannot be asked at
         all — silence is never read as zero."""
