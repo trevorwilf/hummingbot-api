@@ -170,6 +170,27 @@ async def test_a_price_is_too_old_by_the_date_alone(service, clock):
     assert await prices_of(service, "webull", connector) == {"BTC": 0.0}
 
 
+@pytest.mark.parametrize("connector_name", OWN_PRICES_ONLY)
+@pytest.mark.asyncio
+async def test_a_price_that_expired_during_a_sleep_does_not_come_back_with_a_correction(service, clock, connector_name):
+    """The machine slept: 16 seconds have passed by the date, one by the other clock. Then the date is set back by two."""
+    connector = FakeConnector({PAIR: 50000.0})
+    await prices_of(service, connector_name, connector)
+    connector.prices = {}
+
+    clock.now += 1
+    clock.correction = LIMIT
+    assert await prices_of(service, connector_name, connector) == {"BTC": 0.0}
+
+    clock.correction = LIMIT - 2  # within the limit by both clocks
+    assert await prices_of(service, connector_name, connector) == {"BTC": 0.0}
+
+    connector.prices = {PAIR: 51000.0}  # a new answer is kept and used as ever
+    await prices_of(service, connector_name, connector)
+    connector.prices = {}
+    assert await prices_of(service, connector_name, connector) == {"BTC": 51000.0}
+
+
 @pytest.mark.parametrize("is_hanging", [True, False])
 @pytest.mark.parametrize("seconds, expected", [(1, 50000.0), (3, 0)])
 @pytest.mark.asyncio

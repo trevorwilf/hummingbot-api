@@ -649,7 +649,12 @@ class AccountsService:
         # Young by both clocks: time.time() can be set back, which must not make an old price young again, and
         # time.monotonic() may stand still while the machine sleeps.
         age = max(abs(time.time() - read_at), time.monotonic() - read_at_monotonic)
-        return price if age <= PUBLISHED_PRICE_MAX_AGE else None
+        if age <= PUBLISHED_PRICE_MAX_AGE:
+            return price
+        # Forgotten for good: after a sleep only time.time() shows the age, and a later correction of it would make the
+        # price look young by both clocks again.
+        del self._last_known_prices[(connector_name, pair)]
+        return None
 
     def _get_fallback_prices(self, connector_name, trading_pairs):
         """Get fallback prices using cached values, only setting to 0 if there is none the connector may use."""
