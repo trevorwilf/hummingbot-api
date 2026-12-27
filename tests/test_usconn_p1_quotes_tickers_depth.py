@@ -18,9 +18,16 @@ from routers import market_data
 from services.accounts_service import AccountsService
 from services.market_data_service import MarketDataService
 from services.polled_connectors import BEST_PRICES_ONLY, ORDERS_ONLY_FROM_BOTS
-from services.ticker_sources import TickerUnsupportedError, fetch_tickers
+from services.ticker_sources import TickerFetchError, TickerUnsupportedError, fetch_tickers
 
 PAIR = "BTC-USD"
+NOW = 1613580712.0  # what the ticker code takes for the present: shortly after the documented example was published
+
+
+@pytest.fixture(autouse=True)
+def the_clock_of_the_ticker_code(monkeypatch):
+    monkeypatch.setattr("services.ticker_sources.time", SimpleNamespace(time=lambda: NOW))
+
 
 # DOCUMENTATION EXAMPLE: the answer printed on the official page of public/get-tickers, read on 2026-12-26.
 DOCUMENTED_TICKERS = {
@@ -47,9 +54,14 @@ DOCUMENTED_TICKERS = {
 }
 
 
+def published(seconds_ago):
+    return str(int((NOW - seconds_ago) * 1000))
+
+
 def spot_tickers(*rows):
-    """A made-up answer in the documented form."""
-    return {"id": "-1", "method": "public/get-tickers", "code": "0", "result": {"data": list(rows)}}
+    """A made-up answer in the documented form. A row that names no publication time was published one second ago."""
+    data = [{"t": published(1), **row} for row in rows]
+    return {"id": "-1", "method": "public/get-tickers", "code": "0", "result": {"data": data}}
 
 
 def order_book(bids, asks):
@@ -194,12 +206,32 @@ async def test_the_ticker_question_is_refused_with_its_reason_and_without_a_requ
     assert connector.api_calls == []
 
 
+@pytest.mark.parametrize("engine_has_it", [True, False])
 @pytest.mark.parametrize("connector_name", ["robinhood", "webull"])
-def test_the_ticker_route_answers_400_with_the_reason(connector_name):
-    client = client_for(market_data_service_for(**{connector_name: FakeConnector()}))
-    response = client.get("/market-data/tickers", params={"connectors": connector_name})
+def test_the_ticker_route_answers_400_with_the_reason(connector_name, engine_has_it):
+    """Also with an engine that is older than the connectors, where the name is not on the list of the engine."""
+    service = market_data_service_for(**({connector_name: FakeConnector()} if engine_has_it else {}))
+    response = client_for(service).get("/market-data/tickers", params={"connectors": connector_name})
     assert response.status_code == 400
-    assert "needs a signed request for its prices" in response.json()["detail"]
+    assert f"'{connector_name}' needs a signed request for its prices" in response.json()["detail"]
+    assert service.connector_service.handed_out == []  # no keyless connector is made for a question it cannot answer
+
+
+def test_the_ticker_route_still_answers_404_for_a_name_nobody_knows():
+    client = client_for(market_data_service_for())
+    for connectors in ("not_an_exchange", "robinhood,not_an_exchange"):
+        response = client.get("/market-data/tickers", params={"connectors": connectors})
+        assert response.status_code == 404
+        assert "not_an_exchange" in response.json()["detail"] and "robinhood" not in response.json()["detail"]
+
+
+def test_a_refused_ticker_question_does_not_take_the_other_exchanges_along():
+    crypto_com = FakeConnector(symbol_map={"BTC_USD": PAIR}, tickers=spot_tickers({"i": "BTC_USD", "a": "60000"}))
+    client = client_for(market_data_service_for(crypto_com=crypto_com))
+    response = client.get("/market-data/tickers", params={"connectors": "webull,crypto_com"})
+    assert response.status_code == 200
+    assert response.json()["counts"] == {"crypto_com": 1}
+    assert list(response.json()["errors"]) == ["webull"]
 
 
 @pytest.mark.asyncio
@@ -212,6 +244,7 @@ async def test_crypto_com_reads_the_documentation_example():
     assert list(tickers) == [PAIR]
     assert tickers[PAIR].price == Decimal("51175")  # the middle of b and k, not the last trade a
     assert tickers[PAIR].base_volume is None and tickers[PAIR].quote_volume is None
+    assert tickers[PAIR].timestamp == 1613580710.768  # when it was published (t), not when it was collected
     assert connector.api_calls == ["symbol map", {"path_url": "public/get-tickers", "is_auth_required": False}]
 
 
@@ -229,20 +262,125 @@ async def test_crypto_com_without_a_bid_uses_the_last_trade_and_drops_what_has_n
     assert {pair: ticker.price for pair, ticker in tickers.items()} == {PAIR: Decimal("59000.5")}
 
 
+@pytest.mark.asyncio
+async def test_crypto_com_reads_every_row_also_behind_one_it_does_not_know():
+    """The code is a number here, as the schema of the documentation has it; its example prints a text."""
+    answer = spot_tickers(
+        {"i": "BTCUSD-PERP", "b": "1", "k": "3", "a": "2"},
+        {"i": "BTC_USD", "b": "59990", "k": "60010", "a": "1"},
+        {"i": "ETH_USD", "b": "2990", "k": "3010", "a": "1"},
+        {"i": "SOL_USD", "b": "149", "k": "151", "a": "1"},
+    )
+    connector = FakeConnector(
+        symbol_map={"BTC_USD": PAIR, "ETH_USD": "ETH-USD", "SOL_USD": "SOL-USD"}, tickers={**answer, "code": 0})
+
+    tickers = await fetch_tickers(connector, "crypto_com", raise_on_error=True)
+
+    assert {pair: ticker.price for pair, ticker in tickers.items()} == {
+        PAIR: Decimal("60000"), "ETH-USD": Decimal("3000"), "SOL-USD": Decimal("150")}
+
+
+GOOD_ROW = {"i": "BTC_USD", "b": "59990", "k": "60010", "a": "1"}
+
+
+@pytest.mark.parametrize("answer", [
+    {**spot_tickers(GOOD_ROW), "code": "10001"},
+    {"id": "-1", "method": "public/get-tickers", "code": 42901, "message": "made up"},
+    {"code": "0"},
+    {"code": "0", "result": None},
+    {"code": "0", "result": {"data": None}},
+    {"code": "0", "result": {"data": {"BTC_USD": GOOD_ROW}}},
+    {"code": "0", "result": {"data": ["BTC_USD"]}},
+    {"code": "0", "result": {"data": []}},
+    {"result": spot_tickers(GOOD_ROW)["result"]},
+    [GOOD_ROW],
+    None,
+])
+def test_a_crypto_com_answer_that_is_no_success_leaves_the_last_prices_alone(answer):
+    connector = FakeConnector(symbol_map={"BTC_USD": PAIR}, tickers=spot_tickers(GOOD_ROW))
+    service = market_data_service_for(crypto_com=connector)
+    client = client_for(service)
+    assert client.get("/market-data/tickers", params={"connectors": "crypto_com"}).status_code == 200
+    service._ticker_updated_at["crypto_com"] = 1.0  # a time the refresh below could not produce
+
+    connector.tickers = answer
+    response = client.get("/market-data/tickers", params={"connectors": "crypto_com", "refresh": True})
+
+    assert response.status_code == 502
+    assert "'crypto_com': the ticker answer has code" in response.json()["detail"]
+    assert service.get_tickers()["crypto_com"][PAIR].price == Decimal("60000")
+    assert service.ticker_updated_at("crypto_com") == 1.0
+
+
+@pytest.mark.parametrize("time_of_the_row, is_used", [
+    (published(59), True),
+    (published(61), False),
+    (published(-59), True),  # a clock that is a little off
+    (published(-61), False),
+    (None, False),
+    ("NaN", False),
+    ("yesterday", False),
+])
+@pytest.mark.asyncio
+async def test_crypto_com_uses_a_price_only_with_a_recent_publication_time(time_of_the_row, is_used):
+    connector = FakeConnector(
+        symbol_map={"BTC_USD": PAIR, "ETH_USD": "ETH-USD"},
+        tickers=spot_tickers({**GOOD_ROW, "t": time_of_the_row}, {"i": "ETH_USD", "b": "2990", "k": "3010", "a": "1"}),
+    )
+    tickers = await fetch_tickers(connector, "crypto_com", raise_on_error=True)
+    assert set(tickers) == ({PAIR, "ETH-USD"} if is_used else {"ETH-USD"})
+    assert all(ticker.timestamp <= NOW for ticker in tickers.values())
+
+
+@pytest.mark.asyncio
+async def test_an_answer_with_old_prices_only_is_an_error_that_says_so():
+    connector = FakeConnector(symbol_map={"BTC_USD": PAIR}, tickers=spot_tickers({**GOOD_ROW, "t": published(3600)}))
+    with pytest.raises(TickerFetchError, match="the answer is old, or the clock of this machine is off"):
+        await fetch_tickers(connector, "crypto_com", raise_on_error=True)
+
+
+@pytest.mark.asyncio
+async def test_a_holding_on_crypto_com_is_never_priced_from_an_old_ticker():
+    connector = FakeConnector(
+        balances={"BTC": Decimal("0.5"), "ETH": Decimal("2")},
+        last_prices={PAIR: 60000.0},
+        symbol_map={"BTC_USD": PAIR, "ETH_USD": "ETH-USD"},
+        tickers=spot_tickers(
+            {"i": "BTC_USD", "b": "9990", "k": "10010", "a": "1", "t": published(3600)},
+            {"i": "ETH_USD", "b": "2990", "k": "3010", "a": "1"},
+        ),
+    )
+    pool = market_data_service_for(crypto_com=connector)
+    await pool.fetch_connector_tickers("crypto_com")
+
+    holdings = await accounts_service_for(pool)._get_connector_tokens_info(connector, "crypto_com")
+
+    assert {h["token"]: h["price"] for h in holdings} == {"BTC": 60000.0, "ETH": 3000.0}
+    assert connector.asked_pairs == [PAIR]  # the connector is asked for the price the tickers no longer have
+
+
 # ==================== Order book depth ====================
 
 DEPTH_QUESTIONS = {
     "/market-data/order-book": {"depth": 5},
-    "/market-data/order-book/price-for-volume": {"is_buy": True, "volume": 3},
-    "/market-data/order-book/volume-for-price": {"is_buy": True, "price": 102},
-    "/market-data/order-book/price-for-quote-volume": {"is_buy": True, "quote_volume": 300},
-    "/market-data/order-book/quote-volume-for-price": {"is_buy": True, "price": 102},
-    "/market-data/order-book/vwap-for-volume": {"is_buy": True, "volume": 7},
+    "/market-data/order-book/price-for-volume": {"volume": 3},
+    "/market-data/order-book/volume-for-price": {"price": 102},
+    "/market-data/order-book/price-for-quote-volume": {"quote_volume": 300},
+    "/market-data/order-book/quote-volume-for-price": {"price": 102},
+    "/market-data/order-book/vwap-for-volume": {"volume": 7},
 }
 
+# Each question for buying and for selling; the plain book has no side.
+QUESTIONS_AND_SIDES = [
+    (path, is_buy) for path in DEPTH_QUESTIONS
+    for is_buy in ((None,) if path == "/market-data/order-book" else (True, False))
+]
 
-def ask_depth(client, path, connector_name):
-    return client.post(path, json={"connector_name": connector_name, "trading_pair": PAIR, **DEPTH_QUESTIONS[path]})
+
+def ask_depth(client, path, connector_name, is_buy):
+    side = {} if is_buy is None else {"is_buy": is_buy}
+    question = {"connector_name": connector_name, "trading_pair": PAIR, **side, **DEPTH_QUESTIONS[path]}
+    return client.post(path, json=question)
 
 
 def test_the_questions_below_are_all_there_are():
@@ -253,12 +391,12 @@ def test_the_questions_below_are_all_there_are():
 
 
 @pytest.mark.parametrize("connector_name", ["robinhood", "webull"])
-@pytest.mark.parametrize("path", DEPTH_QUESTIONS)
-def test_a_depth_question_is_refused_where_there_are_best_prices_only(path, connector_name):
+@pytest.mark.parametrize("path, is_buy", QUESTIONS_AND_SIDES)
+def test_a_depth_question_is_refused_where_there_are_best_prices_only(path, is_buy, connector_name):
     """The connector has a book, so without the refusal the placeholder amount would be the answer."""
     service = market_data_service_for(**{connector_name: FakeConnector(book=best_prices_book())})
 
-    response = ask_depth(client_for(service), path, connector_name)
+    response = ask_depth(client_for(service), path, connector_name, is_buy)
 
     assert response.status_code == 400
     assert f"'{connector_name}' gives best prices only" in response.json()["detail"]
@@ -266,18 +404,20 @@ def test_a_depth_question_is_refused_where_there_are_best_prices_only(path, conn
 
 
 @pytest.mark.parametrize("connector_name", ["kraken", "crypto_com"])
-@pytest.mark.parametrize("path, expected", [
-    ("/market-data/order-book", {
+@pytest.mark.parametrize("path, is_buy, expected", [
+    ("/market-data/order-book", None, {
         "bids": [{"price": 100.0, "amount": 2.0}, {"price": 99.0, "amount": 5.0}],
         "asks": [{"price": 101.0, "amount": 2.0}, {"price": 102.0, "amount": 5.0}]}),
-    ("/market-data/order-book/price-for-volume", {"query_volume": 3.0, "result_price": 102.0}),
-    ("/market-data/order-book/volume-for-price", {"query_price": 102.0, "result_volume": 7.0}),
-    ("/market-data/order-book/vwap-for-volume", {"query_volume": 7.0, "average_price": pytest.approx(712 / 7)}),
+    ("/market-data/order-book/price-for-volume", True, {"query_volume": 3.0, "result_price": 102.0}),
+    ("/market-data/order-book/price-for-volume", False, {"query_volume": 3.0, "result_price": 99.0}),
+    ("/market-data/order-book/volume-for-price", True, {"query_price": 102.0, "result_volume": 7.0}),
+    ("/market-data/order-book/vwap-for-volume", True, {"query_volume": 7.0, "average_price": pytest.approx(712 / 7)}),
+    ("/market-data/order-book/vwap-for-volume", False, {"query_volume": 7.0, "average_price": pytest.approx(695 / 7)}),
 ])
-def test_a_depth_question_works_as_before_where_there_is_depth(path, expected, connector_name):
+def test_a_depth_question_works_as_before_where_there_is_depth(path, is_buy, expected, connector_name):
     service = market_data_service_for(**{connector_name: FakeConnector(book=deep_book())})
 
-    response = ask_depth(client_for(service), path, connector_name)
+    response = ask_depth(client_for(service), path, connector_name, is_buy)
 
     assert response.status_code == 200, response.text
     body = response.json()

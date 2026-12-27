@@ -20,7 +20,13 @@ from hummingbot.data_feed.candles_feed.candles_factory import CandlesFactory, Un
 from hummingbot.data_feed.candles_feed.data_types import CandlesConfig
 
 from services.polled_connectors import BEST_PRICES_ONLY
-from services.ticker_sources import Ticker, TickerFetchError, TickerUnsupportedError, fetch_tickers
+from services.ticker_sources import (
+    UNSUPPORTED_TICKER_CONNECTORS,
+    Ticker,
+    TickerFetchError,
+    TickerUnsupportedError,
+    fetch_tickers,
+)
 from services.unified_connector_service import UnknownConnectorError
 from utils.rate_finder import find_rate
 
@@ -730,6 +736,11 @@ class MarketDataService:
             TickerUnsupportedError: the connector cannot serve public tickers without credentials
             TickerFetchError: the fetch or parse failed
         """
+        # Asked before the engine's list of connectors: an engine without these two would answer "not found" and hide
+        # the reason, and an engine with them would make a keyless connector that can never answer.
+        if connector_name in BEST_PRICES_ONLY:
+            raise TickerUnsupportedError(f"'{connector_name}' {UNSUPPORTED_TICKER_CONNECTORS[connector_name]}")
+
         if not self._connector_service.is_known_connector(connector_name):
             raise UnknownConnectorError(f"Connector {connector_name} not found")
 
@@ -795,7 +806,10 @@ class MarketDataService:
             UnknownConnectorError: if any requested name is not a known connector. Unlike a
                 fetch failure this is a caller mistake, so it fails fast before any request.
         """
-        unknown = [n for n in connector_names if not self._connector_service.is_known_connector(n)]
+        unknown = [
+            n for n in connector_names
+            if n not in BEST_PRICES_ONLY and not self._connector_service.is_known_connector(n)
+        ]
         if unknown:
             raise UnknownConnectorError(f"Connectors not found: {', '.join(sorted(unknown))}")
 

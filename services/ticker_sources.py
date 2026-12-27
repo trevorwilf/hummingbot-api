@@ -43,6 +43,10 @@ _SYMBOL_MAP_TIMEOUT = 15.0
 # many pairs the generic fallback refuses rather than firing hundreds of requests.
 _MAX_LAST_TRADED_PAIRS = 30
 
+# A row that carries its own publication time (TickerSpec.published) is used only while that time is this close to now,
+# in seconds. The same as the default age after which a cached ticker is fetched again.
+_PUBLISHED_PRICE_MAX_AGE = 60.0
+
 
 class TickerFetchError(RuntimeError):
     """Ticker retrieval failed for a connector (network, parse, or empty symbol map)."""
@@ -165,6 +169,22 @@ def _rows_at(*keys: str) -> Callable[[Any], List[Dict[str, Any]]]:
     return shaper
 
 
+def _rows_crypto_com(payload: Any) -> List[Dict[str, Any]]:
+    """The rows live at ``result.data``, and only an answer with code 0 has them.
+
+    An error can arrive with HTTP 200. Read as an answer without markets it would replace the last good prices and
+    count as a successful refresh, so everything but a success with rows raises.
+    """
+    code = _get(payload, ("code",))
+    rows = _rows_list(_get(payload, ("result", "data")))
+    if str(code) != "0" or not rows:
+        raise TickerFetchError(
+            f"'crypto_com': the ticker answer has code {code!r} and {len(rows)} rows, "
+            f"expected code 0 and at least one row"
+        )
+    return rows
+
+
 def _rows_keyed_dict(*keys: str, key_field: str = "_key") -> Callable[[Any], List[Dict[str, Any]]]:
     """The rows are a symbol-keyed dict-of-dicts; the key is injected as ``key_field``."""
 
@@ -207,6 +227,7 @@ class TickerSpec:
     last: FieldPath = None
     base_volume: FieldPath = None  # 24h volume denominated in the BASE asset
     quote_volume: FieldPath = None  # 24h volume denominated in the QUOTE asset
+    published: FieldPath = None  # publication time in ms; when set, a row without a recent one is not used
 
 
 def _bybit_perpetual_path() -> Dict[str, str]:
@@ -299,10 +320,12 @@ TICKER_SPECS: Dict[str, TickerSpec] = {
         base_volume=("v", 1),
     ),
     # Built from the documentation only, never checked against a real answer. Both volumes stay empty for that reason:
-    # the units of `v` and `vv` are unproven, and a wrong one would decide which exchange prices a pair.
+    # the units of `v` and `vv` are unproven, and a wrong one would decide which exchange prices a pair. Whether `t`
+    # moves on in a quiet market is unproven too; if not, that market has no ticker and its connector prices a holding.
     "crypto_com": TickerSpec(
-        path="public/get-tickers", rows=_rows_at("result", "data"),
+        path="public/get-tickers", rows=_rows_crypto_com,
         symbol="i", bid="b", ask="k", last="a",
+        published="t",
     ),
 }
 
@@ -335,6 +358,12 @@ def _canonical(connector_name: str) -> str:
 
 # ==================== Normalization ====================
 
+def _published_at(row: Dict[str, Any], path: FieldPath) -> Optional[float]:
+    """Publication time of a row in seconds, from the milliseconds it reports. None if there is none to read."""
+    milliseconds = _to_decimal(_get(row, path))
+    return None if milliseconds is None else float(milliseconds) / 1000
+
+
 def _normalize(
     symbol_map: Mapping[str, str],
     rows: Iterable[Dict[str, Any]],
@@ -344,6 +373,7 @@ def _normalize(
     ],
     connector_name: str,
     timestamp: Optional[float] = None,
+    published: FieldPath = None,
 ) -> Dict[str, Ticker]:
     """
     Map raw rows to ``{hb_pair -> Ticker}``.
@@ -355,6 +385,10 @@ def _normalize(
     ``timestamp`` overrides the collection time, for rows served from a slower-refreshing
     snapshot; it defaults to now.
 
+    ``published`` names the field with a row's own publication time. The ticker then carries that
+    time instead of the collection time, and a row whose time is missing or further than
+    _PUBLISHED_PRICE_MAX_AGE from now is skipped: its price may be old.
+
     Raises TickerFetchError when rows were present but none matched the symbol map, which is
     what a payload/symbol-map key mismatch looks like. Silently returning {} there would show
     up as an empty 200 with no clue as to why.
@@ -363,6 +397,7 @@ def _normalize(
     out: Dict[str, Ticker] = {}
     seen = 0
     unmapped = 0
+    outdated = 0
     sample_unmapped: List[str] = []
 
     for row in rows:
@@ -377,6 +412,14 @@ def _normalize(
                 if len(sample_unmapped) < 3:
                     sample_unmapped.append(str(raw_symbol))
                 continue
+            row_time = now
+            if published is not None:
+                row_time = _published_at(row, published)
+                # Written as "not within" so that a time that is not a number is skipped too.
+                if row_time is None or not abs(now - row_time) <= _PUBLISHED_PRICE_MAX_AGE:
+                    outdated += 1
+                    continue
+                row_time = min(row_time, now)
             if base_volume is not None and base_volume < 0:
                 base_volume = None
             if quote_volume is not None and quote_volume < 0:
@@ -385,9 +428,16 @@ def _normalize(
             logger.debug(f"[{connector_name}] skipping ticker row {row!r}: {e}")
             continue
         out[pair] = Ticker(
-            price=price, base_volume=base_volume, quote_volume=quote_volume, timestamp=now
+            price=price, base_volume=base_volume, quote_volume=quote_volume, timestamp=row_time
         )
 
+    if outdated and not out:
+        raise TickerFetchError(
+            f"'{connector_name}': no recent price in {seen} ticker rows. {outdated} rows were not published within "
+            f"{_PUBLISHED_PRICE_MAX_AGE:.0f} seconds of now: the answer is old, or the clock of this machine is off"
+        )
+    if outdated:
+        logger.info(f"[{connector_name}] tickers: skipped {outdated}/{seen} rows without a recent publication time")
     if seen and not out:
         raise TickerFetchError(
             f"'{connector_name}': none of {seen} ticker rows matched the symbol map "
@@ -715,7 +765,7 @@ async def _fetch(connector, connector_name: str) -> Dict[str, Ticker]:
     spec = TICKER_SPECS.get(name)
     if spec is not None:
         rows = await _request(connector, spec)
-        return _normalize(symbol_map, rows, _spec_extract(spec), connector_name)
+        return _normalize(symbol_map, rows, _spec_extract(spec), connector_name, published=spec.published)
 
     return await _generic(connector, connector_name, symbol_map)
 
