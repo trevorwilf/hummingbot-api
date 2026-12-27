@@ -47,7 +47,8 @@ _MAX_LAST_TRADED_PAIRS = 30
 # now, in seconds: when it is collected, and at every later use of the cached ticker. The same age after which the
 # connectors for the US exchanges call a price gone. It is shorter than the collection interval on purpose: between two
 # collections the price is then unknown here, and whoever needs it asks the connector, instead of getting an old one.
-_PUBLISHED_PRICE_MAX_AGE = 15.0
+# AccountsService holds the last prices it keeps for the connectors of ORDERS_ONLY_FROM_BOTS to the same limit.
+PUBLISHED_PRICE_MAX_AGE = 15.0
 
 
 class TickerFetchError(RuntimeError):
@@ -400,7 +401,7 @@ def _normalize(
 
     ``published`` names the field with a row's own publication time. The ticker then carries that
     time instead of the collection time, and a row whose time is missing or further than
-    _PUBLISHED_PRICE_MAX_AGE from now is skipped: its price may be old. The ticker takes that limit
+    PUBLISHED_PRICE_MAX_AGE from now is skipped: its price may be old. The ticker takes that limit
     with it as ``max_age``, because it can also become old while it is cached.
 
     Raises TickerFetchError when rows were present but none matched the symbol map, which is
@@ -430,7 +431,7 @@ def _normalize(
             if published is not None:
                 row_time = _published_at(row, published)
                 # Written as "not within" so that a time that is not a number is skipped too.
-                if row_time is None or not abs(now - row_time) <= _PUBLISHED_PRICE_MAX_AGE:
+                if row_time is None or not abs(now - row_time) <= PUBLISHED_PRICE_MAX_AGE:
                     outdated += 1
                     continue
                 row_time = min(row_time, now)
@@ -443,13 +444,13 @@ def _normalize(
             continue
         out[pair] = Ticker(
             price=price, base_volume=base_volume, quote_volume=quote_volume, timestamp=row_time,
-            max_age=None if published is None else _PUBLISHED_PRICE_MAX_AGE,
+            max_age=None if published is None else PUBLISHED_PRICE_MAX_AGE,
         )
 
     if outdated and not out:
         raise TickerFetchError(
             f"'{connector_name}': no recent price in {seen} ticker rows. {outdated} rows were not published within "
-            f"{_PUBLISHED_PRICE_MAX_AGE:.0f} seconds of now: the answer is old, or the clock of this machine is off"
+            f"{PUBLISHED_PRICE_MAX_AGE:.0f} seconds of now: the answer is old, or the clock of this machine is off"
         )
     if outdated:
         logger.info(f"[{connector_name}] tickers: skipped {outdated}/{seen} rows without a recent publication time")

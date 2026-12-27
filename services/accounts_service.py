@@ -16,8 +16,9 @@ from services.gateway_client import GatewayClient
 from services.gateway_transaction_poller import GatewayTransactionPoller
 from services.gateway_wallet_service import GatewayWalletService, balance_entry
 from services.perpetual_trading_service import PerpetualTradingService
-from services.polled_connectors import refuse_order_of_the_api
+from services.polled_connectors import ORDERS_ONLY_FROM_BOTS, refuse_order_of_the_api
 from services.portfolio_analytics_service import PortfolioAnalyticsService
+from services.ticker_sources import PUBLISHED_PRICE_MAX_AGE
 from utils.file_system import fs_util
 from utils.gateway_certs import build_client_ssl_context
 
@@ -108,7 +109,8 @@ class AccountsService:
         self._order_status_polling_task: Optional[asyncio.Task] = None
         self._last_idempotency_prune_at: float = 0.0
 
-        # Cache for storing last successful prices by trading pair (per-instance)
+        # Cache for storing last successful prices by trading pair (per-instance). A connector of
+        # ORDERS_ONLY_FROM_BOTS has its own entries in it: (connector name, trading pair) -> (price, time it was read)
         self._last_known_prices = {}
 
         # Database setup for account states and orders (shared manager injected from main.py;
@@ -580,7 +582,7 @@ class AccountsService:
 
         # Batch-fetch only the missing prices from the exchange
         if missing_pairs:
-            fallback_prices = await self._safe_get_last_traded_prices(connector, missing_pairs)
+            fallback_prices = await self._safe_get_last_traded_prices(connector, connector_name, missing_pairs)
             for pair_idx, info_idx in enumerate(missing_indices):
                 market = missing_pairs[pair_idx]
                 price = Decimal(str(fallback_prices.get(market, 0)))
@@ -589,12 +591,18 @@ class AccountsService:
 
         return tokens_info
 
-    async def _safe_get_last_traded_prices(self, connector, trading_pairs, timeout=10):
+    async def _safe_get_last_traded_prices(self, connector, connector_name, trading_pairs, timeout=10):
         """Safely get last traded prices with timeout and error handling.
         Fetches each pair individually via gather so one bad pair doesn't kill the rest."""
+        keeps_own_prices = connector_name in ORDERS_ONLY_FROM_BOTS
 
         async def _fetch_single(pair):
-            return pair, await connector._get_last_traded_price(trading_pair=pair)
+            price = await connector._get_last_traded_price(trading_pair=pair)
+            # Kept here and not below: its age counts from its own answer, not from that of the slowest pair, and it is
+            # there for the fallback when another pair runs into the timeout.
+            if keeps_own_prices and price and price > 0:
+                self._last_known_prices[(connector_name, pair)] = (price, time.time())
+            return pair, price
 
         try:
             results = await asyncio.wait_for(
@@ -603,7 +611,7 @@ class AccountsService:
             )
         except asyncio.TimeoutError:
             logger.error(f"Timeout getting last traded prices for trading pairs {trading_pairs}")
-            return self._get_fallback_prices(trading_pairs)
+            return self._get_fallback_prices(connector_name, trading_pairs)
 
         last_traded = {}
         for result in results:
@@ -611,23 +619,36 @@ class AccountsService:
                 logger.warning(f"Failed to get price for a pair: {result}")
                 continue
             pair, price = result
-            if price and price > 0:
+            if not keeps_own_prices and price and price > 0:
                 self._last_known_prices[pair] = price
             last_traded[pair] = price
 
         # Fill in fallbacks for any pairs that failed
         missing_pairs = [pair for pair in trading_pairs if pair not in last_traded]
-        last_traded.update(self._get_fallback_prices(missing_pairs))
+        last_traded.update(self._get_fallback_prices(connector_name, missing_pairs))
 
         return last_traded
 
-    def _get_fallback_prices(self, trading_pairs):
-        """Get fallback prices using cached values, only setting to 0 if no previous price exists."""
+    def _last_known_price(self, connector_name, pair):
+        """The cached price this connector may fall back to, None if there is none.
+
+        A connector of ORDERS_ONLY_FROM_BOTS uses only a price it gave itself, and only while that is not older than
+        a published price may be. All other connectors share one price per pair, whatever its age.
+        """
+        if connector_name not in ORDERS_ONLY_FROM_BOTS:
+            return self._last_known_prices.get(pair)
+        price, read_at = self._last_known_prices.get((connector_name, pair), (None, 0.0))
+        # Both directions: a clock that was set back must not make an old price young again.
+        return price if abs(time.time() - read_at) <= PUBLISHED_PRICE_MAX_AGE else None
+
+    def _get_fallback_prices(self, connector_name, trading_pairs):
+        """Get fallback prices using cached values, only setting to 0 if there is none the connector may use."""
         fallback_prices = {}
         for pair in trading_pairs:
-            if pair in self._last_known_prices:
-                fallback_prices[pair] = self._last_known_prices[pair]
-                logger.info(f"Using cached price {self._last_known_prices[pair]} for {pair}")
+            price = self._last_known_price(connector_name, pair)
+            if price is not None:
+                fallback_prices[pair] = price
+                logger.info(f"Using cached price {price} for {pair}")
             else:
                 fallback_prices[pair] = Decimal("0")
                 logger.warning(f"No cached price available for {pair}, using 0")

@@ -13,6 +13,7 @@ from hummingbot.data_feed.candles_feed.data_types import CandlesConfig
 
 from config import settings
 from services.market_data_service import MarketDataService
+from services.polled_connectors import BEST_PRICES_ONLY
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +60,12 @@ class WebSocketManager:
             return
         if not connector or not trading_pair:
             await self._send_error(websocket, "connector and trading_pair are required")
+            return
+        # The book of such a connector holds a placeholder amount, which must not be shown as market depth. str() because
+        # a client can send anything as a name; what is none is answered below, like for every other connector.
+        if sub_type == "order_book" and str(connector) in BEST_PRICES_ONLY:
+            await self._send_error(
+                websocket, f"The exchange '{connector}' gives best prices only. It shows no order book depth to send.")
             return
 
         if sub_type == "candles":
