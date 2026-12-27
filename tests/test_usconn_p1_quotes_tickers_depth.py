@@ -18,15 +18,26 @@ from routers import market_data
 from services.accounts_service import AccountsService
 from services.market_data_service import MarketDataService
 from services.polled_connectors import BEST_PRICES_ONLY, ORDERS_ONLY_FROM_BOTS
-from services.ticker_sources import TickerFetchError, TickerUnsupportedError, fetch_tickers
+from services.ticker_sources import Ticker, TickerFetchError, TickerUnsupportedError, fetch_tickers
 
 PAIR = "BTC-USD"
-NOW = 1613580712.0  # what the ticker code takes for the present: shortly after the documented example was published
+NOW = 1613580712.0  # where the clock below starts: shortly after the documented example was published
+
+
+class Clock:
+    now = NOW
+
+    def time(self):
+        return self.now
 
 
 @pytest.fixture(autouse=True)
-def the_clock_of_the_ticker_code(monkeypatch):
-    monkeypatch.setattr("services.ticker_sources.time", SimpleNamespace(time=lambda: NOW))
+def clock(monkeypatch):
+    """The present, for the code that reads tickers and for the code that keeps and uses them."""
+    clock = Clock()
+    monkeypatch.setattr("services.ticker_sources.time", clock)
+    monkeypatch.setattr("services.market_data_service.time", clock)
+    return clock
 
 
 # DOCUMENTATION EXAMPLE: the answer printed on the official page of public/get-tickers, read on 2026-12-26.
@@ -118,9 +129,16 @@ class FakeConnector:
 
 
 class FakeConnectorService:
+    """Every connector it has belongs to an account, so the background collection asks all of them."""
+
+    _data_connectors = {}
+
     def __init__(self, **connectors):
         self.connectors = connectors
         self.handed_out = []
+
+    def get_all_trading_connectors(self):
+        return {"master_account": self.connectors}
 
     def is_known_connector(self, connector_name):
         return connector_name in self.connectors
@@ -313,10 +331,10 @@ def test_a_crypto_com_answer_that_is_no_success_leaves_the_last_prices_alone(ans
 
 
 @pytest.mark.parametrize("time_of_the_row, is_used", [
-    (published(59), True),
-    (published(61), False),
-    (published(-59), True),  # a clock that is a little off
-    (published(-61), False),
+    (published(15), True),
+    (published(16), False),
+    (published(-15), True),  # a clock that is a little off
+    (published(-16), False),
     (None, False),
     ("NaN", False),
     ("yesterday", False),
@@ -357,6 +375,59 @@ async def test_a_holding_on_crypto_com_is_never_priced_from_an_old_ticker():
 
     assert {h["token"]: h["price"] for h in holdings} == {"BTC": 60000.0, "ETH": 3000.0}
     assert connector.asked_pairs == [PAIR]  # the connector is asked for the price the tickers no longer have
+
+
+@pytest.mark.parametrize("answer, seconds", [
+    (None, 3600),  # nothing that can be read
+    (spot_tickers(GOOD_ROW), 3600),  # the same answer again, by then an hour old
+    (None, -3600),  # the clock of this machine was set back in the meantime
+])
+@pytest.mark.asyncio
+async def test_no_price_of_crypto_com_outlives_an_outage(clock, answer, seconds):
+    connector = FakeConnector(
+        balances={"BTC": Decimal("0.5")},
+        last_prices={PAIR: 50000.0},
+        symbol_map={"BTC_USD": PAIR},
+        tickers=spot_tickers(GOOD_ROW),
+    )
+    pool = market_data_service_for(crypto_com=connector)
+    await pool._collect_all_tickers()
+    assert pool.get_rate_for_connector("crypto_com", "BTC", "USD") == Decimal("60000")
+    assert pool.get_pair_rate(PAIR) == Decimal("60000")
+
+    clock.now += seconds
+    connector.tickers = answer
+    await pool._collect_all_tickers()
+
+    assert pool.get_rate_for_connector("crypto_com", "BTC", "USD") is None
+    assert pool.get_pair_rate(PAIR) is None
+    assert pool.prices == {}
+    holdings = await accounts_service_for(pool)._get_connector_tokens_info(connector, "crypto_com")
+    assert [(h["token"], h["price"], h["value"]) for h in holdings] == [("BTC", 50000.0, 25000.0)]
+    # The last answer can still be looked at, with the time it is from.
+    assert pool.get_tickers()["crypto_com"][PAIR].timestamp == NOW - 1
+    assert pool.ticker_updated_at("crypto_com") == NOW
+
+
+@pytest.mark.asyncio
+async def test_a_price_of_crypto_com_leaves_the_pool_at_its_age_without_waiting_for_a_collection(clock):
+    connector = FakeConnector(symbol_map={"BTC_USD": PAIR}, tickers=spot_tickers(GOOD_ROW))
+    pool = market_data_service_for(crypto_com=connector)
+    pool._tickers["kraken"] = {PAIR: Ticker(price=Decimal("50000"), timestamp=NOW - 5)}
+    await pool.fetch_connector_tickers("crypto_com")
+
+    clock.now = NOW + 14  # published 15 seconds ago
+    assert pool.get_pair_rate(PAIR) == Decimal("60000")
+    assert pool.get_rate_for_connector("crypto_com", "BTC", "USD") == Decimal("60000")
+
+    clock.now = NOW + 15
+    assert pool.get_rate_for_connector("crypto_com", "BTC", "USD") is None
+    assert pool.get_pair_rate(PAIR) == Decimal("50000")  # the other exchange that has the pair takes over
+    assert pool.prices == {PAIR: Decimal("50000")}
+
+    clock.now = NOW + 3600  # a ticker without a publication time of its own is kept as before
+    assert pool.get_rate_for_connector("kraken", "BTC", "USD") == Decimal("50000")
+    assert pool.get_pair_rate(PAIR) == Decimal("50000")
 
 
 # ==================== Order book depth ====================

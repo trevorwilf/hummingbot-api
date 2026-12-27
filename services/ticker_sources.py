@@ -43,9 +43,11 @@ _SYMBOL_MAP_TIMEOUT = 15.0
 # many pairs the generic fallback refuses rather than firing hundreds of requests.
 _MAX_LAST_TRADED_PAIRS = 30
 
-# A row that carries its own publication time (TickerSpec.published) is used only while that time is this close to now,
-# in seconds. The same as the default age after which a cached ticker is fetched again.
-_PUBLISHED_PRICE_MAX_AGE = 60.0
+# A price that carries its own publication time (TickerSpec.published) is used only while that time is this close to
+# now, in seconds: when it is collected, and at every later use of the cached ticker. The same age after which the
+# connectors for the US exchanges call a price gone. It is shorter than the collection interval on purpose: between two
+# collections the price is then unknown here, and whoever needs it asks the connector, instead of getting an old one.
+_PUBLISHED_PRICE_MAX_AGE = 15.0
 
 
 class TickerFetchError(RuntimeError):
@@ -57,9 +59,13 @@ class TickerUnsupportedError(TickerFetchError):
 
 
 class Ticker:
-    """A single normalized ticker: mid price plus 24h base and quote volume."""
+    """A single normalized ticker: mid price plus 24h base and quote volume.
 
-    __slots__ = ("price", "base_volume", "quote_volume", "timestamp")
+    ``max_age`` is set only where ``timestamp`` is the time the exchange published the price. Such a ticker stays
+    readable after that age, but must not price anything any more (see ``is_current``).
+    """
+
+    __slots__ = ("price", "base_volume", "quote_volume", "timestamp", "max_age")
 
     def __init__(
         self,
@@ -67,11 +73,13 @@ class Ticker:
         base_volume: Optional[Decimal] = None,
         quote_volume: Optional[Decimal] = None,
         timestamp: float = 0.0,
+        max_age: Optional[float] = None,
     ):
         self.price = price
         self.base_volume = base_volume
         self.quote_volume = quote_volume
         self.timestamp = timestamp
+        self.max_age = max_age
 
         # Whichever side the exchange omits is derived from the mid price, so that exchanges
         # reporting only one unit still expose both. Exchange-reported values are never
@@ -84,6 +92,11 @@ class Ticker:
                     self.base_volume = self.quote_volume / price
             except (InvalidOperation, DivisionByZero, ArithmeticError):
                 pass
+
+    def is_current(self, now: float) -> bool:
+        """False once the price is older than its ``max_age``. Always true for a ticker without one."""
+        # Both directions: a clock that was set back must not make an old price young again.
+        return self.max_age is None or abs(now - self.timestamp) <= self.max_age
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -387,7 +400,8 @@ def _normalize(
 
     ``published`` names the field with a row's own publication time. The ticker then carries that
     time instead of the collection time, and a row whose time is missing or further than
-    _PUBLISHED_PRICE_MAX_AGE from now is skipped: its price may be old.
+    _PUBLISHED_PRICE_MAX_AGE from now is skipped: its price may be old. The ticker takes that limit
+    with it as ``max_age``, because it can also become old while it is cached.
 
     Raises TickerFetchError when rows were present but none matched the symbol map, which is
     what a payload/symbol-map key mismatch looks like. Silently returning {} there would show
@@ -428,7 +442,8 @@ def _normalize(
             logger.debug(f"[{connector_name}] skipping ticker row {row!r}: {e}")
             continue
         out[pair] = Ticker(
-            price=price, base_volume=base_volume, quote_volume=quote_volume, timestamp=row_time
+            price=price, base_volume=base_volume, quote_volume=quote_volume, timestamp=row_time,
+            max_age=None if published is None else _PUBLISHED_PRICE_MAX_AGE,
         )
 
     if outdated and not out:

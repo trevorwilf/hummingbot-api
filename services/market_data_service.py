@@ -130,6 +130,8 @@ class MarketDataService:
         # the same way tickers do: _external_updated_at mirrors _ticker_updated_at.
         self._tickers: Dict[str, Dict[str, Ticker]] = {}
         self._prices: Dict[str, Decimal] = {}
+        # The tickers behind _prices that have a max_age. The pool is only as good as they are.
+        self._aging_tickers: List[Ticker] = []
         self._external_prices: Dict[str, Decimal] = {}
         self._external_updated_at: Dict[str, float] = {}
 
@@ -196,6 +198,7 @@ class MarketDataService:
         self._feed_configs.clear()
         self._tickers.clear()
         self._prices.clear()
+        self._aging_tickers.clear()
         self._ticker_updated_at.clear()
         self._ticker_requests.clear()
         self._ticker_locks.clear()
@@ -668,7 +671,7 @@ class MarketDataService:
         rate provider for connector trade-volume telemetry.
         """
         try:
-            return find_rate(self._prices, trading_pair)
+            return find_rate(self.prices, trading_pair)
         except Exception as e:
             logger.debug(f"Rate not available for {trading_pair}: {e}")
             return None
@@ -690,11 +693,22 @@ class MarketDataService:
 
     @property
     def prices(self) -> Dict[str, Decimal]:
-        """The merged price pool (ticker prices plus external prices)."""
+        """The merged price pool (ticker prices plus external prices).
+
+        Rebuilt first if a price in it has passed its max_age since the last rebuild, so that another
+        exchange with the pair takes over, or the price is gone.
+        """
+        now = time.time()
+        if any(not ticker.is_current(now) for ticker in self._aging_tickers):
+            self._rebuild_price_pool()
         return self._prices
 
     def get_tickers(self) -> Dict[str, Dict[str, Ticker]]:
-        """Get the collected ticker pool, as ``{connector: {trading_pair: Ticker}}``."""
+        """Get the collected ticker pool, as ``{connector: {trading_pair: Ticker}}``.
+
+        For showing, not for pricing: it keeps the last answer of an exchange, each ticker with its
+        timestamp, also when the price has passed its max_age.
+        """
         return self._tickers
 
     def get_rate_for_connector(
@@ -702,7 +716,10 @@ class MarketDataService:
     ) -> Optional[Decimal]:
         """Resolve a rate using only a single connector's tickers (no cross-exchange merge)."""
         quote = quote or self._quote_token
-        connector_prices = {pair: t.price for pair, t in self._tickers.get(connector_name, {}).items()}
+        now = time.time()
+        connector_prices = {
+            pair: t.price for pair, t in self._tickers.get(connector_name, {}).items() if t.is_current(now)
+        }
         try:
             return find_rate(connector_prices, combine_to_hb_trading_pair(base=base, quote=quote))
         except Exception:
@@ -909,17 +926,21 @@ class MarketDataService:
         (more liquid market). Externally pushed prices are layered on top last, so a fresh
         one still wins over ticker data for the same pair — but an entry older than
         external_price_max_age is dropped here instead of being served stale, so the pool
-        falls back to the ticker (or to nothing) once it expires.
+        falls back to the ticker (or to nothing) once it expires. A ticker past its own max_age
+        does not take part either.
         """
+        now = time.time()
         best: Dict[str, Ticker] = {}
         for tickers in self._tickers.values():
             for pair, ticker in tickers.items():
+                if not ticker.is_current(now):
+                    continue
                 current = best.get(pair)
                 if current is None or self._is_more_liquid(ticker, current):
                     best[pair] = ticker
         merged = {pair: ticker.price for pair, ticker in best.items()}
+        self._aging_tickers = [ticker for ticker in best.values() if ticker.max_age is not None]
 
-        now = time.time()
         expired = [
             pair for pair, updated_at in self._external_updated_at.items()
             if now - updated_at > self._external_price_max_age
