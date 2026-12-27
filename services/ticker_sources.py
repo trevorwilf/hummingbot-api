@@ -298,6 +298,12 @@ TICKER_SPECS: Dict[str, TickerSpec] = {
         symbol="_key", bid=("b", 0), ask=("a", 0), last=("c", 0),
         base_volume=("v", 1),
     ),
+    # Built from the documentation only, never checked against a real answer. Both volumes stay empty for that reason:
+    # the units of `v` and `vv` are unproven, and a wrong one would decide which exchange prices a pair.
+    "crypto_com": TickerSpec(
+        path="public/get-tickers", rows=_rows_at("result", "data"),
+        symbol="i", bid="b", ask="k", last="a",
+    ),
 }
 
 # Mainnet connector variants that share another connector's spec/adapter. Testnets are
@@ -317,6 +323,8 @@ UNSUPPORTED_TICKER_CONNECTORS: Dict[str, str] = {
     "injective_v2_perpetual": "needs a running Injective data source rather than a REST ticker endpoint",
     "xrpl": "needs a running XRPL node pool rather than a REST ticker endpoint",
     "dydx_v4_perpetual": "needs a running indexer data source rather than a REST ticker endpoint",
+    "robinhood": "needs a signed request for its prices",
+    "webull": "needs a signed request for its prices",
 }
 
 

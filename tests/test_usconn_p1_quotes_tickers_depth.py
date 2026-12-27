@@ -1,0 +1,296 @@
+"""The exchanges robinhood, webull and crypto_com in this API: quote token, tickers, order book depth.
+
+Nobody has called these exchanges yet and the engine may not have their connectors, so the connectors here are fakes.
+The services, the router and the order book are the real ones. Amounts and prices are made up unless a name says
+DOCUMENTATION EXAMPLE.
+"""
+from decimal import Decimal
+from types import SimpleNamespace
+
+import pytest
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
+from hummingbot.core.data_type.order_book import OrderBook
+from hummingbot.core.data_type.order_book_row import OrderBookRow
+
+from deps import get_market_data_service
+from routers import market_data
+from services.accounts_service import AccountsService
+from services.market_data_service import MarketDataService
+from services.polled_connectors import BEST_PRICES_ONLY, ORDERS_ONLY_FROM_BOTS
+from services.ticker_sources import TickerUnsupportedError, fetch_tickers
+
+PAIR = "BTC-USD"
+
+# DOCUMENTATION EXAMPLE: the answer printed on the official page of public/get-tickers, read on 2026-12-26.
+DOCUMENTED_TICKERS = {
+    "id": "-1",
+    "method": "public/get-tickers",
+    "code": "0",
+    "result": {
+        "data": [
+            {
+                "h": "51790.00",
+                "l": "47895.50",
+                "a": "51174.500000",
+                "i": "BTCUSD-PERP",
+                "v": "879.5024",
+                "vv": "26370000.12",
+                "oi": "12345.12",
+                "c": "0.03955106",
+                "b": "51170.000000",
+                "k": "51180.000000",
+                "t": "1613580710768",
+            }
+        ]
+    },
+}
+
+
+def spot_tickers(*rows):
+    """A made-up answer in the documented form."""
+    return {"id": "-1", "method": "public/get-tickers", "code": "0", "result": {"data": list(rows)}}
+
+
+def order_book(bids, asks):
+    book = OrderBook()
+    book.apply_snapshot(
+        [OrderBookRow(price, amount, 1) for price, amount in bids],
+        [OrderBookRow(price, amount, 1) for price, amount in asks],
+        1,
+    )
+    return book
+
+
+def deep_book():
+    return order_book(bids=[(100.0, 2.0), (99.0, 5.0)], asks=[(101.0, 2.0), (102.0, 5.0)])
+
+
+def best_prices_book():
+    """What a connector with best prices only holds: one level per side, with the placeholder amount 1."""
+    return order_book(bids=[(100.0, 1.0)], asks=[(101.0, 1.0)])
+
+
+class FakeConnector:
+    """Records what it is asked. It knows the last price of the pairs it is given and of no other."""
+
+    def __init__(self, balances=None, last_prices=None, symbol_map=None, tickers=None, book=None):
+        self.balances = balances or {}
+        self.last_prices = last_prices or {}
+        self.symbol_map = symbol_map or {}
+        self.tickers = tickers
+        self.order_book_tracker = SimpleNamespace(order_books={PAIR: book} if book else {})
+        self.asked_pairs = []
+        self.api_calls = []
+
+    async def _update_balances(self):
+        pass
+
+    def get_all_balances(self):
+        return self.balances
+
+    def get_available_balance(self, token):
+        return self.balances[token]
+
+    async def _get_last_traded_price(self, trading_pair):
+        self.asked_pairs.append(trading_pair)
+        return self.last_prices[trading_pair]
+
+    async def trading_pair_symbol_map(self):
+        self.api_calls.append("symbol map")
+        return self.symbol_map
+
+    async def _api_get(self, **kwargs):
+        self.api_calls.append(kwargs)
+        return self.tickers
+
+
+class FakeConnectorService:
+    def __init__(self, **connectors):
+        self.connectors = connectors
+        self.handed_out = []
+
+    def is_known_connector(self, connector_name):
+        return connector_name in self.connectors
+
+    def get_best_connector_for_market(self, connector_name, account_name=None):
+        self.handed_out.append(connector_name)
+        return self.connectors[connector_name]
+
+
+def market_data_service_for(**connectors):
+    return MarketDataService(connector_service=FakeConnectorService(**connectors))
+
+
+def accounts_service_for(market_data_service):
+    """The real pricing of holdings, with the global quote token the API is installed with."""
+    service = AccountsService.__new__(AccountsService)
+    service._market_data_service = market_data_service
+    service.default_quote = "USDT"
+    service._last_known_prices = {}
+    return service
+
+
+def client_for(service):
+    app = FastAPI()
+    app.include_router(market_data.router)
+    app.dependency_overrides[get_market_data_service] = lambda: service
+    return TestClient(app)
+
+
+# ==================== Names ====================
+
+def test_the_two_lists_of_names():
+    assert BEST_PRICES_ONLY == {"robinhood", "webull"}
+    assert ORDERS_ONLY_FROM_BOTS == {"robinhood", "webull", "crypto_com"}
+    assert isinstance(BEST_PRICES_ONLY, frozenset) and isinstance(ORDERS_ONLY_FROM_BOTS, frozenset)
+
+
+# ==================== Quote token ====================
+
+@pytest.mark.parametrize("connector_name", ["robinhood", "webull"])
+@pytest.mark.asyncio
+async def test_a_holding_is_priced_against_usd_by_its_own_connector(connector_name):
+    """No tickers without a key, so the price comes from the trading connector. It has no pair with USDT to ask for."""
+    connector = FakeConnector(balances={"BTC": Decimal("0.5")}, last_prices={PAIR: 60000.0})
+    service = accounts_service_for(market_data_service_for(**{connector_name: connector}))
+
+    holdings = await service._get_connector_tokens_info(connector, connector_name)
+
+    assert connector.asked_pairs == [PAIR]
+    assert [(h["token"], h["units"], h["price"], h["value"]) for h in holdings] == [("BTC", 0.5, 60000.0, 30000.0)]
+
+
+@pytest.mark.asyncio
+async def test_a_holding_on_crypto_com_is_priced_against_usd_from_its_tickers():
+    connector = FakeConnector(
+        balances={"BTC": Decimal("0.5")},
+        symbol_map={"BTC_USD": PAIR},
+        tickers=spot_tickers({"i": "BTC_USD", "b": "59990", "k": "60010", "a": "1"}),
+    )
+    pool = market_data_service_for(crypto_com=connector)
+    await pool.fetch_connector_tickers("crypto_com")
+
+    holdings = await accounts_service_for(pool)._get_connector_tokens_info(connector, "crypto_com")
+
+    assert [(h["token"], h["price"], h["value"]) for h in holdings] == [("BTC", 60000.0, 30000.0)]
+    assert connector.asked_pairs == []  # the tickers had the price, no request per holding
+
+
+def test_the_quote_token_of_other_exchanges_is_unchanged():
+    service = accounts_service_for(None)
+    markets = {name: service.get_default_market("BTC", name) for name in ("kraken", "nonkyc", "mexc", "hyperliquid")}
+    assert markets == {"kraken": "BTC-USD", "nonkyc": "BTC-USDT", "mexc": "BTC-USDT", "hyperliquid": "BTC-USDC"}
+
+
+# ==================== Tickers ====================
+
+@pytest.mark.parametrize("connector_name", ["robinhood", "webull"])
+@pytest.mark.asyncio
+async def test_the_ticker_question_is_refused_with_its_reason_and_without_a_request(connector_name):
+    connector = FakeConnector(symbol_map={PAIR: PAIR}, tickers=spot_tickers())
+    with pytest.raises(TickerUnsupportedError, match=f"'{connector_name}' needs a signed request for its prices"):
+        await fetch_tickers(connector, connector_name, raise_on_error=True)
+    assert connector.api_calls == []
+
+
+@pytest.mark.parametrize("connector_name", ["robinhood", "webull"])
+def test_the_ticker_route_answers_400_with_the_reason(connector_name):
+    client = client_for(market_data_service_for(**{connector_name: FakeConnector()}))
+    response = client.get("/market-data/tickers", params={"connectors": connector_name})
+    assert response.status_code == 400
+    assert "needs a signed request for its prices" in response.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_crypto_com_reads_the_documentation_example():
+    """DOCUMENTATION EXAMPLE. The documented row is a perpetual; the symbol map here lets it through on purpose."""
+    connector = FakeConnector(symbol_map={"BTCUSD-PERP": PAIR}, tickers=DOCUMENTED_TICKERS)
+
+    tickers = await fetch_tickers(connector, "crypto_com", raise_on_error=True)
+
+    assert list(tickers) == [PAIR]
+    assert tickers[PAIR].price == Decimal("51175")  # the middle of b and k, not the last trade a
+    assert tickers[PAIR].base_volume is None and tickers[PAIR].quote_volume is None
+    assert connector.api_calls == ["symbol map", {"path_url": "public/get-tickers", "is_auth_required": False}]
+
+
+@pytest.mark.asyncio
+async def test_crypto_com_without_a_bid_uses_the_last_trade_and_drops_what_has_no_price_or_no_pair():
+    connector = FakeConnector(
+        symbol_map={"BTC_USD": PAIR, "ETH_USD": "ETH-USD"},
+        tickers=spot_tickers(
+            {"i": "BTC_USD", "b": None, "k": "60010", "a": "59000.5"},
+            {"i": "ETH_USD", "b": None, "k": None, "a": None},
+            {"i": "BTCUSD-PERP", "b": "1", "k": "3", "a": "2"},
+        ),
+    )
+    tickers = await fetch_tickers(connector, "crypto_com", raise_on_error=True)
+    assert {pair: ticker.price for pair, ticker in tickers.items()} == {PAIR: Decimal("59000.5")}
+
+
+# ==================== Order book depth ====================
+
+DEPTH_QUESTIONS = {
+    "/market-data/order-book": {"depth": 5},
+    "/market-data/order-book/price-for-volume": {"is_buy": True, "volume": 3},
+    "/market-data/order-book/volume-for-price": {"is_buy": True, "price": 102},
+    "/market-data/order-book/price-for-quote-volume": {"is_buy": True, "quote_volume": 300},
+    "/market-data/order-book/quote-volume-for-price": {"is_buy": True, "price": 102},
+    "/market-data/order-book/vwap-for-volume": {"is_buy": True, "volume": 7},
+}
+
+
+def ask_depth(client, path, connector_name):
+    return client.post(path, json={"connector_name": connector_name, "trading_pair": PAIR, **DEPTH_QUESTIONS[path]})
+
+
+def test_the_questions_below_are_all_there_are():
+    """A new route about the order book has to be put on this list, or be named here as one that reads no depth."""
+    routes = {route.path for route in market_data.router.routes if route.path.startswith("/market-data/order-book")}
+    no_depth = {"/market-data/order-book/diagnostics/{connector_name}", "/market-data/order-book/restart/{connector_name}"}
+    assert routes - no_depth == set(DEPTH_QUESTIONS)
+
+
+@pytest.mark.parametrize("connector_name", ["robinhood", "webull"])
+@pytest.mark.parametrize("path", DEPTH_QUESTIONS)
+def test_a_depth_question_is_refused_where_there_are_best_prices_only(path, connector_name):
+    """The connector has a book, so without the refusal the placeholder amount would be the answer."""
+    service = market_data_service_for(**{connector_name: FakeConnector(book=best_prices_book())})
+
+    response = ask_depth(client_for(service), path, connector_name)
+
+    assert response.status_code == 400
+    assert f"'{connector_name}' gives best prices only" in response.json()["detail"]
+    assert service.connector_service.handed_out == []  # refused before any connector is made or asked
+
+
+@pytest.mark.parametrize("connector_name", ["kraken", "crypto_com"])
+@pytest.mark.parametrize("path, expected", [
+    ("/market-data/order-book", {
+        "bids": [{"price": 100.0, "amount": 2.0}, {"price": 99.0, "amount": 5.0}],
+        "asks": [{"price": 101.0, "amount": 2.0}, {"price": 102.0, "amount": 5.0}]}),
+    ("/market-data/order-book/price-for-volume", {"query_volume": 3.0, "result_price": 102.0}),
+    ("/market-data/order-book/volume-for-price", {"query_price": 102.0, "result_volume": 7.0}),
+    ("/market-data/order-book/vwap-for-volume", {"query_volume": 7.0, "average_price": pytest.approx(712 / 7)}),
+])
+def test_a_depth_question_works_as_before_where_there_is_depth(path, expected, connector_name):
+    service = market_data_service_for(**{connector_name: FakeConnector(book=deep_book())})
+
+    response = ask_depth(client_for(service), path, connector_name)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert {key: body[key] for key in expected} == expected
+
+
+def test_the_snapshot_of_the_service_is_refused_too():
+    service = market_data_service_for(
+        webull=FakeConnector(book=best_prices_book()), kraken=FakeConnector(book=deep_book()))
+
+    with pytest.raises(HTTPException) as refusal:
+        service.get_order_book_snapshot("webull", PAIR)
+    assert refusal.value.status_code == 400
+
+    bids, asks = service.get_order_book_snapshot("kraken", PAIR)
+    assert list(bids["amount"]) == [2.0, 5.0] and list(asks["amount"]) == [2.0, 5.0]

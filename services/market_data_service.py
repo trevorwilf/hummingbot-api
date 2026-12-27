@@ -14,10 +14,12 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 if TYPE_CHECKING:
     from services.unified_connector_service import UnifiedConnectorService
 
+from fastapi import HTTPException
 from hummingbot.connector.utils import combine_to_hb_trading_pair
 from hummingbot.data_feed.candles_feed.candles_factory import CandlesFactory, UnsupportedConnectorException
 from hummingbot.data_feed.candles_feed.data_types import CandlesConfig
 
+from services.polled_connectors import BEST_PRICES_ONLY
 from services.ticker_sources import Ticker, TickerFetchError, TickerUnsupportedError, fetch_tickers
 from services.unified_connector_service import UnknownConnectorError
 from utils.rate_finder import find_rate
@@ -34,6 +36,23 @@ def is_market_data_connector(connector_name: str) -> bool:
     """False for paper-trade and test-network connectors, whose prices are not real markets."""
     lowered = connector_name.lower()
     return not any(marker in lowered for marker in _NON_MARKET_CONNECTOR_MARKERS)
+
+
+def refuse_depth_of_best_prices(connector_name: str) -> None:
+    """Refuse a question about order book depth for an exchange that shows only its best bid and ask.
+
+    Its book holds one level per side with a placeholder amount, so every volume in it, and every price worked out
+    from one, would be invented. Called outside the try blocks below, which turn an exception into an answer with
+    an "error" key, and the routers would report that as a 500.
+
+    Raises:
+        HTTPException: 400 if the exchange gives best prices only
+    """
+    if connector_name in BEST_PRICES_ONLY:
+        raise HTTPException(
+            status_code=400,
+            detail=f"The exchange '{connector_name}' gives best prices only. It shows no order book depth to answer from."
+        )
 
 
 class FeedType(Enum):
@@ -284,7 +303,11 @@ class MarketDataService:
 
         Returns:
             Tuple of (bids_df, asks_df) or None
+
+        Raises:
+            HTTPException: 400 if the exchange gives best prices only
         """
+        refuse_depth_of_best_prices(connector_name)
         order_book = self.get_order_book(connector_name, trading_pair, account_name)
         if order_book:
             try:
@@ -311,7 +334,11 @@ class MarketDataService:
 
         Returns:
             Dictionary with bids, asks, and metadata
+
+        Raises:
+            HTTPException: 400 if the exchange gives best prices only
         """
+        refuse_depth_of_best_prices(connector_name)
         try:
             connector = self._connector_service.get_best_connector_for_market(
                 connector_name, account_name
@@ -373,7 +400,11 @@ class MarketDataService:
 
         Returns:
             Query result dictionary
+
+        Raises:
+            HTTPException: 400 if the exchange gives best prices only
         """
+        refuse_depth_of_best_prices(connector_name)
         try:
             current_time = time.time()
             connector = self._connector_service.get_best_connector_for_market(

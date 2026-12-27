@@ -66,6 +66,9 @@ class AccountsService:
         "dydx_v4_perpetual": "USD",
         "decibel_perpetual": "USD",
         "architect_perpetual": "USD",
+        "robinhood": "USD",
+        "webull": "USD",
+        "crypto_com": "USD",
     }
     potential_wrapped_tokens = ["ETH", "SOL", "BNB", "POL", "AVAX"]
 

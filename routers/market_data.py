@@ -484,7 +484,7 @@ async def get_order_book(
         Order book snapshot with bids and asks
 
     Raises:
-        HTTPException: 500 if there's an error fetching order book
+        HTTPException: 400 if the exchange gives best prices only, 500 if there's an error fetching order book
     """
     try:
         order_book_data = await market_data_manager.get_order_book_data(
