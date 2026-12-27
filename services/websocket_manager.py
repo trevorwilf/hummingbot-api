@@ -53,6 +53,15 @@ class WebSocketManager:
         sub_type = msg.get("type")
         connector = msg.get("connector")
         trading_pair = msg.get("trading_pair")
+
+        # The book of such a connector holds a placeholder amount, which must not be shown as market depth. str() because
+        # a client can send anything as a name; what is none is answered below, like for every other connector. This comes
+        # before the interval is read: one that is no number raises there, and the client would get no answer.
+        if sub_type == "order_book" and trading_pair and str(connector) in BEST_PRICES_ONLY:
+            await self._send_error(
+                websocket, f"The exchange '{connector}' gives best prices only. It shows no order book depth to send.")
+            return
+
         update_interval = self._clamp_interval(msg.get("update_interval", 1.0))
 
         if sub_type not in ("candles", "order_book", "trades"):
@@ -60,12 +69,6 @@ class WebSocketManager:
             return
         if not connector or not trading_pair:
             await self._send_error(websocket, "connector and trading_pair are required")
-            return
-        # The book of such a connector holds a placeholder amount, which must not be shown as market depth. str() because
-        # a client can send anything as a name; what is none is answered below, like for every other connector.
-        if sub_type == "order_book" and str(connector) in BEST_PRICES_ONLY:
-            await self._send_error(
-                websocket, f"The exchange '{connector}' gives best prices only. It shows no order book depth to send.")
             return
 
         if sub_type == "candles":

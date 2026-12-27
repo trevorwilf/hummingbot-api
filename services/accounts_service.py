@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import math
 import re
 import time
 from datetime import datetime, timedelta, timezone
@@ -110,7 +111,8 @@ class AccountsService:
         self._last_idempotency_prune_at: float = 0.0
 
         # Cache for storing last successful prices by trading pair (per-instance). A connector of
-        # ORDERS_ONLY_FROM_BOTS has its own entries in it: (connector name, trading pair) -> (price, time it was read)
+        # ORDERS_ONLY_FROM_BOTS has its own entries in it:
+        # (connector name, trading pair) -> (price, time.time() and time.monotonic() when it was read)
         self._last_known_prices = {}
 
         # Database setup for account states and orders (shared manager injected from main.py;
@@ -598,10 +600,13 @@ class AccountsService:
 
         async def _fetch_single(pair):
             price = await connector._get_last_traded_price(trading_pair=pair)
-            # Kept here and not below: its age counts from its own answer, not from that of the slowest pair, and it is
-            # there for the fallback when another pair runs into the timeout.
-            if keeps_own_prices and price and price > 0:
-                self._last_known_prices[(connector_name, pair)] = (price, time.time())
+            if keeps_own_prices:
+                # Zero, "not a number" and the like are no price. Raised, so that it counts as a failed lookup below.
+                if not (price and math.isfinite(price) and price > 0):
+                    raise ValueError(f"{connector_name} gave no usable price for {pair}: {price}")
+                # Kept here and not below: its age counts from its own answer, not from that of the slowest pair, and it
+                # is there for the fallback when another pair runs into the timeout.
+                self._last_known_prices[(connector_name, pair)] = (price, time.time(), time.monotonic())
             return pair, price
 
         try:
@@ -637,9 +642,14 @@ class AccountsService:
         """
         if connector_name not in ORDERS_ONLY_FROM_BOTS:
             return self._last_known_prices.get(pair)
-        price, read_at = self._last_known_prices.get((connector_name, pair), (None, 0.0))
-        # Both directions: a clock that was set back must not make an old price young again.
-        return price if abs(time.time() - read_at) <= PUBLISHED_PRICE_MAX_AGE else None
+        kept = self._last_known_prices.get((connector_name, pair))
+        if kept is None:
+            return None
+        price, read_at, read_at_monotonic = kept
+        # Young by both clocks: time.time() can be set back, which must not make an old price young again, and
+        # time.monotonic() may stand still while the machine sleeps.
+        age = max(abs(time.time() - read_at), time.monotonic() - read_at_monotonic)
+        return price if age <= PUBLISHED_PRICE_MAX_AGE else None
 
     def _get_fallback_prices(self, connector_name, trading_pairs):
         """Get fallback prices using cached values, only setting to 0 if there is none the connector may use."""

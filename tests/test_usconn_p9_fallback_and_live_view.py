@@ -22,10 +22,16 @@ NOW = 1613580712.0
 
 
 class Clock:
+    """Time passes on both clocks of the machine. A correction moves only the one that tells the date."""
+
     now = NOW
+    correction = 0.0
 
     def time(self):
-        return self.now
+        return self.now + self.correction
+
+    def monotonic(self):
+        return self.now - NOW + 1000.0
 
 
 @pytest.fixture(autouse=True)
@@ -113,25 +119,100 @@ async def test_two_connectors_keep_their_prices_of_one_pair_apart(service):
         "kraken": {"BTC": 50000.0}, "crypto_com": {"BTC": 60000.0}, "robinhood": {"BTC": 70000.0}}
 
 
-@pytest.mark.parametrize("seconds, is_used", [
-    (0, True),
-    (LIMIT, True),
-    (LIMIT + 1, False),
-    (3600, False),
-    (-LIMIT, True),  # a clock that was corrected a little
-    (-LIMIT - 1, False),  # a clock that was set back says nothing about the age
+@pytest.mark.parametrize("passed, correction, is_used", [
+    (0, 0, True),
+    (LIMIT, 0, True),
+    (LIMIT + 1, 0, False),
+    (3600, 0, False),
+    (0, -LIMIT, True),  # a clock that was corrected a little
+    (0, -LIMIT - 1, False),  # a clock that was set back this far says nothing about the age
+    (LIMIT + 1, -2, False),  # by the date the price is young, but more time than the limit has passed
+    (3600, -3600, False),
 ])
 @pytest.mark.parametrize("connector_name", OWN_PRICES_ONLY)
 @pytest.mark.asyncio
-async def test_a_last_price_of_the_same_connector_is_used_up_to_the_limit(service, clock, connector_name, seconds, is_used):
+async def test_a_last_price_of_the_same_connector_is_used_up_to_the_limit(
+        service, clock, connector_name, passed, correction, is_used):
     connector = FakeConnector({PAIR: 50000.0})
     await prices_of(service, connector_name, connector)
 
     connector.prices = {}
-    clock.now += seconds
+    clock.now += passed
+    clock.correction = correction
 
     assert await prices_of(service, connector_name, connector) == {"BTC": 50000.0 if is_used else 0.0}
     assert connector.asked == [PAIR, PAIR]  # the connector is always asked first
+
+
+@pytest.mark.parametrize("connector_name", OWN_PRICES_ONLY)
+@pytest.mark.asyncio
+async def test_a_correction_of_the_clock_does_not_bring_an_expired_price_back(service, clock, connector_name):
+    connector = FakeConnector({PAIR: 50000.0})
+    await prices_of(service, connector_name, connector)
+    connector.prices = {}
+
+    clock.now += LIMIT + 1
+    assert await prices_of(service, connector_name, connector) == {"BTC": 0.0}
+
+    clock.correction = -2  # by the date the price is within the limit again
+    assert await prices_of(service, connector_name, connector) == {"BTC": 0.0}
+
+
+@pytest.mark.asyncio
+async def test_a_price_is_too_old_by_the_date_alone(service, clock):
+    """The other clock may stand still while the machine sleeps."""
+    connector = FakeConnector({PAIR: 50000.0})
+    await prices_of(service, "webull", connector)
+
+    connector.prices = {}
+    clock.correction = LIMIT + 1
+
+    assert await prices_of(service, "webull", connector) == {"BTC": 0.0}
+
+
+@pytest.mark.parametrize("is_hanging", [True, False])
+@pytest.mark.parametrize("seconds, expected", [(1, 50000.0), (3, 0)])
+@pytest.mark.asyncio
+async def test_the_age_counts_when_the_lookup_has_failed_not_when_it_began(service, clock, is_hanging, seconds, expected):
+    """Both ways to fail: the lookup runs into the timeout, or it ends with an error."""
+    connector = FakeConnector({PAIR: 50000.0})
+    await prices_of(service, "crypto_com", connector)
+    connector.prices = {}
+    clock.now += LIMIT - 2  # within the limit when the next lookup begins
+
+    async def the_lookup_takes_its_time():
+        clock.now += seconds
+        if is_hanging:
+            await asyncio.Event().wait()  # never set
+
+    connector.before_answer[PAIR] = the_lookup_takes_its_time
+
+    assert await service._safe_get_last_traded_prices(connector, "crypto_com", [PAIR], timeout=0.05) == {PAIR: expected}
+
+
+@pytest.mark.parametrize("no_price", [0.0, -1.0, float("nan"), float("inf"), Decimal("NaN"), None])
+@pytest.mark.parametrize("connector_name", OWN_PRICES_ONLY)
+@pytest.mark.asyncio
+async def test_an_answer_that_is_no_price_counts_as_a_failed_lookup(service, clock, connector_name, no_price):
+    connector = FakeConnector({PAIR: 50000.0})
+    await prices_of(service, connector_name, connector)
+
+    connector.prices = {PAIR: no_price}
+    assert await prices_of(service, connector_name, connector) == {"BTC": 50000.0}
+
+    clock.now += LIMIT + 1  # it was not kept either, and it did not make the last price younger
+    assert await prices_of(service, connector_name, connector) == {"BTC": 0.0}
+
+
+@pytest.mark.asyncio
+async def test_an_answer_of_zero_from_another_exchange_is_taken_as_before(service):
+    connector = FakeConnector({PAIR: 50000.0})
+    await prices_of(service, "kraken", connector)
+
+    connector.prices = {PAIR: 0.0}
+
+    assert await prices_of(service, "kraken", connector) == {"BTC": 0.0}
+    assert service._last_known_prices == {PAIR: 50000.0}
 
 
 @pytest.mark.asyncio
@@ -245,10 +326,10 @@ class LiveView:
         self.manager = WebSocketManager(self.market_data)
         self.websocket = FakeWebSocket()
 
-    async def subscribe(self, sub_type, connector):
+    async def subscribe(self, sub_type, connector, **changes):
         """Subscribe and return the answer. The manager pushes the first data a quarter of a second later."""
         await self.manager.handle_subscribe("conn-1", self.websocket, {
-            "type": sub_type, "connector": connector, "trading_pair": PAIR, "update_interval": 0.25, "depth": 5})
+            "type": sub_type, "connector": connector, "trading_pair": PAIR, "update_interval": 0.25, "depth": 5, **changes})
         return self.websocket.frames.get_nowait()
 
     def subscriptions(self):
@@ -314,6 +395,28 @@ async def test_a_refusal_leaves_the_other_subscriptions_of_the_client_alone():
     assert view.subscriptions() == {"conn-1": [f"order_book_kraken_{PAIR}"]}
     assert (await view.websocket.next_frame())["subscription_id"] == f"order_book_kraken_{PAIR}"
     view.manager.shutdown()
+
+
+@pytest.mark.parametrize("connector_name", ["robinhood", "webull"])
+@pytest.mark.parametrize("interval", [None, "fast"])
+@pytest.mark.asyncio
+async def test_an_interval_that_is_no_number_does_not_keep_the_refusal_away(connector_name, interval):
+    """Reading such an interval raises, which ends the connection and all its subscriptions."""
+    view = LiveView()
+    await view.subscribe("order_book", "kraken")
+    view.market_data.calls.clear()
+
+    assert await view.subscribe("order_book", connector_name, update_interval=interval) == refusal(connector_name)
+
+    assert view.market_data.calls == []
+    assert view.subscriptions() == {"conn-1": [f"order_book_kraken_{PAIR}"]}
+    view.manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_subscription_without_a_pair_gets_the_same_answer_as_before():
+    answer = await LiveView().subscribe("order_book", "webull", trading_pair=None)
+    assert answer == {"type": "error", "message": "connector and trading_pair are required"}
 
 
 @pytest.mark.asyncio
