@@ -13,6 +13,7 @@ from hummingbot.connector.connector_base import ConnectorBase
 from hummingbot.core.data_type.common import OrderType, PositionAction
 
 from services.perpetual_trading_service import sync_position_mode
+from services.polled_connectors import refuse_order_of_the_api
 
 if TYPE_CHECKING:
     from services.market_data_service import MarketDataService
@@ -265,7 +266,12 @@ class AccountTradingInterface:
 
         Returns:
             Client order ID
+
+        Raises:
+            HTTPException: 400 if orders on this exchange are placed only by a bot
         """
+        refuse_order_of_the_api(connector_name)
+
         connector = self.connectors.get(connector_name)
         if not connector:
             raise ValueError(f"Connector {connector_name} not loaded. Call ensure_connector first.")
@@ -300,7 +306,12 @@ class AccountTradingInterface:
 
         Returns:
             Client order ID
+
+        Raises:
+            HTTPException: 400 if orders on this exchange are placed only by a bot
         """
+        refuse_order_of_the_api(connector_name)
+
         connector = self.connectors.get(connector_name)
         if not connector:
             raise ValueError(f"Connector {connector_name} not loaded. Call ensure_connector first.")

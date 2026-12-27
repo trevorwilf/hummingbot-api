@@ -10,7 +10,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
-from typing import Any, Dict, List, Optional, Type
+from typing import Any, Dict, Iterator, List, Optional, Type
 
 from fastapi import HTTPException
 from hummingbot.strategy_v2.executors.arbitrage_executor.arbitrage_executor import ArbitrageExecutor
@@ -43,6 +43,7 @@ from database import (
 )
 from models.executors import PositionHold
 from services.gateway_client import get_native_gas_token
+from services.polled_connectors import refuse_order_of_the_api
 from services.trading_service import AccountTradingInterface, TradingService
 from utils.executor_log_capture import ExecutorLogCapture, current_executor_id
 from utils.trading_pair import InvalidTradingPair, split_trading_pair
@@ -106,6 +107,20 @@ def _coerce_json_compatible(obj):
     # Non-native types: route through the same coercion as the JSON encoder,
     # then recurse into the (possibly nested) replacement value.
     return _coerce_json_compatible(_json_default(obj))
+
+
+def _connectors_named_in(config: Any) -> Iterator[str]:
+    """Every connector_name in an executor configuration, at any depth: an executor with two markets has its names
+    inside buying_market and selling_market."""
+    if isinstance(config, dict):
+        for key, value in config.items():
+            if key == "connector_name" and isinstance(value, str):
+                yield value
+            else:
+                yield from _connectors_named_in(value)
+    elif isinstance(config, (list, tuple)):
+        for item in config:
+            yield from _connectors_named_in(item)
 
 
 class ExecutorService:
@@ -879,6 +894,10 @@ class ExecutorService:
 
         Returns:
             Dictionary with executor_id and initial status
+
+        Raises:
+            HTTPException: 400 if the config is invalid or names an exchange where orders are
+                placed only by a bot
         """
         account = account_name or self.default_account
         trading_interface = self._get_trading_interface(account)
@@ -888,6 +907,10 @@ class ExecutorService:
             executor_config, default_timestamp=trading_interface.current_timestamp
         )
         executor_type = executor_config["type"]
+
+        # The executor trades on what the typed config names, the market below is prepared from the config as it came
+        for named_connector in _connectors_named_in([executor_config, typed_config.model_dump()]):
+            refuse_order_of_the_api(named_connector)
 
         # Ensure connector and market are ready
         connector_name = executor_config.get("connector_name")
