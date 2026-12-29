@@ -52,8 +52,9 @@ class FakeConnector:
     def get_available_balance(self, token):
         return self.balances[token][1]
 
-    async def _get_last_traded_price(self, trading_pair):
-        return {PAIR: 60000.0}[trading_pair]
+    async def get_fresh_mid_prices(self, trading_pairs):
+        """The way in which the API asks a polled connector for prices: the price and its age."""
+        return {pair: (Decimal("60000"), 1.0) for pair in trading_pairs if pair == PAIR}
 
     def quantize_order_amount(self, trading_pair, amount):
         return amount

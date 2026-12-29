@@ -133,7 +133,8 @@ class WebSocketManager:
             if not polled_book:
                 await self._send_error(websocket, str(e) if isinstance(e, ValueError) else f"Failed to start feed: {e}")
                 return
-            # A connector exception can contain private request details.
+            # A connector exception can contain private request details, so only its kind is named.
+            logger.warning(f"The order book of {connector} for {trading_pair} could not be set up ({type(e).__name__}).")
             ready = False
 
         if polled_book:
