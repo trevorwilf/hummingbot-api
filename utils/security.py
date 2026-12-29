@@ -1,3 +1,4 @@
+import logging
 from pathlib import Path
 
 from hummingbot.client.config.config_crypt import PASSWORD_VERIFICATION_WORD, BaseSecretsManager
@@ -14,8 +15,16 @@ from config import settings
 from utils.file_system import fs_util
 from utils.hummingbot_api_config_adapter import HummingbotAPIConfigAdapter
 
+logger = logging.getLogger(__name__)
+
+
+class UnreadableCredentialError(ValueError):
+    """The file was skipped and its failure has already been reported."""
+
 
 class BackendAPISecurity(Security):
+    unreadable_credentials = set()
+
     @classmethod
     def login_account(cls, account_name: str, secrets_manager: BaseSecretsManager) -> bool:
         if not cls.validate_password(secrets_manager):
@@ -31,12 +40,25 @@ class BackendAPISecurity(Security):
     def decrypt_all(cls, account_name: str = "master_account"):
         cls._secure_configs.clear()
         cls._decryption_done.clear()
-        encrypted_files = [file for file in fs_util.list_files(directory=f"credentials/{account_name}/connectors") if
-                           file.endswith(".yml")]
-        for file in encrypted_files:
-            path = Path(fs_util.base_path + f"/credentials/{account_name}/connectors/" + file)
-            cls.decrypt_connector_config(path)
-        cls._decryption_done.set()
+        try:
+            encrypted_files = [file for file in fs_util.list_files(directory=f"credentials/{account_name}/connectors")
+                               if file.endswith(".yml")]
+            for file in encrypted_files:
+                path = Path(fs_util.base_path) / "credentials" / account_name / "connectors" / file
+                key = (account_name, path.stem)
+                try:
+                    cls.decrypt_connector_config(path)
+                except Exception:
+                    # Login repeats this scan for every connector. Report an unreadable
+                    # file once until it recovers. Parser errors can contain the file.
+                    cls._secure_configs.pop(path.stem, None)
+                    if key not in cls.unreadable_credentials:
+                        logger.error("Cannot read credentials for connector %s", path.stem)
+                        cls.unreadable_credentials.add(key)
+                else:
+                    cls.unreadable_credentials.discard(key)
+        finally:
+            cls._decryption_done.set()
 
     @classmethod
     def decrypt_connector_config(cls, file_path: Path):

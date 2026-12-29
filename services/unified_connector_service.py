@@ -14,6 +14,7 @@ import asyncio
 import logging
 import time
 from decimal import Decimal
+from functools import cached_property
 from typing import Any, Dict, List, Optional
 
 from hummingbot.client.config.config_crypt import ETHKeyFileSecretManger
@@ -38,7 +39,7 @@ from services.perpetual_trading_service import sync_position_mode
 from services.polled_connectors import ORDERS_ONLY_FROM_BOTS
 from utils.file_system import fs_util
 from utils.hummingbot_api_config_adapter import HummingbotAPIConfigAdapter
-from utils.security import BackendAPISecurity
+from utils.security import BackendAPISecurity, UnreadableCredentialError
 
 # The unified Gateway (DEX) connector only exists in newer upstream hummingbot.
 # This stack pip-installs the NonKYC fork (trevorwilf/hummingbot@nonkyc), which
@@ -59,6 +60,10 @@ class UnknownConnectorError(ValueError):
 
     Subclasses ValueError so existing ``except ValueError`` handlers keep working.
     """
+
+
+class ConnectorChangedError(RuntimeError):
+    """A later key change superseded this request. It must not roll back the later write."""
 
 
 class UnifiedConnectorService:
@@ -137,6 +142,10 @@ class UnifiedConnectorService:
     # Trading Connector Management (authenticated, per-account)
     # =========================================================================
 
+    @cached_property
+    def _connector_versions(self):
+        return {}
+
     async def get_trading_connector(
         self,
         account_name: str,
@@ -161,22 +170,23 @@ class UnifiedConnectorService:
         """
         cache_key = f"{account_name}:{connector_name}"
 
-        # Create lock for this cache key if it doesn't exist
-        if cache_key not in self._connector_locks:
-            self._connector_locks[cache_key] = asyncio.Lock()
+        version = self._connector_versions.get(cache_key)
+        async with self._connector_locks.setdefault(cache_key, asyncio.Lock()):
+            if version is not self._connector_versions.get(cache_key):
+                raise ConnectorChangedError("Credentials changed while waiting for the connector.")
+            connectors = self._trading_connectors.setdefault(account_name, {})
+            if connector_name in connectors:
+                return connectors[connector_name]
 
-        # Use lock to prevent race conditions during connector creation
-        async with self._connector_locks[cache_key]:
-            if account_name not in self._trading_connectors:
-                self._trading_connectors[account_name] = {}
-
-            if connector_name not in self._trading_connectors[account_name]:
-                connector = await self._create_and_initialize_trading_connector(
-                    account_name, connector_name
-                )
-                self._trading_connectors[account_name][connector_name] = connector
-
-            return self._trading_connectors[account_name][connector_name]
+            connector = await self._create_and_initialize_trading_connector(account_name, connector_name)
+            # A write or deletion invalidates a start immediately, without waiting for the
+            # network. Dispose of its recorders under the same lock as the next start.
+            if (version is not self._connector_versions.get(cache_key)
+                    or self._trading_connectors.get(account_name) is not connectors):
+                await self._stop_connector_services(cache_key, connector)
+                raise ConnectorChangedError("Credentials changed while starting the connector.")
+            connectors[connector_name] = connector
+            return connector
 
     def get_all_trading_connectors(self) -> Dict[str, Dict[str, ConnectorBase]]:
         """
@@ -701,7 +711,13 @@ class UnifiedConnectorService:
         """Create and fully initialize a trading connector."""
         # Authenticate and create connector
         connector = self._create_trading_connector(account_name, connector_name)
+        try:
+            return await self._initialize_trading_connector(connector, account_name, connector_name)
+        except (Exception, asyncio.CancelledError):
+            await self._stop_connector_services(f"{account_name}:{connector_name}", connector)
+            raise
 
+    async def _initialize_trading_connector(self, connector, account_name, connector_name):
         # Initialize symbol map and trading rules
         await connector._initialize_trading_pair_symbol_map()
         await connector._update_trading_rules()
@@ -765,10 +781,13 @@ class UnifiedConnectorService:
         Gateway connector which auto-detects chain/network and uses the default wallet.
         The dex_name and trading_type are passed to methods, not to the connector.
         """
-        BackendAPISecurity.login_account(
+        if not BackendAPISecurity.login_account(
             account_name=account_name,
             secrets_manager=self.secrets_manager
-        )
+        ):
+            raise ValueError("Failed to authenticate account.")
+        if (account_name, connector_name) in BackendAPISecurity.unreadable_credentials:
+            raise UnreadableCredentialError("Could not read connector credentials.")
 
         # Check if this is a Gateway network connector
         # Gateway connectors are NOT in AllConnectorSettings (those are exchange connectors)
@@ -912,7 +931,7 @@ class UnifiedConnectorService:
         Delegates to the internal _update_connector_state implementation so callers
         in sibling services don't depend on the underscore-prefixed helper.
         """
-        await self._update_connector_state(connector, connector_name, account_name)
+        return await self._update_connector_state(connector, connector_name, account_name)
 
     async def _update_connector_state(
         self,
@@ -926,9 +945,11 @@ class UnifiedConnectorService:
         _trading_rules_polling_loop() (started in _start_connector_network)
         already handles that.
         """
+        balances_read = False
         try:
             connector._set_current_timestamp(time.time())
             await connector._update_balances()
+            balances_read = True
 
             if self._is_perpetual_connector(connector):
                 await connector._update_positions()
@@ -944,6 +965,7 @@ class UnifiedConnectorService:
             if connector_name in ORDERS_ONLY_FROM_BOTS:
                 raise
             logger.error(f"Error updating connector state: {e}")
+        return balances_read
 
     async def update_all_trading_connector_states(self):
         """Update state for all trading connectors in parallel."""
@@ -978,6 +1000,8 @@ class UnifiedConnectorService:
             results = await asyncio.gather(*tasks, return_exceptions=True)
             total_ok = 0
             for label, result in zip(task_labels, results):
+                if isinstance(result, UnreadableCredentialError):
+                    continue  # reported once by the credential loader
                 if isinstance(result, Exception):
                     logger.error(f"Failed to initialize {label}: {result}")
                 else:
@@ -1388,13 +1412,18 @@ class UnifiedConnectorService:
             setattr(connector_config, key, value)
 
         BackendAPISecurity.update_connector_keys(account_name, connector_config)
-        BackendAPISecurity.decrypt_all(account_name=account_name)
-
-        # Properly stop old connector (stops recorders, network tasks, cleans up caches)
-        await self.stop_trading_connector(account_name, connector_name)
-
-        # Create new connector with fresh recorders
-        return await self.get_trading_connector(account_name, connector_name)
+        cache_key = f"{account_name}:{connector_name}"
+        version = object()
+        try:
+            await self._retire_connector(account_name, connector_name, version)
+            if self._connector_versions[cache_key] is not version:
+                raise ConnectorChangedError("Another request changed the credentials.")
+            # Creation logs in again and reads the saved file.
+            return await self.get_trading_connector(account_name, connector_name)
+        except Exception:
+            if self._connector_versions[cache_key] is not version:
+                raise ConnectorChangedError("Another request changed the credentials.") from None
+            raise
 
     def clear_trading_connector(
         self,
@@ -1403,6 +1432,7 @@ class UnifiedConnectorService:
     ):
         """Clear trading connector from cache."""
         if account_name and connector_name:
+            self._connector_versions[f"{account_name}:{connector_name}"] = object()
             if account_name in self._trading_connectors:
                 self._trading_connectors[account_name].pop(connector_name, None)
         elif account_name:
@@ -1505,38 +1535,42 @@ class UnifiedConnectorService:
 
     async def stop_trading_connector(self, account_name: str, connector_name: str):
         """Stop a trading connector and its services."""
-        cache_key = f"{account_name}:{connector_name}"
+        await self._retire_connector(account_name, connector_name, object())
 
+    async def _retire_connector(self, account_name, connector_name, version):
+        cache_key = f"{account_name}:{connector_name}"
+        self._connector_versions[cache_key] = version
+        connector = self._trading_connectors.get(account_name, {}).pop(connector_name, None)
+        if connector is not None:
+            async with self._connector_locks.setdefault(cache_key, asyncio.Lock()):
+                await self._stop_connector_services(cache_key, connector)
+            logger.info(f"Stopped trading connector {account_name}/{connector_name}")
+
+    async def _stop_connector_services(self, cache_key, connector):
+        getattr(self, "_loaded_orders", {}).pop(cache_key, None)
         # Stop recorders
-        if cache_key in self._orders_recorders:
+        if cache_key in getattr(self, "_orders_recorders", {}):
             try:
                 await self._orders_recorders[cache_key].stop()
                 del self._orders_recorders[cache_key]
             except Exception as e:
                 logger.error(f"Error stopping orders recorder: {e}")
 
-        if cache_key in self._funding_recorders:
+        if cache_key in getattr(self, "_funding_recorders", {}):
             try:
                 await self._funding_recorders[cache_key].stop()
                 del self._funding_recorders[cache_key]
             except Exception as e:
                 logger.error(f"Error stopping funding recorder: {e}")
 
-        if cache_key in self._metrics_collectors:
+        if cache_key in getattr(self, "_metrics_collectors", {}):
             try:
                 self._metrics_collectors[cache_key].stop()
                 del self._metrics_collectors[cache_key]
             except Exception as e:
                 logger.error(f"Error stopping metrics: {e}")
 
-        # Stop connector network
-        if account_name in self._trading_connectors:
-            connector = self._trading_connectors[account_name].get(connector_name)
-            if connector:
-                await self._stop_connector_network(connector)
-                del self._trading_connectors[account_name][connector_name]
-
-        logger.info(f"Stopped trading connector {account_name}/{connector_name}")
+        await self._stop_connector_network(connector)
 
     async def stop_all(self):
         """Stop all connectors and services."""

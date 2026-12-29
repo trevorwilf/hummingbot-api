@@ -6,6 +6,7 @@ using the UnifiedConnectorService to ensure proper connector usage.
 """
 import asyncio
 import logging
+import math
 import time
 from decimal import Decimal
 from enum import Enum
@@ -457,6 +458,25 @@ class MarketDataService:
                     "result_volume": float(result.result_volume) if result.result_volume else None,
                     "result_price": float(result.result_price) if result.result_price else None,
                     "timestamp": current_time
+                }
+
+            elif 'quote_volume' in kwargs or 'quote_price' in kwargs:
+                if 'quote_volume' in kwargs:
+                    query = {"query_volume": kwargs["quote_volume"]}
+                    result = order_book.get_price_for_quote_volume(is_buy, kwargs["quote_volume"])
+                else:
+                    query = {"query_price": kwargs["quote_price"]}
+                    result = order_book.get_quote_volume_for_price(is_buy, kwargs["quote_price"])
+
+                # The engine uses NaN for a price outside the book. Preserve a
+                # real zero quote volume, and never put NaN on the JSON wire.
+                return {
+                    "trading_pair": trading_pair,
+                    "is_buy": is_buy,
+                    **query,
+                    "result_price": float(result.result_price) if math.isfinite(result.result_price) else None,
+                    "result_quote_volume": float(result.result_volume) if math.isfinite(result.result_volume) else None,
+                    "timestamp": current_time,
                 }
 
             elif 'vwap_volume' in kwargs:

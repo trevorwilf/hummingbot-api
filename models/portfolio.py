@@ -9,6 +9,14 @@ from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
+from .pagination import PaginatedResponse
+
+
+class PortfolioHistoryPage(PaginatedResponse):
+    incomplete: Optional[Dict[str, List[Dict[str, str]]]] = Field(
+        default=None, alias="@incomplete", description="Missing balances and unpriced holdings on the latest pass."
+    )
+
 
 class TokenBalance(BaseModel):
     """Token balance information"""

@@ -4,11 +4,30 @@ from typing import Dict, List
 from fastapi import APIRouter, Depends, HTTPException
 
 from deps import get_accounts_service
-from models import PaginatedResponse
+from models.portfolio import PortfolioHistoryPage
 from models.trading import PortfolioDistributionFilterRequest, PortfolioHistoryFilterRequest, PortfolioStateFilterRequest
 from services.accounts_service import AccountsService
 
 router = APIRouter(tags=["Portfolio"], prefix="/portfolio")
+
+
+def _selected_state(states, filters, changed=()):
+    return {
+        account: {
+            name: rows for name, rows in connectors.items()
+            if (not filters.connector_names or name in filters.connector_names) and (account, name) not in changed
+        }
+        for account, connectors in states.items()
+        if not filters.account_names or account in filters.account_names
+    }
+
+
+def _with_gaps(response, gaps):
+    # '@' cannot occur in an account name. The state route keeps its existing
+    # account -> connector -> list of records shape, even for this optional field.
+    if gaps:
+        response["@incomplete"] = gaps
+    return response
 
 
 @router.post("/state", response_model=Dict[str, Dict[str, List[Dict]]])
@@ -27,37 +46,23 @@ async def get_portfolio_state(
             - refresh: If True, refresh balances from exchanges. If False, return cached state.
 
     Returns:
-        Dict containing account states with connector balances and token information
+        Account states with connector balances. Optional @incomplete lists missing_balances
+        by account and connector, and unpriced_tokens by account, connector and token.
     """
-    # Only refresh balances if explicitly requested
+    changed = ()
     if filter_request.refresh:
-        await accounts_service.update_account_state(
+        changed = await accounts_service.update_account_state(
             skip_gateway=filter_request.skip_gateway,
             account_names=filter_request.account_names,
             connector_names=filter_request.connector_names
         )
 
-    all_states = accounts_service.get_accounts_state()
-
-    # Apply account name filter first
-    if filter_request.account_names:
-        filtered_states = {}
-        for account_name in filter_request.account_names:
-            if account_name in all_states:
-                filtered_states[account_name] = all_states[account_name]
-        all_states = filtered_states
-
-    # Apply connector filter if specified
-    if filter_request.connector_names:
-        return {
-            account_name: {name: account_data[name] for name in filter_request.connector_names if name in account_data}
-            for account_name, account_data in all_states.items()
-        }
-
-    return all_states
+    state = _selected_state(accounts_service.get_accounts_state(), filter_request, changed)
+    configured = accounts_service.portfolio_credentials(filter_request.account_names, filter_request.connector_names)
+    return _with_gaps(state, accounts_service.portfolio_gaps(state, configured))
 
 
-@router.post("/history", response_model=PaginatedResponse)
+@router.post("/history", response_model=PortfolioHistoryPage, response_model_exclude_unset=True)
 async def get_portfolio_history(
     filter_request: PortfolioHistoryFilterRequest,
     accounts_service: AccountsService = Depends(get_accounts_service)
@@ -75,6 +80,10 @@ async def get_portfolio_history(
     - 1d: One data point every day
 
     Using larger intervals significantly reduces response size and improves performance.
+
+    Optional @incomplete describes the latest pass. On individual history items it
+    compares the stored rows with today's configured connectors. Historical key
+    changes and successful empty balances cannot be inferred from missing rows.
 
     Args:
         filter_request: JSON payload with filtering criteria (account_names, connector_names,
@@ -99,23 +108,18 @@ async def get_portfolio_history(
             account_names=filter_request.account_names
         )
 
-        # Apply connector filter to the data if specified. Each history item is
-        # {"timestamp": ..., "state": {account_name: {connector_name: [tokens]}}},
-        # so connectors live directly under each account inside "state".
-        if filter_request.connector_names:
-            for item in data:
-                state = item.get("state", {})
-                for account_name, account_data in state.items():
-                    if isinstance(account_data, dict):
-                        filtered_connectors = {
-                            connector_name: account_data[connector_name]
-                            for connector_name in filter_request.connector_names
-                            if connector_name in account_data
-                        }
-                        state[account_name] = filtered_connectors
+        configured = accounts_service.portfolio_credentials(filter_request.account_names, filter_request.connector_names)
+        latest = _selected_state(accounts_service.get_accounts_state(), filter_request)
+        gaps = accounts_service.portfolio_gaps(latest, configured)
+        history = []
+        for item in data:
+            state = _selected_state(item.get("state", {}), filter_request)
+            snapshot_gaps = accounts_service.portfolio_gaps(state, configured, historical=True)
+            history.append(_with_gaps({**item, "state": state}, snapshot_gaps))
 
-        return PaginatedResponse(
-            data=data,
+        return PortfolioHistoryPage(
+            data=history,
+            **_with_gaps({}, gaps),
             pagination={
                 "limit": filter_request.limit,
                 "has_more": has_more,
@@ -146,124 +150,35 @@ async def get_portfolio_distribution(
         filter_request: JSON payload with filtering criteria
 
     Returns:
-        Dictionary with token distribution including percentages, values, and breakdown by accounts/connectors
+        Token distribution with percentages, values and breakdown by accounts/connectors.
+        Optional @incomplete lists missing balances and unpriced tokens in the selected accounts.
     """
-    if not filter_request.account_names:
-        # Get distribution for all accounts
-        distribution = accounts_service.get_portfolio_distribution()
-    elif len(filter_request.account_names) == 1:
-        # Single account - use existing method
-        distribution = accounts_service.get_portfolio_distribution(filter_request.account_names[0])
-    else:
-        # Multiple accounts - need to aggregate
-        aggregated_distribution = {
-            "tokens": {},
-            "total_value": 0,
-            "token_count": 0,
-            "accounts": {}
-        }
+    # Aggregate the selected rows once. Filtering the already rounded distribution
+    # counted duplicate names twice and used a different response shape for lists.
+    state = _selected_state(accounts_service.get_accounts_state(), filter_request)
+    accounts = list(dict.fromkeys(filter_request.account_names or []))
+    single = accounts[0] if len(accounts) == 1 else None
+    distribution = accounts_service.get_portfolio_distribution(single, state=state)
+    if len(accounts) > 1:
+        distribution["account_filter"] = "filtered"
 
-        for account_name in filter_request.account_names:
-            account_dist = accounts_service.get_portfolio_distribution(account_name)
-
-            # Skip if account doesn't exist or has error
-            if account_dist.get("error") or account_dist.get("token_count", 0) == 0:
-                continue
-
-            # Aggregate token data
-            for token, token_data in account_dist.get("tokens", {}).items():
-                if token not in aggregated_distribution["tokens"]:
-                    aggregated_distribution["tokens"][token] = {
-                        "token": token,
-                        "value": 0,
-                        "percentage": 0,
-                        "accounts": {}
-                    }
-
-                aggregated_distribution["tokens"][token]["value"] += token_data.get("value", 0)
-
-                # Copy account-specific data
-                for acc_name, acc_data in token_data.get("accounts", {}).items():
-                    aggregated_distribution["tokens"][token]["accounts"][acc_name] = acc_data
-
-            aggregated_distribution["total_value"] += account_dist.get("total_value", 0)
-            aggregated_distribution["accounts"][account_name] = account_dist.get("accounts", {}).get(account_name, {})
-
-        # Recalculate percentages
-        total_value = aggregated_distribution["total_value"]
-        if total_value > 0:
-            for token_data in aggregated_distribution["tokens"].values():
-                token_data["percentage"] = (token_data["value"] / total_value) * 100
-
-        aggregated_distribution["token_count"] = len(aggregated_distribution["tokens"])
-
-        distribution = aggregated_distribution
-
-    # Apply connector filter if specified
     if filter_request.connector_names:
-        filtered_distribution = []
-        filtered_total_value = 0
-
-        for token_data in distribution.get("distribution", []):
-            filtered_token = {
-                "token": token_data["token"],
-                "total_value": 0,
-                "total_units": 0,
-                "percentage": 0,
-                "accounts": {}
-            }
-
-            # Filter each account's connectors
-            for account_name, account_data in token_data.get("accounts", {}).items():
-                if "connectors" in account_data:
-                    filtered_connectors = {}
-                    account_value = 0
-                    account_units = 0
-
-                    # Only include specified connectors
-                    for connector_name in filter_request.connector_names:
-                        if connector_name in account_data["connectors"]:
-                            filtered_connectors[connector_name] = account_data["connectors"][connector_name]
-                            account_value += account_data["connectors"][connector_name].get("value", 0)
-                            account_units += account_data["connectors"][connector_name].get("units", 0)
-
-                    # Only include account if it has matching connectors
-                    if filtered_connectors:
-                        filtered_token["accounts"][account_name] = {
-                            "value": round(account_value, 6),
-                            "units": account_units,
-                            "percentage": 0,  # Will be recalculated later
-                            "connectors": filtered_connectors
-                        }
-
-                        filtered_token["total_value"] += account_value
-                        filtered_token["total_units"] += account_units
-
-            # Only include token if it has values after filtering
-            if filtered_token["total_value"] > 0:
-                filtered_distribution.append(filtered_token)
-                filtered_total_value += filtered_token["total_value"]
-
-        # Recalculate percentages after filtering
-        if filtered_total_value > 0:
-            for token_data in filtered_distribution:
-                token_data["percentage"] = round((token_data["total_value"] / filtered_total_value) * 100, 4)
-                # Update account percentages
-                for account_data in token_data["accounts"].values():
-                    account_data["percentage"] = round((account_data["value"] / filtered_total_value) * 100, 4)
-
-        # Sort by value (descending)
-        filtered_distribution.sort(key=lambda x: x["total_value"], reverse=True)
-
-        # Update the distribution
-        distribution = {
-            "total_portfolio_value": round(filtered_total_value, 6),
-            "token_count": len(filtered_distribution),
-            "distribution": filtered_distribution,
-            "account_filter": distribution.get("account_filter", "filtered")
+        entries = [row for row in distribution["distribution"] if row["total_value"] > 0]
+        distribution.update(distribution=entries, token_count=len(entries))
+    elif len(filter_request.account_names or []) > 1:
+        # Retain the multi-account fields even when every supplied name is the same.
+        distribution["total_value"] = distribution["total_portfolio_value"]
+        distribution["tokens"] = {
+            row["token"]: {"token": row["token"], "value": row["total_value"],
+                           "percentage": row["percentage"], "accounts": row["accounts"]}
+            for row in distribution["distribution"]
+        }
+        distribution["accounts"] = {
+            account: {} for account, connectors in state.items() if any(connectors.values())
         }
 
-    return distribution
+    configured = accounts_service.portfolio_credentials(filter_request.account_names, filter_request.connector_names)
+    return _with_gaps(distribution, accounts_service.portfolio_gaps(state, configured))
 
 
 @router.get("/accounts-distribution")

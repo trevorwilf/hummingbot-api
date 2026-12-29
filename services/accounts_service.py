@@ -21,8 +21,10 @@ from services.perpetual_trading_service import PerpetualTradingService
 from services.polled_connectors import ORDERS_ONLY_FROM_BOTS, fresh_mid_prices, refuse_order_of_the_api
 from services.portfolio_analytics_service import PortfolioAnalyticsService
 from services.ticker_sources import PUBLISHED_PRICE_MAX_AGE
+from services.unified_connector_service import ConnectorChangedError
 from utils.file_system import fs_util
 from utils.gateway_certs import build_client_ssl_context
+from utils.security import UnreadableCredentialError
 
 # Create module-specific logger
 logger = logging.getLogger(__name__)
@@ -152,7 +154,26 @@ class AccountsService:
         )
         self._gateway_poller_started = False
 
+    @cached_property
+    def _balance_sources(self):
+        return {}
+
+    @cached_property
+    def _failed_balances(self):
+        return set()
+
+    def _forget_balances(self, account_name, connector_name):
+        key = (account_name, connector_name)
+        self.accounts_state.get(account_name, {}).pop(connector_name, None)
+        self._balance_sources.pop(key, None)
+        self._failed_balances.discard(key)
+
     def get_accounts_state(self):
+        # Also cover a connector retired directly by the registry.
+        current = self._connector_service.get_all_trading_connectors()
+        for (account, name), source in list(self._balance_sources.items()):
+            if current.get(account, {}).get(name) is not source:
+                self._forget_balances(account, name)
         return self.accounts_state
 
     def _market_components(self, token: str, connector_name: str) -> tuple[str, str]:
@@ -239,50 +260,63 @@ class AccountsService:
 
         logger.info("AccountsService stopped successfully")
 
-    async def _refresh_and_get_tokens_info(self, connector, connector_name: str, account_name: str) -> List[Dict]:
-        """Refresh connector state from exchange, then get token info with prices.
-
-        Combines the connector state refresh and token info retrieval into a
-        single awaitable so both can run in parallel across all connectors.
-        """
-        try:
-            await self._connector_service.refresh_connector_state(connector, connector_name, account_name)
-        except Exception as e:
-            if connector_name in ORDERS_ONLY_FROM_BOTS:
-                raise
-            logger.error(f"Error refreshing {connector_name}, using stale data: {e}")
-        # skip_balance_refresh=True since refresh_connector_state already called _update_balances
-        return await self._get_connector_tokens_info(connector, connector_name, skip_balance_refresh=True)
-
     @cached_property
-    def _polled_balance_locks(self):
+    def _balance_locks(self):
         return defaultdict(asyncio.Lock)
 
     def _omit_polled_balances(self, account_name: str, connector_name: str, operation: str, error: BaseException):
-        self.accounts_state.get(account_name, {}).pop(connector_name, None)
+        self._forget_balances(account_name, connector_name)
         # Exception text can contain private request details.
         logger.warning("Failed to %s for %s (%s), omitting balances from account state",
                        operation, connector_name, type(error).__name__)
 
-    async def _update_polled_balances(self, connector, connector_name: str, account_name: str, *, full_refresh: bool):
-        # A scheduled read and a portfolio request can overlap. Publish each result under the same lock as
-        # the read, before waiting for unrelated connectors, so an older result cannot undo a failed refresh.
-        async with self._polled_balance_locks[account_name, connector_name]:
-            state = self.accounts_state[account_name]
+    async def _update_connector_balances(self, connector, connector_name, account_name, full_refresh):
+        key = (account_name, connector_name)
+        polled = connector_name in ORDERS_ONLY_FROM_BOTS
+
+        def current():
+            return self._connector_service.get_all_trading_connectors().get(account_name, {}).get(connector_name) is connector
+
+        # Publish under the read lock, before waiting for unrelated connectors. A key change
+        # can invalidate either a success or a failure while this read is in progress.
+        async with self._balance_locks[key]:
+            if not current():
+                return
+            fresh = True
             try:
-                if full_refresh:
-                    rows = await self._refresh_and_get_tokens_info(connector, connector_name, account_name)
-                else:
-                    rows = await self._get_connector_tokens_info(connector, connector_name)
+                try:
+                    if full_refresh:
+                        result = await self._connector_service.refresh_connector_state(connector, connector_name, account_name)
+                        fresh = result is not False
+                    elif polled or hasattr(connector, "_update_balances"):
+                        await connector._update_balances()
+                except Exception as error:
+                    if polled:
+                        raise
+                    fresh = False
+                    logger.warning("Failed to refresh %s, using cached data (%s)", connector_name, type(error).__name__)
+
+                if not current():
+                    return
+                rows = await self._get_connector_tokens_info(connector, connector_name, skip_balance_refresh=True)
             except (Exception, asyncio.CancelledError) as error:
-                self._omit_polled_balances(account_name, connector_name, "refresh account state", error)
+                if polled and current():
+                    self._omit_polled_balances(account_name, connector_name, "refresh account state", error)
                 if isinstance(error, asyncio.CancelledError):
                     raise
-            else:
-                # A connector can be unloaded while its quote request is pending.
-                current = self._connector_service.get_all_trading_connectors().get(account_name, {})
-                if current.get(connector_name) is connector:
-                    state[connector_name] = rows
+                if polled or not current():
+                    return
+                logger.error("Failed to update balances for %s (%s)", connector_name, type(error).__name__)
+                rows, fresh = [], False
+
+            if current():
+                self.accounts_state[account_name][connector_name] = rows
+                self._balance_sources[key] = connector
+                if fresh:
+                    self._failed_balances.discard(key)
+                else:
+                    self._failed_balances.add(key)
+                return rows
 
     async def update_account_state_loop(self):
         """
@@ -293,51 +327,7 @@ class AccountsService:
             try:
                 await self.check_all_connectors()
 
-                # Single parallel pass: refresh connector state + get token info + gateway
-                all_connectors = self._connector_service.get_all_trading_connectors()
-                tasks = []
-                task_meta = []  # (account_name, connector_name)
-
-                gateway_meta = []  # (account_name, connector_name) of Gateway connectors
-
-                for account_name, connectors in all_connectors.items():
-                    if account_name not in self.accounts_state:
-                        self.accounts_state[account_name] = {}
-                    for connector_name, connector in connectors.items():
-                        # Gateway connectors only track the tokens of their trading pairs; the
-                        # full wallet balance is fetched by _update_gateway_balances below.
-                        if self._connector_service.is_gateway_connector(connector):
-                            gateway_meta.append((account_name, connector_name))
-                            continue
-                        if connector_name in ORDERS_ONLY_FROM_BOTS:
-                            tasks.append(self._update_polled_balances(
-                                connector, connector_name, account_name, full_refresh=True
-                            ))
-                        else:
-                            tasks.append(self._refresh_and_get_tokens_info(connector, connector_name, account_name))
-                        task_meta.append((account_name, connector_name))
-
-                has_connector_tasks = len(tasks) > 0
-                tasks.append(self._update_gateway_balances())
-                results = await asyncio.gather(*tasks, return_exceptions=True)
-
-                # Process connector results (last result is always gateway)
-                connector_results = results[:-1] if has_connector_tasks else []
-                for (account_name, connector_name), result in zip(task_meta, connector_results):
-                    if connector_name in ORDERS_ONLY_FROM_BOTS:
-                        continue  # already published under the balance lock
-                    if isinstance(result, Exception):
-                        logger.error(f"Error updating {connector_name} in {account_name}: {result}")
-                        self.accounts_state[account_name][connector_name] = []
-                    else:
-                        self.accounts_state[account_name][connector_name] = result
-
-                gw_result = results[-1]
-                if isinstance(gw_result, Exception):
-                    logger.error(f"Error updating gateway balances: {gw_result}")
-
-                self._mirror_gateway_state_to_accounts(gateway_meta)
-
+                await self.update_account_state(full_refresh=True)
                 await self.dump_account_state()
             except Exception as e:
                 logger.error(f"Error updating account state: {e}")
@@ -402,7 +392,7 @@ class AccountsService:
         """
         # Snapshot the live dict synchronously (no awaits) so concurrent mutations of
         # accounts_state cannot raise "dictionary changed size during iteration"
-        accounts_state_snapshot = {account: dict(connectors) for account, connectors in self.accounts_state.items()}
+        accounts_state_snapshot = {account: dict(connectors) for account, connectors in self.get_accounts_state().items()}
 
         try:
             # Generate a single timestamp for this entire snapshot
@@ -416,7 +406,7 @@ class AccountsService:
                 # after all rows are added (one transaction per snapshot).
                 for account_name, connectors in accounts_state_snapshot.items():
                     for connector_name, tokens_info in connectors.items():
-                        if tokens_info:  # Only save if there's token data
+                        if tokens_info and self.accounts_state.get(account_name, {}).get(connector_name) is tokens_info:
                             await repository.save_account_state(account_name, connector_name, tokens_info, snapshot_timestamp)
 
         except Exception as e:
@@ -483,8 +473,11 @@ class AccountsService:
                     # Get connector will now handle all initialization
                     await self._connector_service.get_trading_connector(account_name, connector_name)
             except Exception as e:
-                if connector_name in ORDERS_ONLY_FROM_BOTS:
-                    # Initialization reads balances too. A failed connector won't be in the subsequent refresh.
+                if isinstance(e, ConnectorChangedError):
+                    continue
+                if isinstance(e, UnreadableCredentialError):
+                    self._forget_balances(account_name, connector_name)
+                elif connector_name in ORDERS_ONLY_FROM_BOTS:
                     self._omit_polled_balances(account_name, connector_name, "initialize connector", e)
                 else:
                     logger.error(f"Error initializing connector {connector_name} for account {account_name}: {e}")
@@ -493,7 +486,9 @@ class AccountsService:
         self,
         skip_gateway: bool = False,
         account_names: Optional[List[str]] = None,
-        connector_names: Optional[List[str]] = None
+        connector_names: Optional[List[str]] = None,
+        *,
+        full_refresh: bool = False,
     ):
         """Update account state for filtered connectors and optionally Gateway wallets.
 
@@ -502,12 +497,15 @@ class AccountsService:
             account_names: If provided, only update these accounts. If None, update all accounts.
             connector_names: If provided, only update these connectors. If None, update all connectors.
                             For Gateway, this filters by chain-network (e.g., 'solana-mainnet-beta').
+            full_refresh: Include the scheduled position and order checks.
+
+        Returns the account/connector pairs replaced or removed during this pass.
         """
         all_connectors = self._connector_service.get_all_trading_connectors()
 
         # Prepare parallel tasks
         tasks = []
-        task_meta = []  # (account_name, connector_name)
+        sources = {}
         gateway_meta = []  # (account_name, connector_name) of Gateway connectors
 
         for account_name, connectors in all_connectors.items():
@@ -529,37 +527,53 @@ class AccountsService:
                     gateway_meta.append((account_name, connector_name))
                     continue
 
-                if connector_name in ORDERS_ONLY_FROM_BOTS:
-                    tasks.append(self._update_polled_balances(connector, connector_name, account_name, full_refresh=False))
-                else:
-                    tasks.append(self._get_connector_tokens_info(connector, connector_name))
-                task_meta.append((account_name, connector_name))
-
-        # Execute connectors + gateway in parallel (unless skip_gateway is True)
-        if skip_gateway:
-            results = await asyncio.gather(*tasks, return_exceptions=True)
-        else:
-            # Pass connector_names filter to gateway for chain-network filtering
-            results = await asyncio.gather(
-                *tasks,
-                self._update_gateway_balances(chain_networks=connector_names),
-                return_exceptions=True
-            )
-            # Remove gateway result from processing (it handles its own state internally)
-            results = results[:-1]
-
-        # Process results
-        for (account_name, connector_name), result in zip(task_meta, results):
-            if connector_name in ORDERS_ONLY_FROM_BOTS:
-                continue  # already published under the balance lock
-            if isinstance(result, Exception):
-                logger.error(f"Error updating balances for connector {connector_name} in account {account_name}: {result}")
-                self.accounts_state[account_name][connector_name] = []
-            else:
-                self.accounts_state[account_name][connector_name] = result
+                sources[account_name, connector_name] = connector
+                tasks.append(self._update_connector_balances(connector, connector_name, account_name, full_refresh))
 
         if not skip_gateway:
+            tasks.append(self._update_gateway_balances(chain_networks=connector_names))
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        if not skip_gateway:
+            gateway_result = results.pop()
+            if isinstance(gateway_result, Exception):
+                logger.error(f"Error updating gateway balances: {gateway_result}")
             self._mirror_gateway_state_to_accounts(gateway_meta)
+
+        changed = set()
+        current = self._connector_service.get_all_trading_connectors()
+        for ((account, name), source), rows in zip(sources.items(), results):
+            if current.get(account, {}).get(name) is not source:
+                changed.add((account, name))
+            elif isinstance(rows, asyncio.CancelledError):
+                continue
+            elif isinstance(rows, Exception):
+                raise rows
+            elif name in ORDERS_ONLY_FROM_BOTS:
+                # A slow peer can outlast even a newer refresh's quotes. Recheck the
+                # balances we will actually return or save, never restore this pass's rows.
+                live = self.accounts_state.get(account, {}).get(name)
+                if live:
+                    checked = self._check_polled_prices(name, live)
+                    if checked is not live:
+                        self.accounts_state[account][name] = checked
+        return changed
+
+    def _check_polled_prices(self, name, rows):
+        checked = rows
+        for index, row in enumerate(rows):
+            if not row["price"] or "USD" in row["token"]:
+                continue
+            base, quote = self._market_components(row["token"], name)
+            rate = self._market_data_service.get_rate_for_connector(name, base, quote)
+            price = rate or self._last_known_price(name, f"{base}-{quote}")
+            if price is None or price <= 0:
+                price = Decimal("0")
+            if float(price) != row["price"]:
+                # A concurrent request may have returned the original snapshot already.
+                if checked is rows:
+                    checked = list(rows)
+                checked[index] = {**row, "price": float(price), "value": float(price * Decimal(str(row["units"])))}
+        return checked
 
     def _mirror_gateway_state_to_accounts(self, gateway_meta: List[tuple]):
         """Mirror Gateway wallet balances onto non-master accounts holding the same connector.
@@ -656,6 +670,9 @@ class AccountsService:
                 tokens_info.append(balance_entry(
                     token, balance["units"], balance["price"], available_units=connector.get_available_balance(token)
                 ))
+            if missing_pairs:
+                # The ticker pool was read before waiting for the other coins.
+                tokens_info = self._check_polled_prices(connector_name, tokens_info)
 
         return tokens_info
 
@@ -764,11 +781,16 @@ class AccountsService:
         credentials_existed = fs_util.path_exists(credentials_path)
         original_content = fs_util.read_file(credentials_path) if credentials_existed else None
 
+        # Drop the previous account's balances before either shutdown or startup can yield.
+        # A read awaiting the old connector must not hold up the new connector's refresh.
+        self._forget_balances(account_name, connector_name)
+        self._balance_locks.pop((account_name, connector_name), None)
         try:
             # Update the connector keys (this saves the credentials to file and validates them)
             await self._connector_service.update_connector_keys(account_name, connector_name, credentials)
-
-            await self.update_account_state()
+        except ConnectorChangedError:
+            # The newer writer owns the file and the balance state.
+            raise
         except Exception as e:
             if connector_name in ORDERS_ONLY_FROM_BOTS:
                 # A failed replacement leaves no connector for a portfolio refresh to visit.
@@ -787,6 +809,10 @@ class AccountsService:
             elif original_content is not None:
                 fs_util.ensure_file_and_dump_text(credentials_path, original_content)
             raise e
+
+        # The validated key is committed. A failure refreshing unrelated balances
+        # must not restore an older file over a later write.
+        await self.update_account_state()
 
     @staticmethod
     def list_accounts():
@@ -823,15 +849,10 @@ class AccountsService:
         if fs_util.path_exists(f"credentials/{account_name}/connectors/{connector_name}.yml"):
             fs_util.delete_file(directory=f"credentials/{account_name}/connectors", file_name=f"{connector_name}.yml")
 
-        # Always perform cleanup regardless of file existence
-        # Stop the connector if it's running
+        self._forget_balances(account_name, connector_name)
+        self._balance_locks.pop((account_name, connector_name), None)
+        # Stop also invalidates any pending start, even if no connector is cached.
         await self._connector_service.stop_trading_connector(account_name, connector_name)
-        # Clear the connector from cache
-        self._connector_service.clear_trading_connector(account_name, connector_name)
-
-        # Remove from account state
-        if account_name in self.accounts_state and connector_name in self.accounts_state[account_name]:
-            self.accounts_state[account_name].pop(connector_name)
 
     def add_account(self, account_name: str):
         """
@@ -1013,12 +1034,50 @@ class AccountsService:
 
             return portfolio
 
-    def get_portfolio_distribution(self, account_name: Optional[str] = None) -> Dict[str, Any]:
+    def portfolio_credentials(self, account_names=None, connector_names=None):
+        """Inventory by filename only, including connectors which could not start."""
+        registry = self._connector_service
+        active = registry.get_all_trading_connectors()
+        accounts = set(active)
+        try:
+            accounts.update(self.list_accounts())
+        except FileNotFoundError:
+            pass
+        configured = set()
+        for account in accounts:
+            if account_names and account not in account_names:
+                continue
+            names = {name for name, connector in active.get(account, {}).items()
+                     if not registry.is_gateway_connector(connector)}
+            if hasattr(registry, "list_available_credentials"):
+                names.update(registry.list_available_credentials(account))
+            configured.update((account, name) for name in names if not connector_names or name in connector_names)
+        return configured
+
+    def portfolio_gaps(self, state, configured, *, historical=False):
+        missing = [
+            {"account_name": account, "connector_name": name}
+            for account, name in sorted(configured)
+            if name not in state.get(account, {}) or (not historical and (account, name) in self._failed_balances)
+        ]
+        unpriced = [
+            {"account_name": account, "connector_name": name, "token": row["token"]}
+            for account, connectors in state.items()
+            for name, rows in connectors.items()
+            for row in rows
+            if row.get("units") and "price" in row and not (row["price"] and row["price"] > 0)
+        ]
+        if missing or unpriced:
+            return {"missing_balances": missing, "unpriced_tokens": unpriced}
+
+    def get_portfolio_distribution(self, account_name: Optional[str] = None, *, state=None) -> Dict[str, Any]:
         """
         Get portfolio distribution by tokens with percentages.
         Delegates the pure math to PortfolioAnalyticsService (snapshots the live state internally).
         """
-        return self.portfolio_analytics_service.get_portfolio_distribution(self.accounts_state, account_name)
+        if state is None:
+            state = self.get_accounts_state()
+        return self.portfolio_analytics_service.get_portfolio_distribution(state, account_name)
 
     def get_account_distribution(self) -> Dict[str, Any]:
         """

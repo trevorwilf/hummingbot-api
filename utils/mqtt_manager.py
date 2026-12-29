@@ -362,8 +362,7 @@ class MQTTManager:
             return None
 
         # Generate unique reply_to topic
-        timestamp = int(time.time() * 1000)
-        reply_to_topic = f"hummingbot-api/response/{timestamp}"
+        reply_to_topic = f"hummingbot-api/response/{int(time.time() * 1000)}-{uuid.uuid4().hex}"
 
         # Create a future to track the response using the reply_to topic as key
         future = asyncio.Future()
@@ -373,7 +372,6 @@ class MQTTManager:
             # Send the command with custom reply_to
             success = await self._publish_command_with_reply_to(bot_id, command, data, reply_to_topic, qos)
             if not success:
-                self._pending_responses.pop(reply_to_topic, None)
                 return None
 
             # Wait for response with timeout
@@ -382,13 +380,13 @@ class MQTTManager:
                 return response
             except asyncio.TimeoutError:
                 logger.warning(f"⏰ Timeout waiting for response from {bot_id} for command '{command}' on {reply_to_topic}")
-                self._pending_responses.pop(reply_to_topic, None)
                 return None
 
         except Exception as e:
             logger.error(f"Error sending command and waiting for response: {e}")
-            self._pending_responses.pop(reply_to_topic, None)
             return None
+        finally:
+            self._pending_responses.pop(reply_to_topic, None)
 
     async def publish_command_with_ack(
         self,
@@ -485,7 +483,7 @@ class MQTTManager:
             "header": {
                 "timestamp": int(time.time() * 1000),  # Milliseconds
                 "reply_to": reply_to,  # Custom reply_to topic
-                "msg_id": int(time.time() * 1000),
+                "msg_id": uuid.uuid4().int,
                 "node_id": "hummingbot-api",
                 "agent": "hummingbot-api",
                 "properties": {},
@@ -525,8 +523,8 @@ class MQTTManager:
         message = {
             "header": {
                 "timestamp": int(time.time() * 1000),  # Milliseconds
-                "reply_to": f"hummingbot-api-response-{int(time.time() * 1000)}",  # Unique response topic
-                "msg_id": int(time.time() * 1000),
+                "reply_to": f"hummingbot-api-response-{uuid.uuid4().hex}",
+                "msg_id": uuid.uuid4().int,
                 "node_id": "hummingbot-api",
                 "agent": "hummingbot-api",
                 "properties": {},

@@ -33,6 +33,7 @@ class Subscription:
     # State tracking
     last_sent_candle_ts: Optional[float] = None
     last_sent_ob_uid: Optional[int] = None
+    book_source: object = field(default=None, repr=False)
     task: Optional[asyncio.Task] = field(default=None, repr=False)
     # Trades-specific
     event_forwarder: Optional[SourceInfoEventForwarder] = field(default=None, repr=False)
@@ -128,6 +129,8 @@ class WebSocketManager:
                 await self._market_data_service.get_candles_feed(config)
             else:
                 # Both order_book and trades need the order book initialized
+                if sub_type == "order_book":
+                    sub.book_source = self._book_source(connector)
                 ready = await self._market_data_service.initialize_order_book(connector, trading_pair)
         except Exception as e:
             if not polled_book:
@@ -148,7 +151,7 @@ class WebSocketManager:
         if sub_type == "candles":
             sub.task = asyncio.create_task(self._candles_push_loop(websocket, sub))
         elif sub_type == "order_book":
-            sub.task = asyncio.create_task(self._order_book_push_loop(websocket, sub))
+            sub.task = asyncio.create_task(self._order_book_push_loop(websocket, sub, subs))
         else:  # trades
             self._attach_trade_listener(sub)
             sub.task = asyncio.create_task(self._trades_push_loop(websocket, sub))
@@ -235,13 +238,31 @@ class WebSocketManager:
         except asyncio.CancelledError:
             pass
 
-    async def _order_book_push_loop(self, websocket: WebSocket, sub: Subscription):
+    def _book_source(self, name):
+        # The first trading connector takes precedence over the shared public feed.
+        # Do not create a keyless connector just to check for a change.
+        registry = getattr(self._market_data_service, "connector_service", None)
+        if registry is not None:
+            for connectors in registry.get_all_trading_connectors().values():
+                if name in connectors:
+                    return connectors[name]
+
+    async def _order_book_push_loop(self, websocket: WebSocket, sub: Subscription, subs=None):
         polled = str(sub.connector) in ORDERS_ONLY_FROM_BOTS
         last_book = None
         try:
             while True:
                 await asyncio.sleep(sub.update_interval)
                 try:
+                    if subs is not None and self._book_source(sub.connector) is not sub.book_source:
+                        if subs.get(sub.subscription_id) is sub:
+                            subs.pop(sub.subscription_id)
+                            await self._send_or_stop(websocket, sub, "error", {
+                                "type": "error",
+                                "subscription_id": sub.subscription_id,
+                                "message": "Order book connector changed. Please subscribe again.",
+                            })
+                        return
                     ob = self._market_data_service.get_order_book(sub.connector, sub.trading_pair)
                     if ob is None:
                         continue
