@@ -394,6 +394,7 @@ class AccountsService:
         # Snapshot the live dict synchronously (no awaits) so concurrent mutations of
         # accounts_state cannot raise "dictionary changed size during iteration"
         accounts_state_snapshot = {account: dict(connectors) for account, connectors in self.get_accounts_state().items()}
+        sources = dict(self._balance_sources)
 
         try:
             # Generate a single timestamp for this entire snapshot
@@ -407,7 +408,10 @@ class AccountsService:
                 # after all rows are added (one transaction per snapshot).
                 for account_name, connectors in accounts_state_snapshot.items():
                     for connector_name, tokens_info in connectors.items():
-                        if tokens_info and self.accounts_state.get(account_name, {}).get(connector_name) is tokens_info:
+                        # Newer rows of the same connector are no reason to leave it out, a changed or deleted key is.
+                        key = (account_name, connector_name)
+                        if (tokens_info and connector_name in self.accounts_state.get(account_name, {})
+                                and self._balance_sources.get(key) is sources.get(key)):
                             await repository.save_account_state(account_name, connector_name, tokens_info, snapshot_timestamp)
 
         except Exception as e:

@@ -447,6 +447,37 @@ async def test_slow_peer_cannot_republish_a_deleted_or_older_balance(api, schedu
             assert state["kraken"][0]["value"] == 11
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change_key", [False, True])
+async def test_a_refresh_during_the_writing_leaves_no_connector_out_but_a_changed_key_does(api, monkeypatch, change_key):
+    api.active["kraken"], api.active["mexc"] = Exchange(6), Exchange(8)
+    api.exchanges["fake-new"] = Exchange(19)
+    await refresh(api)
+    history, pause = api.service.db_manager, Pause()
+    save = history.save_account_state
+
+    async def save_slowly(account, name, rows, timestamp):
+        await save(account, name, rows, timestamp)
+        if not pause.entered.is_set():
+            await pause()
+
+    monkeypatch.setattr(history, "save_account_state", save_slowly)
+    writing = asyncio.create_task(api.service.dump_account_state())
+    await pause.wait()
+    try:
+        first, = {name for _, name in history.saved}
+        other, = {"kraken", "mexc"} - {first}
+        if change_key:
+            await asyncio.wait_for(replace(api, other, "fake-new"), timeout=3)
+        else:
+            await refresh(api, [other])
+    finally:
+        pause.release.set()
+        await writing
+    assert (ACCOUNT, first) in history.saved
+    assert ((ACCOUNT, other) in history.saved) is not change_key
+
+
 def holding(token, units, price):
     return {"token": token, "units": units, "available_units": units, "price": price, "value": units * price}
 
