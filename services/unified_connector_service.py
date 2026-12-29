@@ -958,7 +958,7 @@ class UnifiedConnectorService:
             for (account_name, connector_name), result in zip(task_keys, results):
                 if isinstance(result, Exception):
                     if connector_name in ORDERS_ONLY_FROM_BOTS:
-                        logger.error("Failed to refresh connector state for %s", connector_name)
+                        logger.error("Failed to refresh connector state for %s (%s)", connector_name, type(result).__name__)
                     else:
                         logger.error(f"Error updating {account_name}/{connector_name}: {result}")
 

@@ -110,13 +110,13 @@ class WebSocketManager:
 
         subs = self._connections.setdefault(conn_id, {})
 
-        # Cancel existing subscription with same id
-        if sub_id in subs:
+        # Keep the running book subscription until we know its replacement is ready.
+        polled_book = sub_type == "order_book" and str(connector) in ORDERS_ONLY_FROM_BOTS
+        if not polled_book and sub_id in subs:
             self._cleanup_subscription(subs.pop(sub_id))
 
         # Start the feed / ensure it exists. For candles, creating the feed also validates
         # the trading pair on first use (cache hit afterwards); an invalid pair raises ValueError.
-        polled_book = sub_type == "order_book" and str(connector) in ORDERS_ONLY_FROM_BOTS
         try:
             if sub_type == "candles":
                 config = CandlesConfig(
@@ -136,9 +136,12 @@ class WebSocketManager:
             # A connector exception can contain private request details.
             ready = False
 
-        if polled_book and not ready:
-            await self._send_error(websocket, f"Could not initialize the order book for {connector}/{trading_pair}.")
-            return
+        if polled_book:
+            if not ready:
+                await self._send_error(websocket, f"Could not initialize the order book for {connector}/{trading_pair}.")
+                return
+            if sub_id in subs:
+                self._cleanup_subscription(subs.pop(sub_id))
 
         # Spawn push loop / listener
         if sub_type == "candles":
@@ -233,7 +236,7 @@ class WebSocketManager:
 
     async def _order_book_push_loop(self, websocket: WebSocket, sub: Subscription):
         polled = str(sub.connector) in ORDERS_ONLY_FROM_BOTS
-        last_empty_sides = None
+        last_book = None
         try:
             while True:
                 await asyncio.sleep(sub.update_interval)
@@ -244,21 +247,20 @@ class WebSocketManager:
                     # Change detection via last_diff_uid (updates on every incremental diff)
                     uid = getattr(ob, "last_diff_uid", None) or getattr(ob, "snapshot_uid", None)
                     unchanged = uid is not None and uid == sub.last_sent_ob_uid
-                    if polled:
-                        # A stale book can be cleared and refilled without a new exchange update id.
-                        bid_rows, ask_rows = ob.snapshot
-                        empty_sides = (bid_rows.empty, ask_rows.empty)
-                        unchanged = unchanged and empty_sides == last_empty_sides
-                        last_empty_sides = empty_sides
-                    if unchanged:
-                        continue
-                    if uid is not None:
-                        sub.last_sent_ob_uid = uid
-
                     if not polled:
-                        bid_rows, ask_rows = ob.snapshot
+                        if unchanged:
+                            continue
+                        if uid is not None:
+                            sub.last_sent_ob_uid = uid
+
+                    bid_rows, ask_rows = ob.snapshot
                     bids = [] if polled and bid_rows.empty else bid_rows.head(sub.depth)[["price", "amount"]].values.tolist()
                     asks = [] if polled and ask_rows.empty else ask_rows.head(sub.depth)[["price", "amount"]].values.tolist()
+                    if polled:
+                        # A clear and refill can both fall between reads with the same update id.
+                        book = (bid_rows.empty, ask_rows.empty, bids, asks)
+                        if unchanged and book == last_book:
+                            continue
 
                     sent = await self._send_or_stop(websocket, sub, "order_book", {
                         "type": "order_book",
@@ -268,6 +270,9 @@ class WebSocketManager:
                     })
                     if not sent:
                         break
+                    if polled:
+                        sub.last_sent_ob_uid = uid
+                        last_book = book
                 except Exception as e:
                     logger.error(f"Order book push error [{sub.subscription_id}]: {e}")
         except asyncio.CancelledError:

@@ -5,6 +5,7 @@ import logging
 from contextlib import asynccontextmanager
 from decimal import Decimal
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from hummingbot.client.config.config_helpers import get_connector_class
@@ -184,6 +185,36 @@ async def test_prices_route_returns_only_requested_finite_prices_from_one_batch(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name", EXCHANGES)
+async def test_prices_route_times_out_and_cancels_a_silent_batch(name, monkeypatch):
+    class Silent(LastTrades):
+        async def get_fresh_mid_prices(self, trading_pairs):
+            self.calls.append(("quotes", list(trading_pairs)))
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                self.calls.append("cancelled")
+                raise
+
+    timeouts = []
+
+    async def short_wait(fut, timeout):
+        timeouts.append(timeout)
+        return await asyncio.wait_for(fut, timeout=0.05)
+
+    monkeypatch.setattr("services.polled_connectors.asyncio", SimpleNamespace(wait_for=short_wait))
+    connector = Silent()
+    service = accounts_for(**{name: connector})
+    pairs = [PAIR, "ETH-USD"]
+    request = PriceRequest(connector_name=name, trading_pairs=pairs)
+    async with asyncio.timeout(2):
+        result = await get_prices(request, service._market_data_service)
+    assert timeouts == [10]
+    assert connector.calls == [("quotes", pairs), "cancelled"]
+    assert result.prices == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", EXCHANGES)
 async def test_older_engine_gives_no_prices_even_when_last_trades_exist(name):
     connector = LastTrades()
     service = accounts_for(**{name: connector})
@@ -246,6 +277,7 @@ async def test_bulk_refresh_logs_a_polled_failure_once_without_account_or_except
     assert connector.calls == ["refresh"]
     messages = [record.getMessage() for record in caplog.records if record.name == "services.unified_connector_service"]
     assert len(messages) == 1 and "webull" in messages[0]
+    assert "OSError" in messages[0]
     assert ACCOUNT not in caplog.text
     assert "made-up private detail" not in caplog.text
 
@@ -316,6 +348,7 @@ async def test_failed_balance_refresh_omits_only_that_exchange_until_recovery(na
     }]
     assert len(messages) == 1
     assert name in messages[0] and "balance" in messages[0].lower()
+    assert "refresh" in messages[0] and "OSError" in messages[0]
     assert "made-up private detail" not in caplog.text
 
     connector.failure = None
@@ -330,6 +363,91 @@ async def test_failed_balance_refresh_omits_only_that_exchange_until_recovery(na
     assert service.db_manager.rows[ACCOUNT, name][0]["value"] == 91.5
 
 
+class Reloaded(Polled):
+    async def _initialize_trading_pair_symbol_map(self):
+        pass
+
+    async def _update_trading_rules(self):
+        pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", EXCHANGES)
+async def test_failed_credential_reload_omits_balances_before_the_next_scheduled_read(name, monkeypatch, caplog):
+    service = accounts_for(**{name: Polled(), "kraken": LastTrades()})
+    assert (await refresh(service))[name][0]["value"] == 61
+    registry = service._connector_service
+    registry._connector_locks = {}
+    registry._orders_recorders = {}
+    registry._funding_recorders = {}
+    registry._metrics_collectors = {}
+    registry.secrets_manager = None
+    replacement = Reloaded()
+    replacement.failure = OSError("made-up private detail")
+    registry._create_trading_connector = lambda account_name, connector_name: replacement
+    path = f"credentials/{ACCOUNT}/connectors/{name}.yml"
+
+    # Exercise the real stop and replacement, keeping all credential operations in memory.
+    with (
+        patch("services.accounts_service.fs_util", autospec=True) as files,
+        patch("services.unified_connector_service.BackendAPISecurity", autospec=True) as security,
+        patch("services.unified_connector_service.AllConnectorSettings.get_connector_config_keys", autospec=True),
+        patch("services.unified_connector_service.HummingbotAPIConfigAdapter", autospec=True),
+        caplog.at_level(logging.WARNING),
+    ):
+        files.path_exists.return_value = True
+        files.read_file.return_value = "made-up original"
+        security.login_account.return_value = True
+        caplog.clear()
+        with pytest.raises(OSError, match="made-up private detail"):
+            await service.add_credentials(ACCOUNT, name, {})
+        security.update_connector_keys.assert_called_once()
+        files.ensure_file_and_dump_text.assert_called_once_with(path, "made-up original")
+
+    assert replacement.calls == ["refresh"]
+    assert not registry.is_trading_connector_initialized(ACCOUNT, name)
+    messages = [record.getMessage() for record in caplog.records if record.name == "services.accounts_service"]
+    assert len(messages) == 1 and name in messages[0] and "OSError" in messages[0]
+    assert ACCOUNT not in caplog.text
+    assert "made-up private detail" not in caplog.text
+    assert set((await get_portfolio_state(PortfolioStateFilterRequest(), service))[ACCOUNT]) == {"kraken"}
+    assert await refresh(service, connector_names=[name]) == {}
+    monkeypatch.setattr("services.accounts_service.AccountRepository", Repository)
+    service.db_manager = History()
+    await service.dump_account_state()
+    assert set(service.db_manager.rows) == {(ACCOUNT, "kraken")}
+
+    recovered = Polled()
+    recovered.balances = {"BTC": Decimal("3")}
+    registry._trading_connectors[ACCOUNT][name] = recovered
+    assert (await refresh(service))[name][0]["value"] == 91.5
+
+
+@pytest.mark.asyncio
+async def test_initialization_failure_before_balances_reports_only_the_operation_and_error_type(caplog):
+    service = accounts_for(webull=Polled())
+    assert (await refresh(service))["webull"][0]["value"] == 61
+    registry = service._connector_service
+    registry.clear_trading_connector(ACCOUNT, "webull")
+    registry._connector_locks = {}
+    registry.list_available_credentials = lambda account_name: ["webull"]
+    service.list_accounts = lambda: [ACCOUNT]
+
+    def unavailable(account_name, connector_name):
+        raise ValueError("made-up private detail")
+
+    registry._create_trading_connector = unavailable
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        await service.check_all_connectors()
+    assert service.get_accounts_state()[ACCOUNT] == {}
+    messages = [record.getMessage() for record in caplog.records if record.name == "services.accounts_service"]
+    assert len(messages) == 1
+    assert "initialize" in messages[0] and "webull" in messages[0] and "ValueError" in messages[0]
+    assert ACCOUNT not in caplog.text
+    assert "made-up private detail" not in caplog.text
+
+
 @pytest.mark.asyncio
 async def test_failed_balance_read_while_reloading_a_connector_also_removes_old_rows(monkeypatch, caplog):
     quoting, release = asyncio.Event(), asyncio.Event()
@@ -339,13 +457,6 @@ async def test_failed_balance_read_while_reloading_a_connector_also_removes_old_
             quoting.set()
             await release.wait()
             return await super().get_fresh_mid_prices(trading_pairs)
-
-    class Reloaded(Polled):
-        async def _initialize_trading_pair_symbol_map(self):
-            pass
-
-        async def _update_trading_rules(self):
-            pass
 
     service = accounts_for(webull=Original(), kraken=LastTrades())
     release.set()
@@ -377,6 +488,7 @@ async def test_failed_balance_read_while_reloading_a_connector_also_removes_old_
     assert set(service.db_manager.rows) == {(ACCOUNT, "kraken")}
     messages = [record.getMessage() for record in caplog.records if record.name == "services.accounts_service"]
     assert len(messages) == 1 and "webull" in messages[0] and "balance" in messages[0].lower()
+    assert "initialize" in messages[0] and "OSError" in messages[0]
     assert ACCOUNT not in caplog.text
     assert "made-up private detail" not in caplog.text
 
@@ -481,8 +593,10 @@ def book(uid, bid=None):
 @pytest.mark.parametrize("name", ["crypto_com", "kraken"])
 async def test_live_book_reports_empty_and_filled_again_at_the_same_id_only_for_polled(name):
     full, empty, refilled = book(7, 10), book(7), book(7, 12)
-    assert {item.last_diff_uid or item.snapshot_uid for item in (full, empty, refilled)} == {7}
-    market = Books([full, full, empty, empty, refilled, refilled, book(8, 15)])
+    # The next clear and refill happen between two looks at the book.
+    changed = book(7, 14)
+    assert {item.last_diff_uid or item.snapshot_uid for item in (full, empty, refilled, changed)} == {7}
+    market = Books([full, full, empty, empty, refilled, refilled, changed, changed, book(8, 15)])
     manager = WebSocketManager(market)
     socket = Socket()
     sub_id = f"order_book_{name}_{PAIR}"
@@ -499,9 +613,50 @@ async def test_live_book_reports_empty_and_filled_again_at_the_same_id_only_for_
     expected = [{"bids": [[10, 2]], "asks": [[11, 3]]}]
     if name == "crypto_com":
         expected.extend([{"bids": [], "asks": []}, {"bids": [[12, 2]], "asks": [[13, 3]]}])
+        expected.append({"bids": [[14, 2]], "asks": [[15, 3]]})
     expected.append({"bids": [[15, 2]], "asks": [[16, 3]]})
     assert [frame["data"] for frame in socket.frames[1:]] == expected
     assert all(frame["type"] == "order_book" and frame["subscription_id"] == sub_id for frame in socket.frames[1:])
+
+
+@pytest.mark.asyncio
+async def test_refused_repeat_keeps_the_existing_book_stream_until_a_successful_replacement():
+    market, socket = Books([book(7)]), Socket()
+    manager = WebSocketManager(market)
+    request = {"type": "order_book", "connector": "crypto_com", "trading_pair": PAIR,
+               "update_interval": 0.25, "depth": 1}
+    sub_id = f"order_book_crypto_com_{PAIR}"
+    confirmation = {"type": "subscribed", "subscription_id": sub_id}
+    try:
+        await manager.handle_subscribe("client", socket, request)
+        original = manager._connections["client"][sub_id]
+        await asyncio.wait_for(market.finished.wait(), timeout=5)
+        assert socket.frames[0] == confirmation
+        assert socket.frames[1]["data"] == {"bids": [], "asks": []}
+
+        request["depth"] = 2
+        market.ready = False
+        await manager.handle_subscribe("client", socket, request)
+        assert [frame["type"] for frame in socket.frames] == ["subscribed", "order_book", "error"]
+        assert manager._connections["client"].get(sub_id) is original
+        assert original.depth == 1
+
+        market.finished.clear()
+        market.books = iter([book(7, 12)])
+        await asyncio.wait_for(market.finished.wait(), timeout=5)
+        assert len(socket.frames) == 4
+        assert socket.frames[-1]["subscription_id"] == sub_id
+        assert socket.frames[-1]["data"] == {"bids": [[12, 2]], "asks": [[13, 3]]}
+
+        market.ready = True
+        await manager.handle_subscribe("client", socket, request)
+        await asyncio.sleep(0)
+        assert original.task.done()
+        assert manager._connections["client"][sub_id].depth == 2
+        assert socket.frames[-1] == confirmation
+    finally:
+        manager.shutdown()
+        await asyncio.sleep(0)
 
 
 @pytest.mark.asyncio

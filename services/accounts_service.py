@@ -258,9 +258,11 @@ class AccountsService:
     def _polled_balance_locks(self):
         return defaultdict(asyncio.Lock)
 
-    def _omit_polled_balances(self, account_name: str, connector_name: str):
+    def _omit_polled_balances(self, account_name: str, connector_name: str, operation: str, error: BaseException):
         self.accounts_state.get(account_name, {}).pop(connector_name, None)
-        logger.warning("Failed to refresh balances for %s, omitting it from account state", connector_name)
+        # Exception text can contain private request details.
+        logger.warning("Failed to %s for %s (%s), omitting balances from account state",
+                       operation, connector_name, type(error).__name__)
 
     async def _update_polled_balances(self, connector, connector_name: str, account_name: str, *, full_refresh: bool):
         # A scheduled read and a portfolio request can overlap. Publish each result under the same lock as
@@ -273,7 +275,7 @@ class AccountsService:
                 else:
                     rows = await self._get_connector_tokens_info(connector, connector_name)
             except (Exception, asyncio.CancelledError) as error:
-                self._omit_polled_balances(account_name, connector_name)
+                self._omit_polled_balances(account_name, connector_name, "refresh account state", error)
                 if isinstance(error, asyncio.CancelledError):
                     raise
             else:
@@ -483,7 +485,7 @@ class AccountsService:
             except Exception as e:
                 if connector_name in ORDERS_ONLY_FROM_BOTS:
                     # Initialization reads balances too. A failed connector won't be in the subsequent refresh.
-                    self._omit_polled_balances(account_name, connector_name)
+                    self._omit_polled_balances(account_name, connector_name, "initialize connector", e)
                 else:
                     logger.error(f"Error initializing connector {connector_name} for account {account_name}: {e}")
 
@@ -768,7 +770,15 @@ class AccountsService:
 
             await self.update_account_state()
         except Exception as e:
-            logger.error(f"Error adding connector credentials for account {account_name}: {e}")
+            if connector_name in ORDERS_ONLY_FROM_BOTS:
+                # A failed replacement leaves no connector for a portfolio refresh to visit.
+                # Validation can also fail before the running connector is stopped.
+                if not self._connector_service.is_trading_connector_initialized(account_name, connector_name):
+                    self._omit_polled_balances(account_name, connector_name, "reload connector", e)
+                else:
+                    logger.error("Failed to update credentials for %s (%s)", connector_name, type(e).__name__)
+            else:
+                logger.error(f"Error adding connector credentials for account {account_name}: {e}")
             # Roll back the file write. For a brand-new creation, delete the partial file. For an
             # update, update_connector_keys overwrote the previous (valid) credentials in-place, so
             # we restore the captured original content to keep the file byte-for-byte intact.
