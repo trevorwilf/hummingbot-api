@@ -36,6 +36,7 @@ class Subscription:
     book_source: object = field(default=None, repr=False)
     task: Optional[asyncio.Task] = field(default=None, repr=False)
     # Trades-specific
+    trade_book: object = field(default=None, repr=False)
     event_forwarder: Optional[SourceInfoEventForwarder] = field(default=None, repr=False)
     trade_buffer: List = field(default_factory=list)
 
@@ -129,8 +130,7 @@ class WebSocketManager:
                 await self._market_data_service.get_candles_feed(config)
             else:
                 # Both order_book and trades need the order book initialized
-                if sub_type == "order_book":
-                    sub.book_source = self._book_source(connector)
+                sub.book_source = self._book_source(connector)
                 ready = await self._market_data_service.initialize_order_book(connector, trading_pair)
         except Exception as e:
             if not polled_book:
@@ -153,8 +153,11 @@ class WebSocketManager:
         elif sub_type == "order_book":
             sub.task = asyncio.create_task(self._order_book_push_loop(websocket, sub, subs))
         else:  # trades
+            if self._book_source(connector) is not sub.book_source:
+                await self._send_error(websocket, "Order book connector changed. Please subscribe again.")
+                return
             self._attach_trade_listener(sub)
-            sub.task = asyncio.create_task(self._trades_push_loop(websocket, sub))
+            sub.task = asyncio.create_task(self._trades_push_loop(websocket, sub, subs))
 
         subs[sub_id] = sub
 
@@ -247,6 +250,19 @@ class WebSocketManager:
                 if name in connectors:
                     return connectors[name]
 
+    async def _end_if_book_changed(self, websocket, sub, subs):
+        if subs is None or self._book_source(sub.connector) is sub.book_source:
+            return False
+        if subs.get(sub.subscription_id) is sub:
+            subs.pop(sub.subscription_id)
+            self._detach_trade_listener(sub)
+            await self._send_or_stop(websocket, sub, "error", {
+                "type": "error",
+                "subscription_id": sub.subscription_id,
+                "message": "Order book connector changed. Please subscribe again.",
+            })
+        return True
+
     async def _order_book_push_loop(self, websocket: WebSocket, sub: Subscription, subs=None):
         polled = str(sub.connector) in ORDERS_ONLY_FROM_BOTS
         last_book = None
@@ -254,14 +270,7 @@ class WebSocketManager:
             while True:
                 await asyncio.sleep(sub.update_interval)
                 try:
-                    if subs is not None and self._book_source(sub.connector) is not sub.book_source:
-                        if subs.get(sub.subscription_id) is sub:
-                            subs.pop(sub.subscription_id)
-                            await self._send_or_stop(websocket, sub, "error", {
-                                "type": "error",
-                                "subscription_id": sub.subscription_id,
-                                "message": "Order book connector changed. Please subscribe again.",
-                            })
+                    if await self._end_if_book_changed(websocket, sub, subs):
                         return
                     ob = self._market_data_service.get_order_book(sub.connector, sub.trading_pair)
                     if ob is None:
@@ -319,23 +328,25 @@ class WebSocketManager:
 
         sub.event_forwarder = SourceInfoEventForwarder(on_trade)
         ob.add_listener(OrderBookEvent.TradeEvent, sub.event_forwarder)
+        sub.trade_book = ob
         logger.info(f"Attached trade listener for {sub.connector}/{sub.trading_pair}")
 
     def _detach_trade_listener(self, sub: Subscription):
         if not sub.event_forwarder:
             return
         try:
-            ob = self._market_data_service.get_order_book(sub.connector, sub.trading_pair)
-            if ob:
-                ob.remove_listener(OrderBookEvent.TradeEvent, sub.event_forwarder)
+            sub.trade_book.remove_listener(OrderBookEvent.TradeEvent, sub.event_forwarder)
         except Exception as e:
             logger.error(f"Error detaching trade listener: {e}")
         sub.event_forwarder = None
+        sub.trade_book = None
 
-    async def _trades_push_loop(self, websocket: WebSocket, sub: Subscription):
+    async def _trades_push_loop(self, websocket: WebSocket, sub: Subscription, subs=None):
         try:
             while True:
                 await asyncio.sleep(sub.update_interval)
+                if await self._end_if_book_changed(websocket, sub, subs):
+                    return
                 if not sub.trade_buffer:
                     continue
                 try:

@@ -81,9 +81,9 @@ async def get_portfolio_history(
 
     Using larger intervals significantly reduces response size and improves performance.
 
-    Optional @incomplete describes the latest pass. On individual history items it
-    compares the stored rows with today's configured connectors. Historical key
-    changes and successful empty balances cannot be inferred from missing rows.
+    Optional @incomplete describes the latest pass. Individual history items can
+    report only unpriced tokens from the stored rows. An absent row can mean a
+    successful empty read or a connector that was not configured at the time.
 
     Args:
         filter_request: JSON payload with filtering criteria (account_names, connector_names,
@@ -114,7 +114,7 @@ async def get_portfolio_history(
         history = []
         for item in data:
             state = _selected_state(item.get("state", {}), filter_request)
-            snapshot_gaps = accounts_service.portfolio_gaps(state, configured, historical=True)
+            snapshot_gaps = accounts_service.portfolio_gaps(state)
             history.append(_with_gaps({**item, "state": state}, snapshot_gaps))
 
         return PortfolioHistoryPage(
@@ -189,6 +189,9 @@ async def get_accounts_distribution(
     Get portfolio distribution by accounts with percentages.
 
     Returns:
-        Dictionary with account distribution including percentages, values, and breakdown by connectors
+        Account percentages, values and breakdown by connector. Optional
+        @incomplete lists missing balances and unpriced tokens on the latest pass.
     """
-    return accounts_service.get_account_distribution()
+    state = accounts_service.get_accounts_state()
+    distribution = accounts_service.get_account_distribution(state=state)
+    return _with_gaps(distribution, accounts_service.portfolio_gaps(state, accounts_service.portfolio_credentials()))

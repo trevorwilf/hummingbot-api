@@ -6,6 +6,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from functools import cached_property
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import HTTPException
@@ -762,6 +763,32 @@ class AccountsService:
         from services.unified_connector_service import UnifiedConnectorService
         return UnifiedConnectorService.get_connector_config_map(connector_name)
 
+    @cached_property
+    def _credential_originals(self):
+        """Last committed file (or absence) across overlapping saves of the same key."""
+        return {}
+
+    @staticmethod
+    def _credential_backup(path):
+        if not fs_util.path_exists(path):
+            return None
+        try:
+            return fs_util.read_file(path)
+        except UnicodeDecodeError:
+            # A damaged file can still be replaced and restored if the new key fails.
+            return Path(fs_util._get_full_path(path)).read_bytes()
+
+    @staticmethod
+    def _restore_credential(path, original):
+        if original is None:
+            if fs_util.path_exists(path):
+                directory, name = path.rsplit("/", 1)
+                fs_util.delete_file(directory=directory, file_name=name)
+        elif isinstance(original, bytes):
+            Path(fs_util._get_full_path(path)).write_bytes(original)
+        else:
+            fs_util.ensure_file_and_dump_text(path, original)
+
     async def add_credentials(self, account_name: str, connector_name: str, credentials: dict):
         """
         Add or update connector credentials and initialize the connector with validation.
@@ -774,44 +801,46 @@ class AccountsService:
         validate_safe_name(account_name, "account name")
         validate_safe_name(connector_name, "connector name")
 
-        # Capture the original credential file BEFORE the in-place overwrite performed by
-        # update_connector_keys. This determines whether a failure is a brand-new CREATE
-        # (rollback the partial file) or an UPDATE (restore the previous file byte-for-byte).
+        key = (account_name, connector_name)
         credentials_path = f"credentials/{account_name}/connectors/{connector_name}.yml"
-        credentials_existed = fs_util.path_exists(credentials_path)
-        original_content = fs_util.read_file(credentials_path) if credentials_existed else None
+        before = self._credential_backup(credentials_path)
+        saved = False
 
-        # Drop the previous account's balances before either shutdown or startup can yield.
-        # A read awaiting the old connector must not hold up the new connector's refresh.
-        self._forget_balances(account_name, connector_name)
-        self._balance_locks.pop((account_name, connector_name), None)
+        def on_saved():
+            nonlocal saved
+            saved = True
+            # Superseding a pending save transfers responsibility for its rollback.
+            self._credential_originals.setdefault(key, before)
+            self._forget_balances(account_name, connector_name)
+            self._balance_locks.pop(key, None)
+
         try:
-            # Update the connector keys (this saves the credentials to file and validates them)
-            await self._connector_service.update_connector_keys(account_name, connector_name, credentials)
+            await self._connector_service.update_connector_keys(
+                account_name, connector_name, credentials, on_saved=on_saved)
         except ConnectorChangedError:
             # The newer writer owns the file and the balance state.
             raise
-        except Exception as e:
+        except (Exception, asyncio.CancelledError) as e:
+            if not saved:
+                # Local validation or a partial write did not retire the current
+                # connector. Preserve any earlier request still validating its key.
+                if self._credential_backup(credentials_path) != before:
+                    self._restore_credential(credentials_path, before)
+                raise
             if connector_name in ORDERS_ONLY_FROM_BOTS:
-                # A failed replacement leaves no connector for a portfolio refresh to visit.
-                # Validation can also fail before the running connector is stopped.
-                if not self._connector_service.is_trading_connector_initialized(account_name, connector_name):
-                    self._omit_polled_balances(account_name, connector_name, "reload connector", e)
-                else:
-                    logger.error("Failed to update credentials for %s (%s)", connector_name, type(e).__name__)
+                self._omit_polled_balances(account_name, connector_name, "reload connector", e)
             else:
                 logger.error(f"Error adding connector credentials for account {account_name}: {e}")
-            # Roll back the file write. For a brand-new creation, delete the partial file. For an
-            # update, update_connector_keys overwrote the previous (valid) credentials in-place, so
-            # we restore the captured original content to keep the file byte-for-byte intact.
-            if not credentials_existed:
+            original = self._credential_originals.pop(key)
+            if original is None:
                 await self.delete_credentials(account_name, connector_name)
-            elif original_content is not None:
-                fs_util.ensure_file_and_dump_text(credentials_path, original_content)
-            raise e
+            else:
+                self._restore_credential(credentials_path, original)
+            raise
 
         # The validated key is committed. A failure refreshing unrelated balances
         # must not restore an older file over a later write.
+        self._credential_originals.pop(key)
         await self.update_account_state()
 
     @staticmethod
@@ -849,8 +878,10 @@ class AccountsService:
         if fs_util.path_exists(f"credentials/{account_name}/connectors/{connector_name}.yml"):
             fs_util.delete_file(directory=f"credentials/{account_name}/connectors", file_name=f"{connector_name}.yml")
 
+        key = (account_name, connector_name)
+        self._credential_originals.pop(key, None)
         self._forget_balances(account_name, connector_name)
-        self._balance_locks.pop((account_name, connector_name), None)
+        self._balance_locks.pop(key, None)
         # Stop also invalidates any pending start, even if no connector is cached.
         await self._connector_service.stop_trading_connector(account_name, connector_name)
 
@@ -881,18 +912,15 @@ class AccountsService:
         :return:
         """
         validate_safe_name(account_name, "account name")
-        # Stop all connectors for this account
-        for connector_name in self._connector_service.list_account_connectors(account_name):
-            await self._connector_service.stop_trading_connector(account_name, connector_name)
-        # Clear all connectors for this account from cache
-        self._connector_service.clear_trading_connector(account_name)
-
-        # Delete account folder
+        # Invalidate snapshots and rollback copies before any network stop can yield.
+        self.accounts_state.pop(account_name, None)
+        for mapping in (self._credential_originals, self._balance_locks, self._balance_sources):
+            for key in list(mapping):
+                if key[0] == account_name:
+                    mapping.pop(key)
+                    self._failed_balances.discard(key)
+        await self._connector_service.stop_account_connectors(account_name)
         fs_util.delete_folder('credentials', account_name)
-
-        # Remove from account state
-        if account_name in self.accounts_state:
-            self.accounts_state.pop(account_name)
 
     async def get_account_current_state(self, account_name: str) -> Dict[str, List[Dict]]:
         """
@@ -1054,18 +1082,21 @@ class AccountsService:
             configured.update((account, name) for name in names if not connector_names or name in connector_names)
         return configured
 
-    def portfolio_gaps(self, state, configured, *, historical=False):
-        missing = [
-            {"account_name": account, "connector_name": name}
-            for account, name in sorted(configured)
-            if name not in state.get(account, {}) or (not historical and (account, name) in self._failed_balances)
-        ]
+    def portfolio_gaps(self, state, configured=None):
         unpriced = [
             {"account_name": account, "connector_name": name, "token": row["token"]}
             for account, connectors in state.items()
             for name, rows in connectors.items()
             for row in rows
             if row.get("units") and "price" in row and not (row["price"] and row["price"] > 0)
+        ]
+        # History stores neither the key inventory nor successful empty reads.
+        if configured is None:
+            return {"unpriced_tokens": unpriced} if unpriced else None
+        missing = [
+            {"account_name": account, "connector_name": name}
+            for account, name in sorted(configured)
+            if name not in state.get(account, {}) or (account, name) in self._failed_balances
         ]
         if missing or unpriced:
             return {"missing_balances": missing, "unpriced_tokens": unpriced}
@@ -1079,12 +1110,14 @@ class AccountsService:
             state = self.get_accounts_state()
         return self.portfolio_analytics_service.get_portfolio_distribution(state, account_name)
 
-    def get_account_distribution(self) -> Dict[str, Any]:
+    def get_account_distribution(self, *, state=None) -> Dict[str, Any]:
         """
         Get portfolio distribution by accounts with percentages.
         Delegates the pure math to PortfolioAnalyticsService (snapshots the live state internally).
         """
-        return self.portfolio_analytics_service.get_account_distribution(self.accounts_state)
+        if state is None:
+            state = self.get_accounts_state()
+        return self.portfolio_analytics_service.get_account_distribution(state)
 
     async def place_trade(self, account_name: str, connector_name: str, trading_pair: str,
                           trade_type: TradeType, amount: Decimal, order_type: OrderType = OrderType.LIMIT,

@@ -15,7 +15,7 @@ import logging
 import time
 from decimal import Decimal
 from functools import cached_property
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from hummingbot.client.config.config_crypt import ETHKeyFileSecretManger
 from hummingbot.client.config.config_helpers import ClientConfigAdapter, api_keys_from_connector_config_map, get_connector_class
@@ -146,6 +146,14 @@ class UnifiedConnectorService:
     def _connector_versions(self):
         return {}
 
+    @cached_property
+    def _stopping_accounts(self):
+        return set()
+
+    def _check_account_available(self, account_name):
+        if account_name in self._stopping_accounts:
+            raise ConnectorChangedError("Account is being removed.")
+
     async def get_trading_connector(
         self,
         account_name: str,
@@ -170,7 +178,8 @@ class UnifiedConnectorService:
         """
         cache_key = f"{account_name}:{connector_name}"
 
-        version = self._connector_versions.get(cache_key)
+        self._check_account_available(account_name)
+        version = self._connector_versions.setdefault(cache_key, object())
         async with self._connector_locks.setdefault(cache_key, asyncio.Lock()):
             if version is not self._connector_versions.get(cache_key):
                 raise ConnectorChangedError("Credentials changed while waiting for the connector.")
@@ -1395,9 +1404,12 @@ class UnifiedConnectorService:
         self,
         account_name: str,
         connector_name: str,
-        keys: dict
+        keys: dict,
+        *,
+        on_saved: Optional[Callable[[], None]] = None,
     ) -> ConnectorBase:
         """Update API keys and recreate connector."""
+        self._check_account_available(account_name)
         if not BackendAPISecurity.login_account(
             account_name=account_name,
             secrets_manager=self.secrets_manager
@@ -1412,6 +1424,9 @@ class UnifiedConnectorService:
             setattr(connector_config, key, value)
 
         BackendAPISecurity.update_connector_keys(account_name, connector_config)
+        # The file write, balance invalidation and version change must not yield.
+        if on_saved is not None:
+            on_saved()
         cache_key = f"{account_name}:{connector_name}"
         version = object()
         try:
@@ -1420,7 +1435,7 @@ class UnifiedConnectorService:
                 raise ConnectorChangedError("Another request changed the credentials.")
             # Creation logs in again and reads the saved file.
             return await self.get_trading_connector(account_name, connector_name)
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             if self._connector_versions[cache_key] is not version:
                 raise ConnectorChangedError("Another request changed the credentials.") from None
             raise
@@ -1435,10 +1450,34 @@ class UnifiedConnectorService:
             self._connector_versions[f"{account_name}:{connector_name}"] = object()
             if account_name in self._trading_connectors:
                 self._trading_connectors[account_name].pop(connector_name, None)
-        elif account_name:
-            self._trading_connectors.pop(account_name, None)
         else:
-            self._trading_connectors.clear()
+            # Includes starts waiting for a lock or a network reply, even before
+            # the account has its first registered connector.
+            for key in self._connector_versions:
+                if not account_name or key.startswith(f"{account_name}:"):
+                    self._connector_versions[key] = object()
+            if account_name:
+                self._trading_connectors.pop(account_name, None)
+            else:
+                self._trading_connectors.clear()
+
+    async def stop_account_connectors(self, account_name: str):
+        """Invalidate all starts before the first stop can yield."""
+        self._check_account_available(account_name)
+        self._stopping_accounts.add(account_name)
+        try:
+            connectors = self.get_account_connectors(account_name)
+            self.clear_trading_connector(account_name)
+            # Once detached, every connector needs its own stop even if a peer fails.
+            results = await asyncio.gather(*(
+                self._stop_retired_connector(account_name, name, connector)
+                for name, connector in connectors.items()
+            ), return_exceptions=True)
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+        finally:
+            self._stopping_accounts.remove(account_name)
 
     def list_account_connectors(self, account_name: str) -> List[str]:
         """List initialized connectors for an account."""
@@ -1542,9 +1581,13 @@ class UnifiedConnectorService:
         self._connector_versions[cache_key] = version
         connector = self._trading_connectors.get(account_name, {}).pop(connector_name, None)
         if connector is not None:
-            async with self._connector_locks.setdefault(cache_key, asyncio.Lock()):
-                await self._stop_connector_services(cache_key, connector)
-            logger.info(f"Stopped trading connector {account_name}/{connector_name}")
+            await self._stop_retired_connector(account_name, connector_name, connector)
+
+    async def _stop_retired_connector(self, account_name, connector_name, connector):
+        cache_key = f"{account_name}:{connector_name}"
+        async with self._connector_locks.setdefault(cache_key, asyncio.Lock()):
+            await self._stop_connector_services(cache_key, connector)
+        logger.info(f"Stopped trading connector {account_name}/{connector_name}")
 
     async def _stop_connector_services(self, cache_key, connector):
         getattr(self, "_loaded_orders", {}).pop(cache_key, None)

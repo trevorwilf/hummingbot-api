@@ -1,4 +1,4 @@
-"""B6-P11. In-memory credentials, connectors, database sessions and broker only."""
+"""B6-P11. Fake credentials, connectors, database sessions and broker only."""
 import asyncio
 import json
 import logging
@@ -25,6 +25,7 @@ from services.ticker_sources import PUBLISHED_PRICE_MAX_AGE, Ticker
 from services.unified_connector_service import ConnectorChangedError, UnifiedConnectorService
 from services.websocket_manager import WebSocketManager
 from utils import mqtt_manager, security
+from utils.file_system import fs_util
 from utils.security import BackendAPISecurity
 
 ACCOUNT = "fake_account"
@@ -141,6 +142,7 @@ def api(monkeypatch):
         path_exists=lambda path: path.split("/")[-1][:-4] in files,
         read_file=lambda path: files[path.split("/")[-1][:-4]],
         delete_file=lambda directory, file_name: files.pop(file_name[:-4]),
+        delete_folder=lambda directory, folder_name: files.clear(),
         ensure_file_and_dump_text=restore,
     )
     monkeypatch.setattr(accounts_service, "fs_util", fs)
@@ -230,6 +232,69 @@ async def test_overlapping_replacements_during_stop_do_not_tear_down_the_winner(
     assert old.stops == 1 and middle.reads == 0 and last.running
     assert api.files["webull"] == "fake-last" and api.active["webull"] is last
 
+    # A later independent failure must roll back to the winner of the overlap.
+    api.exchanges["fake-refused"] = refused = Exchange()
+    refused.failure = ValueError("fake refusal")
+    with pytest.raises(ValueError, match="fake refusal"):
+        await replace(api, "webull", "fake-refused")
+    assert api.files == {"webull": "fake-last"} and not api.active
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing", [False, True])
+async def test_failed_last_save_restores_only_the_committed_file(api, existing):
+    api.exchanges["fake-first"] = first = Exchange()
+    api.exchanges["fake-last"] = last = Exchange()
+    first.failure = last.failure = ValueError("fake refusal")
+    pause = Pause()
+    if existing:
+        api.files["webull"] = "fake-original"
+        api.active["webull"] = old = Exchange(5)
+        old.running = True
+        old.stop_pause = pause
+    else:
+        first.read_pause = pause
+    earlier = asyncio.create_task(replace(api, "webull", "fake-first"))
+    await pause.wait()
+    api.written.clear()
+    later = asyncio.create_task(replace(api, "webull", "fake-last"))
+    try:
+        await asyncio.wait_for(api.written.wait(), timeout=3)
+        assert api.files["webull"] == "fake-last"
+    finally:
+        pause.release.set()
+        results = await asyncio.gather(earlier, later, return_exceptions=True)
+    assert isinstance(results[0], ConnectorChangedError)
+    assert isinstance(results[1], ValueError) and last.reads == 1
+    assert not api.active and not first.running and not last.running
+    assert api.files == ({"webull": "fake-original"} if existing else {})
+    api.exchanges["fake-original"] = recovered = Exchange(5)
+    await api.service.check_all_connectors()
+    assert api.active == ({"webull": recovered} if existing else {})
+    assert recovered.running == existing
+
+
+@pytest.mark.asyncio
+async def test_local_rejection_preserves_running_connector_and_snapshot(api, monkeypatch):
+    api.files["webull"] = "fake-valid"
+    api.active["webull"] = old = Exchange(9)
+    old.running = True
+    rows = (await refresh(api))[ACCOUNT]["webull"]
+
+    class InvalidConfig:
+        def __setattr__(self, name, value):
+            raise ValueError("fake invalid field")
+
+    monkeypatch.setattr(unified_connector_service, "HummingbotAPIConfigAdapter", lambda name: InvalidConfig())
+    with pytest.raises(ValueError, match="fake invalid field"):
+        await replace(api, "webull", "fake-invalid")
+    assert api.files == {"webull": "fake-valid"} and not api.written.is_set()
+    assert api.active["webull"] is old and old.running and old.stops == 0
+    assert api.service.get_accounts_state()[ACCOUNT]["webull"] is rows
+    assert post(api, "/portfolio/distribution", {})["total_portfolio_value"] == 9
+    await api.service.dump_account_state()
+    assert api.service.db_manager.saved[ACCOUNT, "webull"] is rows
+
 
 @pytest.mark.asyncio
 async def test_delete_while_starting_cannot_restore_file_connector_or_history(api):
@@ -271,6 +336,55 @@ async def test_delete_during_scheduled_start_never_admits_the_connector(api):
     assert not api.files and not active.entries
     assert pending.stops == 1 and not pending.running
     assert api.service.accounts_state == {ACCOUNT: {}}
+    assert not api.service.db_manager.saved
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_after_delete", [False, True])
+async def test_account_deletion_invalidates_pending_starts_before_stopping_peers(api, fail_after_delete):
+    api.registry._trading_connectors[ACCOUNT] = active = Admissions()
+    active["kraken"] = peer = Exchange(3)
+    peer.running = True
+    peer.stop_pause = Pause()
+    await refresh(api)
+    api.exchanges["fake-pending"] = pending = Exchange(7)
+    pause = Pause()
+    if fail_after_delete:
+        api.files["webull"] = "fake-original"
+        pending.failure = ValueError("fake refusal")
+        pending.read_pause = pause
+        start = replace(api, "webull", "fake-pending")
+    else:
+        api.files["webull"] = "fake-pending"
+        pending.start_pause = pause
+        start = api.registry.get_trading_connector(ACCOUNT, "webull")
+    starting = asyncio.create_task(start)
+    await pause.wait()
+    deleting = asyncio.create_task(api.service.delete_account(ACCOUNT))
+    try:
+        await peer.stop_pause.wait()
+        if fail_after_delete:
+            peer.stop_pause.release.set()
+            await deleting
+            assert not api.files
+        pause.release.set()
+        with pytest.raises(ConnectorChangedError):
+            await asyncio.wait_for(starting, timeout=3)
+        if not fail_after_delete:
+            with pytest.raises(ConnectorChangedError):
+                await replace(api, "mexc", "fake-during-delete")
+            assert "mexc" not in api.files
+    finally:
+        peer.stop_pause.release.set()
+        pause.release.set()
+        await asyncio.gather(starting, deleting, return_exceptions=True)
+    await deleting
+    assert active.entries == [peer] and peer.stops == 1
+    assert pending.stops == (0 if fail_after_delete else 1) and not pending.running
+    assert not api.files and ACCOUNT not in api.registry.get_all_trading_connectors()
+    await api.service.check_all_connectors()
+    assert await refresh(api) == {}
+    await api.service.dump_account_state()
     assert not api.service.db_manager.saved
 
 
@@ -394,7 +508,6 @@ def test_incomplete_totals_are_visible_on_the_wire_and_respect_filters(api):
     assert distribution["total_portfolio_value"] == 7
     assert page["pagination"]["next_cursor"] == "fake-cursor" and page["pagination"]["has_more"]
     assert page["data"][0]["@incomplete"] == {
-        "missing_balances": [{"account_name": ACCOUNT, "connector_name": "crypto_com"}],
         "unpriced_tokens": [{"account_name": ACCOUNT, "connector_name": "webull", "token": "ETH"}],
     }
     assert set(page["data"][0]["state"][ACCOUNT]) == {"webull"}
@@ -402,6 +515,43 @@ def test_incomplete_totals_are_visible_on_the_wire_and_respect_filters(api):
     api.service.accounts_state[ACCOUNT]["webull"] = []  # successful read of an empty account
     api.service.accounts_state[ACCOUNT]["crypto_com"] = [holding("SOL", 3, 4)]
     assert "@incomplete" not in post(api, "/portfolio/state", filters)
+
+
+def test_history_does_not_infer_failures_from_empty_or_later_accounts(api):
+    api.files.update(webull="fake-empty", crypto_com="fake-later")
+    api.service.accounts_state[ACCOUNT] = {"webull": [], "kraken": [holding("USD", 4, 1)]}
+    past = {"timestamp": "2026-01-01T00:00:00Z", "state": {ACCOUNT: {"kraken": [holding("USD", 4, 1)]}}}
+    api.service.load_account_state_history = AsyncMock(return_value=([past], None, False))
+    page = post(api, "/portfolio/history", {})
+    assert page["@incomplete"] == {
+        "missing_balances": [{"account_name": ACCOUNT, "connector_name": "crypto_com"}],
+        "unpriced_tokens": [],
+    }
+    assert "@incomplete" not in page["data"][0]
+    api.service.accounts_state[ACCOUNT]["crypto_com"] = [holding("USD", 1, 1)]
+    complete = post(api, "/portfolio/history", {})
+    assert "@incomplete" not in complete and complete["data"] == page["data"]
+
+
+@pytest.mark.asyncio
+async def test_account_distribution_omits_retired_rows_and_reports_both_gaps(api):
+    api.files["webull"] = "fake-valid"
+    api.active["webull"] = Exchange(11)
+    await refresh(api)
+    path = "/portfolio/accounts-distribution"
+    complete = api.client.get(path).json()
+    assert complete["total_portfolio_value"] == 11 and "@incomplete" not in complete
+    await api.registry.stop_trading_connector(ACCOUNT, "webull")
+    api.service.accounts_state[ACCOUNT]["kraken"] = [holding("USD", 5, 1), holding("SOL", 3, 0)]
+    response = api.client.get(path)
+    assert response.status_code == 200
+    result = response.json()
+    assert result["total_portfolio_value"] == 5 and result["account_count"] == 1
+    assert result["distribution"][0]["connectors"] == {"kraken": {"value": 5, "percentage": 100}}
+    assert result["@incomplete"] == {
+        "missing_balances": [{"account_name": ACCOUNT, "connector_name": "webull"}],
+        "unpriced_tokens": [{"account_name": ACCOUNT, "connector_name": "kraken", "token": "SOL"}],
+    }
 
 
 @pytest.mark.asyncio
@@ -559,6 +709,56 @@ async def test_unreadable_file_is_isolated_on_login_and_parallel_start(monkeypat
     assert built == ["kraken", "webull"]
 
 
+@pytest.mark.asyncio
+async def test_undecodable_file_survives_failed_repair_then_can_be_replaced(api, tmp_path, monkeypatch, caplog):
+    path = tmp_path / "credentials" / ACCOUNT / "connectors" / "webull.yml"
+    path.parent.mkdir(parents=True)
+    damaged = b"\xff\x00fake-damaged-document"
+    path.write_bytes(damaged)
+    monkeypatch.setattr(fs_util, "base_path", str(tmp_path))
+    monkeypatch.setattr(accounts_service, "fs_util", fs_util)
+    monkeypatch.setattr(unified_connector_service, "fs_util", fs_util)
+    monkeypatch.setattr(unified_connector_service, "BackendAPISecurity", BackendAPISecurity)
+    monkeypatch.setattr(BackendAPISecurity, "validate_password", staticmethod(lambda manager: True))
+    monkeypatch.setattr(BackendAPISecurity, "_secure_configs", {})
+    monkeypatch.setattr(BackendAPISecurity, "_decryption_done", asyncio.Event())
+    monkeypatch.setattr(BackendAPISecurity, "unreadable_credentials", set())
+    monkeypatch.setattr(Security, "secrets_manager", None)
+    monkeypatch.setattr(BackendAPISecurity, "secrets_manager", None)
+    monkeypatch.setattr(security, "update_connector_hb_config", lambda config: None)
+
+    class FakeConfig:
+        def __init__(self, name):
+            self.connector = name
+
+        def generate_yml_output_str_with_comments(self):
+            return f"connector: {self.connector}\nfake_key: {self.fake_key}\n"
+
+    monkeypatch.setattr(unified_connector_service, "HummingbotAPIConfigAdapter", FakeConfig)
+    monkeypatch.setattr(BackendAPISecurity, "load_connector_config_map_from_file",
+                        staticmethod(lambda file: security.read_yml_file(file)["fake_key"]))
+
+    def create(account, name):
+        assert BackendAPISecurity.login_account(account, None)
+        return api.exchanges[BackendAPISecurity._secure_configs[name]]
+
+    api.registry._create_trading_connector = create
+    api.exchanges["fake-refused"] = refused = Exchange()
+    refused.failure = ValueError("fake refusal")
+    api.exchanges["fake-repaired"] = repaired = Exchange(8)
+    assert BackendAPISecurity.login_account(ACCOUNT, None)
+    assert (ACCOUNT, "webull") in BackendAPISecurity.unreadable_credentials
+    with pytest.raises(ValueError, match="fake refusal"):
+        await replace(api, "webull", "fake-refused")
+    assert path.read_bytes() == damaged
+    await replace(api, "webull", "fake-repaired")
+    assert security.read_yml_file(path)["fake_key"] == "fake-repaired"
+    assert (ACCOUNT, "webull") not in BackendAPISecurity.unreadable_credentials
+    assert api.active["webull"] is repaired and repaired.running
+    assert api.service.get_accounts_state()[ACCOUNT]["webull"][0]["value"] == 8
+    assert "fake-damaged-document" not in caplog.text
+
+
 def book():
     result = OrderBook()
     result.apply_snapshot(
@@ -588,6 +788,35 @@ async def test_book_change_ends_only_the_affected_subscription_with_an_error(api
         assert frame["type"] == "error" and frame["subscription_id"] == sub_id
         assert "subscribe" in frame["message"] and "fake-new" not in frame["message"]
         assert sub_id not in manager._connections["fake-client"]
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_idle_trade_subscription_reports_key_change_and_detaches_from_original_book(api):
+    api.active["kraken"] = old = Exchange()
+    old.order_book_tracker = book()
+    listeners = []
+    old.order_book_tracker.order_books[PAIR] = SimpleNamespace(
+        snapshot=old.order_book_tracker.order_books[PAIR].snapshot,
+        add_listener=lambda tag, listener: listeners.append((tag, listener)),
+        remove_listener=lambda tag, listener: listeners.remove((tag, listener)),
+    )
+    api.exchanges["fake-new"] = new = Exchange(5)
+    new.order_book_tracker = book()
+    manager = WebSocketManager(api.service._market_data_service)
+    messages = asyncio.Queue()
+    try:
+        await manager.handle_subscribe("fake-client", SimpleNamespace(send_json=messages.put), {
+            "connector": "kraken", "trading_pair": PAIR, "type": "trades", "update_interval": 0.25})
+        confirmation = await asyncio.wait_for(messages.get(), timeout=3)
+        assert confirmation["type"] == "subscribed" and len(listeners) == 1
+        sub_id = confirmation["subscription_id"]
+        await replace(api, "kraken", "fake-new")
+        frame = await asyncio.wait_for(messages.get(), timeout=3)
+        assert frame["type"] == "error" and frame["subscription_id"] == sub_id
+        assert "subscribe" in frame["message"] and "fake-new" not in frame["message"]
+        assert not listeners and sub_id not in manager._connections["fake-client"]
     finally:
         manager.shutdown()
 
