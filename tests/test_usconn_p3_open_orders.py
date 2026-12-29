@@ -5,6 +5,7 @@ of the bot is known only by its name. The question, the count and the state mach
 the stand-ins of test_retirement_fsm for the bot and Docker. All ids are made up.
 """
 import asyncio
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -34,6 +35,7 @@ from test_retirement_fsm import (  # noqa: F401
 
 POLLED = ["robinhood", "webull", "crypto_com"]
 PAIR = "BTC-USD"
+OTHER_PAIR = "ETH-USD"
 OWN_ID = "0f" * 16
 WITHOUT_ID = "no-client-id:made-up-7"  # what the connectors give for an order without a client order id
 SILENCE = object()
@@ -47,45 +49,56 @@ class PolledAnswerIncompleteError(Exception):
 
 
 class PolledConnector:
-    """Gives one answer after the other, and the last one again and again. It has nothing else that could be asked."""
+    """Gives one answer after the other, and the last one again and again. It has nothing else that could be asked.
+
+    An answer can be a dictionary with one for each pair. It takes ``waits`` seconds in which other things can run, and
+    then ``works`` seconds in which nothing else can."""
 
     client_order_id_prefix = ""
 
-    def __init__(self, *answers):
+    def __init__(self, *answers, waits=0, works=0):
         self.answers = list(answers)
+        self.waits = waits
+        self.works = works
         self.asked = []
         self.given_up = 0
 
     async def open_order_ids_on_exchange(self, trading_pair):
         self.asked.append(trading_pair)
         answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
-        if answer is SILENCE:
+        if isinstance(answer, dict):
+            answer = answer[trading_pair]
+        if answer is SILENCE or self.waits:
             try:
-                await asyncio.Event().wait()
+                await (asyncio.Event().wait() if answer is SILENCE else asyncio.sleep(self.waits))
             except asyncio.CancelledError:
                 self.given_up += 1
                 raise
+        if self.works:
+            time.sleep(self.works)
         if isinstance(answer, Exception):
             raise answer
         return list(answer)
 
 
-def deploy(bots_dir, connector_names):  # noqa: F811
-    """The folder of "bot1" with one controller on each exchange, and the same made-up keys for the bot and the account."""
-    make_deployment_files(bots_dir, "bot1", [f"{name}.yml" for name in connector_names])
+def deploy(bots_dir, markets):  # noqa: F811
+    """The folder of "bot1" with one controller on each market, and the same made-up keys for the bot and the account."""
+    make_deployment_files(bots_dir, "bot1", [f"{name}-{pair}.yml" for name, pair in markets])
     conf = bots_dir / "instances" / "bot1" / "conf"
     (conf / "controllers").mkdir()
-    for name in connector_names:
-        (conf / "controllers" / f"{name}.yml").write_text(yaml.safe_dump({
-            "id": name, "controller_name": "pmm_simple", "connector_name": name, "trading_pair": PAIR}))
+    for name, pair in markets:
+        (conf / "controllers" / f"{name}-{pair}.yml").write_text(yaml.safe_dump({
+            "id": f"{name}-{pair}", "controller_name": "pmm_simple", "connector_name": name, "trading_pair": pair}))
         for keys in (conf / "connectors", bots_dir / "credentials" / "acct" / "connectors"):
             (keys / f"{name}.yml").write_text(f"connector: {name}\n")
 
 
-async def retire(db, bots_dir, connectors, timeouts=FAST):  # noqa: F811
-    """Retire "bot1", which trades on these exchanges. Everything but their answers works and is clean."""
-    deploy(bots_dir, list(connectors))
-    await seed_bot_run(db, markets=[(name, PAIR) for name in connectors])
+async def retire(db, bots_dir, connectors, timeouts=FAST, pairs=(PAIR,)):  # noqa: F811
+    """Retire "bot1", which trades on these exchanges, on each of them with all ``pairs``. Everything but their answers
+    works and is clean."""
+    markets = [(name, pair) for name in connectors for pair in pairs]
+    deploy(bots_dir, markets)
+    await seed_bot_run(db, markets=markets)
     orch = make_orchestrator(db, StubMQTT())
     orch.connector_service = SimpleNamespace(
         get_account_connectors=lambda account: connectors if account == "acct" else {},
@@ -133,6 +146,29 @@ async def test_a_connector_that_does_not_answer_in_time_is_given_up(connector_na
     assert (connector.asked, connector.given_up) == ([PAIR], 1)  # and it does not go on behind the caller's back
 
 
+@pytest.mark.parametrize("connector_name", POLLED)
+async def test_the_caller_says_how_long_to_wait(connector_name):
+    """The same answer comes too late for the one question and in time for the other."""
+    too_late, in_time = PolledConnector([], waits=0.1), PolledConnector([], waits=0.1)
+
+    with pytest.raises(TimeoutError):
+        await open_orders_on_exchange(too_late, connector_name, PAIR, answer_timeout=0.02)
+    assert too_late.given_up == 1  # when the time was over, and not after the answer had come
+
+    assert await open_orders_on_exchange(in_time, connector_name, PAIR, answer_timeout=30) == []
+    assert in_time.given_up == 0
+
+
+@pytest.mark.parametrize("connector_name", POLLED)
+async def test_a_late_answer_does_not_count_if_nothing_could_interrupt_the_connector(connector_name):
+    connector = PolledConnector([], works=0.1)
+
+    with pytest.raises(TimeoutError):
+        await open_orders_on_exchange(connector, connector_name, PAIR, answer_timeout=0.02)
+
+    assert connector.given_up == 0  # it has answered, only too late
+
+
 @pytest.mark.parametrize("connector_name", ["kraken", "mexc"])
 async def test_an_exchange_without_a_question_still_has_none(connector_name):
     connector = PolledConnector([])
@@ -176,6 +212,21 @@ async def test_every_order_of_the_pair_counts_whoever_placed_it(db, bots_dir, co
 
     assert run.retirement_status == RETIREMENT_UNVERIFIED
     assert ev["open_orders_remaining"] == 4
+
+
+@pytest.mark.parametrize("connector_name", POLLED)
+@pytest.mark.parametrize("pair_with_order", [PAIR, OTHER_PAIR])
+async def test_an_order_on_any_pair_of_the_bot_blocks_the_retirement(
+        db, bots_dir, connector_name, pair_with_order):  # noqa: F811
+    """The bot trades two pairs on the exchange, and only one of them has an open order."""
+    connector = PolledConnector({PAIR: [], OTHER_PAIR: [], pair_with_order: [WITHOUT_ID]})
+
+    run, ev = await retire(db, bots_dir, {connector_name: connector}, pairs=(PAIR, OTHER_PAIR))
+
+    assert set(connector.asked) == {PAIR, OTHER_PAIR}
+    assert run.retirement_status == RETIREMENT_UNVERIFIED
+    assert ev["open_orders_remaining"] == 1
+    assert ev["zero_open_orders_basis"] == "timeout"
 
 
 @pytest.mark.parametrize("connector_name", POLLED)

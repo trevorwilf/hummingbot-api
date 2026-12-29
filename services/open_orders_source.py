@@ -87,7 +87,12 @@ async def _polled_open_orders(connector, trading_pair: str, answer_timeout: floa
 
     The open orders list of Webull is documented as delayed. An order can be open there and not be in the list yet, or
     have ended and still be in it. Nothing here can tell."""
-    return await asyncio.wait_for(connector.open_order_ids_on_exchange(trading_pair), timeout=answer_timeout)
+    clock = asyncio.get_running_loop().time
+    deadline = clock() + answer_timeout
+    answer = await asyncio.wait_for(connector.open_order_ids_on_exchange(trading_pair), timeout=answer_timeout)
+    if clock() > deadline:  # wait_for cannot interrupt a connector that works without waiting for anything
+        raise TimeoutError("The connector answered after the time for it was over")
+    return answer
 
 
 _QUESTIONS = {
