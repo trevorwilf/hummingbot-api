@@ -1,7 +1,7 @@
 """Which orders of an account are open on the exchange, asked through the API's own connector (API-3.2).
 
-Only reading. The connectors have no common call for this, so each exchange needs its own question here. One without a
-question cannot be asked, and then nothing is confirmed.
+Only reading. The connectors have no common call for this, except those for US exchanges that only ask over HTTPS. So each
+exchange needs its question here. One without a question cannot be asked, and then nothing is confirmed.
 """
 import asyncio
 import re
@@ -72,13 +72,37 @@ async def _nonkyc_open_orders(connector, trading_pair: str, answer_timeout: floa
     return [order["userProvidedId"] for order in received.values() if _may_be_of(order, symbol)]
 
 
-_QUESTIONS = {"nonkyc": _nonkyc_open_orders}
+async def _polled_open_orders(connector, trading_pair: str, answer_timeout: float) -> List[Optional[str]]:
+    """Asks the connector, which reads the whole list itself: one text for each open order of the pair, passed on as it
+    comes. That is the client order id, or the marker text "no-client-id:" and the id that the exchange gave, for an order
+    without one. Never None, so no order drops out of the count of the retirement.
+
+    The client order ids of these connectors have no prefix to know a bot by (``client_order_id_prefix`` is empty). So every
+    open order of the pair counts for the retirement check, orders of other origin included: one that the owner placed by
+    hand, or another bot on the same account, holds the confirmation back until it is gone.
+
+    A list that the connector cannot read completely raises its PolledAnswerIncompleteError, and one that takes longer than
+    ``answer_timeout`` a TimeoutError. Both go to the caller, for whom the question is then not answered. An empty list
+    means that the exchange has answered completely and shows no open order.
+
+    The open orders list of Webull is documented as delayed. An order can be open there and not be in the list yet, or
+    have ended and still be in it. Nothing here can tell."""
+    return await asyncio.wait_for(connector.open_order_ids_on_exchange(trading_pair), timeout=answer_timeout)
+
+
+_QUESTIONS = {
+    "nonkyc": _nonkyc_open_orders,
+    "robinhood": _polled_open_orders,
+    "webull": _polled_open_orders,
+    "crypto_com": _polled_open_orders,
+}
 
 
 async def open_orders_on_exchange(
     connector: Any, connector_name: str, trading_pair: str, answer_timeout: float
 ) -> List[Optional[str]]:
-    """The client id of every order that is open on the pair; None for one that was placed without an id.
+    """The client id of every order that is open on the pair. For one that was placed without an id it is None, or the
+    marker text of the connectors that ``_polled_open_orders`` asks.
 
     ``answer_timeout`` is the longest wait for one answer, in seconds. A question can need several.
 
