@@ -115,9 +115,9 @@ class FakeConnector:
     def get_available_balance(self, token):
         return self.balances[token]
 
-    async def _get_last_traded_price(self, trading_pair):
-        self.asked_pairs.append(trading_pair)
-        return self.last_prices[trading_pair]
+    async def get_fresh_mid_prices(self, trading_pairs):
+        self.asked_pairs.extend(trading_pairs)
+        return {pair: (Decimal(str(self.last_prices[pair])), 0.0) for pair in trading_pairs if pair in self.last_prices}
 
     async def trading_pair_symbol_map(self):
         self.api_calls.append("symbol map")

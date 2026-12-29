@@ -49,14 +49,10 @@ async def get_portfolio_state(
 
     # Apply connector filter if specified
     if filter_request.connector_names:
-        for account_name, account_data in all_states.items():
-            # Filter connectors directly (they are at the top level of account_data)
-            filtered_connectors = {}
-            for connector_name in filter_request.connector_names:
-                if connector_name in account_data:
-                    filtered_connectors[connector_name] = account_data[connector_name]
-            # Replace account_data with only filtered connectors
-            all_states[account_name] = filtered_connectors
+        return {
+            account_name: {name: account_data[name] for name in filter_request.connector_names if name in account_data}
+            for account_name, account_data in all_states.items()
+        }
 
     return all_states
 

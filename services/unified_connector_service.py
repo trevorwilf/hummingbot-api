@@ -35,6 +35,7 @@ from database.order_status import (
     ORDER_SUBMITTED,
 )
 from services.perpetual_trading_service import sync_position_mode
+from services.polled_connectors import ORDERS_ONLY_FROM_BOTS
 from utils.file_system import fs_util
 from utils.hummingbot_api_config_adapter import HummingbotAPIConfigAdapter
 from utils.security import BackendAPISecurity
@@ -425,6 +426,8 @@ class UnifiedConnectorService:
 
         # Gateway/AMM connectors don't have order book trackers - skip initialization
         if not hasattr(connector, 'order_book_tracker') or connector.order_book_tracker is None:
+            if connector_name in ORDERS_ONLY_FROM_BOTS:
+                return False
             logger.info(f"Connector {connector_name} doesn't have order book tracker (AMM/Gateway) - skipping")
             return True
 
@@ -938,6 +941,8 @@ class UnifiedConnectorService:
                     )
 
         except Exception as e:
+            if connector_name in ORDERS_ONLY_FROM_BOTS:
+                raise
             logger.error(f"Error updating connector state: {e}")
 
     async def update_all_trading_connector_states(self):
@@ -947,12 +952,15 @@ class UnifiedConnectorService:
         for account_name, connectors in self._trading_connectors.items():
             for connector_name, connector in connectors.items():
                 tasks.append(self._update_connector_state(connector, connector_name, account_name))
-                task_keys.append(f"{account_name}/{connector_name}")
+                task_keys.append((account_name, connector_name))
         if tasks:
             results = await asyncio.gather(*tasks, return_exceptions=True)
-            for key, result in zip(task_keys, results):
+            for (account_name, connector_name), result in zip(task_keys, results):
                 if isinstance(result, Exception):
-                    logger.error(f"Error updating {key}: {result}")
+                    if connector_name in ORDERS_ONLY_FROM_BOTS:
+                        logger.error("Failed to refresh connector state for %s", connector_name)
+                    else:
+                        logger.error(f"Error updating {account_name}/{connector_name}: {result}")
 
     async def initialize_all_trading_connectors(self):
         """Initialize all trading connectors for all accounts at startup (parallel)."""

@@ -13,7 +13,7 @@ from hummingbot.data_feed.candles_feed.data_types import CandlesConfig
 
 from config import settings
 from services.market_data_service import MarketDataService
-from services.polled_connectors import BEST_PRICES_ONLY
+from services.polled_connectors import BEST_PRICES_ONLY, ORDERS_ONLY_FROM_BOTS
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +60,9 @@ class WebSocketManager:
         if sub_type == "order_book" and trading_pair and str(connector) in BEST_PRICES_ONLY:
             await self._send_error(
                 websocket, f"The exchange '{connector}' gives best prices only. It shows no order book depth to send.")
+            return
+        if sub_type == "trades" and trading_pair and str(connector) in ORDERS_ONLY_FROM_BOTS:
+            await self._send_error(websocket, f"The exchange '{connector}' provides no public trades here.")
             return
 
         update_interval = self._clamp_interval(msg.get("update_interval", 1.0))
@@ -113,6 +116,7 @@ class WebSocketManager:
 
         # Start the feed / ensure it exists. For candles, creating the feed also validates
         # the trading pair on first use (cache hit afterwards); an invalid pair raises ValueError.
+        polled_book = sub_type == "order_book" and str(connector) in ORDERS_ONLY_FROM_BOTS
         try:
             if sub_type == "candles":
                 config = CandlesConfig(
@@ -124,12 +128,16 @@ class WebSocketManager:
                 await self._market_data_service.get_candles_feed(config)
             else:
                 # Both order_book and trades need the order book initialized
-                await self._market_data_service.initialize_order_book(connector, trading_pair)
-        except ValueError as e:
-            await self._send_error(websocket, str(e))
-            return
+                ready = await self._market_data_service.initialize_order_book(connector, trading_pair)
         except Exception as e:
-            await self._send_error(websocket, f"Failed to start feed: {e}")
+            if not polled_book:
+                await self._send_error(websocket, str(e) if isinstance(e, ValueError) else f"Failed to start feed: {e}")
+                return
+            # A connector exception can contain private request details.
+            ready = False
+
+        if polled_book and not ready:
+            await self._send_error(websocket, f"Could not initialize the order book for {connector}/{trading_pair}.")
             return
 
         # Spawn push loop / listener
@@ -224,6 +232,8 @@ class WebSocketManager:
             pass
 
     async def _order_book_push_loop(self, websocket: WebSocket, sub: Subscription):
+        polled = str(sub.connector) in ORDERS_ONLY_FROM_BOTS
+        last_empty_sides = None
         try:
             while True:
                 await asyncio.sleep(sub.update_interval)
@@ -233,14 +243,22 @@ class WebSocketManager:
                         continue
                     # Change detection via last_diff_uid (updates on every incremental diff)
                     uid = getattr(ob, "last_diff_uid", None) or getattr(ob, "snapshot_uid", None)
-                    if uid is not None and sub.last_sent_ob_uid is not None and uid == sub.last_sent_ob_uid:
+                    unchanged = uid is not None and uid == sub.last_sent_ob_uid
+                    if polled:
+                        # A stale book can be cleared and refilled without a new exchange update id.
+                        bid_rows, ask_rows = ob.snapshot
+                        empty_sides = (bid_rows.empty, ask_rows.empty)
+                        unchanged = unchanged and empty_sides == last_empty_sides
+                        last_empty_sides = empty_sides
+                    if unchanged:
                         continue
                     if uid is not None:
                         sub.last_sent_ob_uid = uid
 
-                    snapshot = ob.snapshot
-                    bids = snapshot[0].head(sub.depth)[["price", "amount"]].values.tolist()
-                    asks = snapshot[1].head(sub.depth)[["price", "amount"]].values.tolist()
+                    if not polled:
+                        bid_rows, ask_rows = ob.snapshot
+                    bids = [] if polled and bid_rows.empty else bid_rows.head(sub.depth)[["price", "amount"]].values.tolist()
+                    asks = [] if polled and ask_rows.empty else ask_rows.head(sub.depth)[["price", "amount"]].values.tolist()
 
                     sent = await self._send_or_stop(websocket, sub, "order_book", {
                         "type": "order_book",

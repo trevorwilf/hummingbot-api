@@ -51,7 +51,12 @@ class FakeConnector:
         self.prices = prices or {}
         self.tokens = tokens
         self.asked = []
+        self.batches = []
+        self.ages = {}
         self.before_answer = {}  # pair: what happens before the connector answers for it
+
+    async def _update_balances(self):
+        pass
 
     def get_all_balances(self):
         return {token: Decimal("2") for token in self.tokens}
@@ -64,6 +69,18 @@ class FakeConnector:
         if trading_pair in self.before_answer:
             await self.before_answer[trading_pair]()
         return self.prices[trading_pair]
+
+    async def get_fresh_mid_prices(self, trading_pairs):
+        self.batches.append(list(trading_pairs))
+        self.asked.extend(trading_pairs)
+        quotes = {}
+        for pair in trading_pairs:
+            if pair in self.before_answer:
+                await self.before_answer[pair]()
+            if pair in self.prices:
+                price = self.prices[pair]
+                quotes[pair] = (Decimal(str(price)) if price is not None else None, self.ages.get(pair, 0.0))
+        return quotes
 
 
 @pytest.fixture
@@ -205,6 +222,7 @@ async def test_the_age_counts_when_the_lookup_has_failed_not_when_it_began(servi
         clock.now += seconds
         if is_hanging:
             await asyncio.Event().wait()  # never set
+        raise OSError("lookup failed")
 
     connector.before_answer[PAIR] = the_lookup_takes_its_time
 
@@ -256,11 +274,12 @@ async def test_the_age_counts_from_the_answer_for_the_pair_not_from_the_slowest_
     connector = FakeConnector({PAIR: 50000.0, OTHER_PAIR: 3000.0}, tokens=("BTC", "ETH"))
 
     async def ten_seconds_pass():
-        await asyncio.sleep(0)  # the answer for the first pair is there by now
         clock.now += 10
 
+    connector.ages[PAIR] = 10.0  # the first quote is ten seconds old when the batch arrives
     connector.before_answer[OTHER_PAIR] = ten_seconds_pass
     assert await prices_of(service, "robinhood", connector) == {"BTC": 50000.0, "ETH": 3000.0}
+    assert connector.batches == [[PAIR, OTHER_PAIR]]
 
     connector.prices, connector.before_answer = {}, {}
     clock.now = NOW + LIMIT + 1
@@ -275,11 +294,19 @@ async def test_the_age_counts_from_the_answer_for_the_pair_not_from_the_slowest_
 @pytest.mark.asyncio
 async def test_a_pair_that_hangs_does_not_cost_the_price_another_pair_just_got(service, connector_name, expected):
     connector = FakeConnector({PAIR: 50000.0})
+    if connector_name in OWN_PRICES_ONLY:
+        # The engine can return a partial batch. A subsequent timeout returns no batch at all.
+        partial = await service._safe_get_last_traded_prices(connector, connector_name, [PAIR, OTHER_PAIR])
+        assert partial == {PAIR: 50000.0, OTHER_PAIR: 0}
+        assert connector.batches == [[PAIR, OTHER_PAIR]]
+        connector.prices[PAIR] = 51000.0
     connector.before_answer[OTHER_PAIR] = asyncio.Event().wait  # never set
 
     prices = await service._safe_get_last_traded_prices(connector, connector_name, [PAIR, OTHER_PAIR], timeout=0.05)
 
     assert prices == {PAIR: expected, OTHER_PAIR: 0}
+    if connector_name in OWN_PRICES_ONLY:
+        assert connector.batches == [[PAIR, OTHER_PAIR], [PAIR, OTHER_PAIR]]
 
 
 @pytest.mark.parametrize("giver, asker, pair", [
@@ -390,10 +417,10 @@ async def test_an_order_book_subscription_works_as_before_where_there_is_depth(c
     assert frame["data"] == {"bids": [[100.0, 2.0], [99.0, 5.0]], "asks": [[101.0, 2.0], [102.0, 5.0]]}
 
 
-@pytest.mark.parametrize("connector_name", ["robinhood", "webull"])
-@pytest.mark.parametrize("sub_type, sub_id, calls", [
-    ("trades", "trades_{}_BTC-USD", ["initialize_order_book", "get_order_book"]),
-    ("candles", "candles_{}_BTC-USD_1m", ["get_candles_feed"]),
+@pytest.mark.parametrize("connector_name, sub_type, sub_id, calls", [
+    ("kraken", "trades", "trades_{}_BTC-USD", ["initialize_order_book", "get_order_book"]),
+    ("robinhood", "candles", "candles_{}_BTC-USD_1m", ["get_candles_feed"]),
+    ("webull", "candles", "candles_{}_BTC-USD_1m", ["get_candles_feed"]),
 ])
 @pytest.mark.asyncio
 async def test_another_subscription_type_is_not_refused_by_this_rule(connector_name, sub_type, sub_id, calls):

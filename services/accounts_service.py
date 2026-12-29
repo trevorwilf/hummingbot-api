@@ -1,10 +1,11 @@
 import asyncio
 import logging
-import math
 import re
 import time
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from functools import cached_property
 from typing import Any, Dict, List, Optional
 
 from fastapi import HTTPException
@@ -17,7 +18,7 @@ from services.gateway_client import GatewayClient
 from services.gateway_transaction_poller import GatewayTransactionPoller
 from services.gateway_wallet_service import GatewayWalletService, balance_entry
 from services.perpetual_trading_service import PerpetualTradingService
-from services.polled_connectors import ORDERS_ONLY_FROM_BOTS, refuse_order_of_the_api
+from services.polled_connectors import ORDERS_ONLY_FROM_BOTS, fresh_mid_prices, refuse_order_of_the_api
 from services.portfolio_analytics_service import PortfolioAnalyticsService
 from services.ticker_sources import PUBLISHED_PRICE_MAX_AGE
 from utils.file_system import fs_util
@@ -112,7 +113,7 @@ class AccountsService:
 
         # Cache for storing last successful prices by trading pair (per-instance). A connector of
         # ORDERS_ONLY_FROM_BOTS has its own entries in it:
-        # (connector name, trading pair) -> (price, time.time() and time.monotonic() when it was read)
+        # (connector name, trading pair) -> (price, wall and monotonic times of the quote)
         self._last_known_prices = {}
 
         # Database setup for account states and orders (shared manager injected from main.py;
@@ -247,9 +248,39 @@ class AccountsService:
         try:
             await self._connector_service.refresh_connector_state(connector, connector_name, account_name)
         except Exception as e:
+            if connector_name in ORDERS_ONLY_FROM_BOTS:
+                raise
             logger.error(f"Error refreshing {connector_name}, using stale data: {e}")
         # skip_balance_refresh=True since refresh_connector_state already called _update_balances
         return await self._get_connector_tokens_info(connector, connector_name, skip_balance_refresh=True)
+
+    @cached_property
+    def _polled_balance_locks(self):
+        return defaultdict(asyncio.Lock)
+
+    def _omit_polled_balances(self, account_name: str, connector_name: str):
+        self.accounts_state.get(account_name, {}).pop(connector_name, None)
+        logger.warning("Failed to refresh balances for %s, omitting it from account state", connector_name)
+
+    async def _update_polled_balances(self, connector, connector_name: str, account_name: str, *, full_refresh: bool):
+        # A scheduled read and a portfolio request can overlap. Publish each result under the same lock as
+        # the read, before waiting for unrelated connectors, so an older result cannot undo a failed refresh.
+        async with self._polled_balance_locks[account_name, connector_name]:
+            state = self.accounts_state[account_name]
+            try:
+                if full_refresh:
+                    rows = await self._refresh_and_get_tokens_info(connector, connector_name, account_name)
+                else:
+                    rows = await self._get_connector_tokens_info(connector, connector_name)
+            except (Exception, asyncio.CancelledError) as error:
+                self._omit_polled_balances(account_name, connector_name)
+                if isinstance(error, asyncio.CancelledError):
+                    raise
+            else:
+                # A connector can be unloaded while its quote request is pending.
+                current = self._connector_service.get_all_trading_connectors().get(account_name, {})
+                if current.get(connector_name) is connector:
+                    state[connector_name] = rows
 
     async def update_account_state_loop(self):
         """
@@ -276,7 +307,12 @@ class AccountsService:
                         if self._connector_service.is_gateway_connector(connector):
                             gateway_meta.append((account_name, connector_name))
                             continue
-                        tasks.append(self._refresh_and_get_tokens_info(connector, connector_name, account_name))
+                        if connector_name in ORDERS_ONLY_FROM_BOTS:
+                            tasks.append(self._update_polled_balances(
+                                connector, connector_name, account_name, full_refresh=True
+                            ))
+                        else:
+                            tasks.append(self._refresh_and_get_tokens_info(connector, connector_name, account_name))
                         task_meta.append((account_name, connector_name))
 
                 has_connector_tasks = len(tasks) > 0
@@ -286,6 +322,8 @@ class AccountsService:
                 # Process connector results (last result is always gateway)
                 connector_results = results[:-1] if has_connector_tasks else []
                 for (account_name, connector_name), result in zip(task_meta, connector_results):
+                    if connector_name in ORDERS_ONLY_FROM_BOTS:
+                        continue  # already published under the balance lock
                     if isinstance(result, Exception):
                         logger.error(f"Error updating {connector_name} in {account_name}: {result}")
                         self.accounts_state[account_name][connector_name] = []
@@ -443,7 +481,11 @@ class AccountsService:
                     # Get connector will now handle all initialization
                     await self._connector_service.get_trading_connector(account_name, connector_name)
             except Exception as e:
-                logger.error(f"Error initializing connector {connector_name} for account {account_name}: {e}")
+                if connector_name in ORDERS_ONLY_FROM_BOTS:
+                    # Initialization reads balances too. A failed connector won't be in the subsequent refresh.
+                    self._omit_polled_balances(account_name, connector_name)
+                else:
+                    logger.error(f"Error initializing connector {connector_name} for account {account_name}: {e}")
 
     async def update_account_state(
         self,
@@ -485,7 +527,10 @@ class AccountsService:
                     gateway_meta.append((account_name, connector_name))
                     continue
 
-                tasks.append(self._get_connector_tokens_info(connector, connector_name))
+                if connector_name in ORDERS_ONLY_FROM_BOTS:
+                    tasks.append(self._update_polled_balances(connector, connector_name, account_name, full_refresh=False))
+                else:
+                    tasks.append(self._get_connector_tokens_info(connector, connector_name))
                 task_meta.append((account_name, connector_name))
 
         # Execute connectors + gateway in parallel (unless skip_gateway is True)
@@ -503,6 +548,8 @@ class AccountsService:
 
         # Process results
         for (account_name, connector_name), result in zip(task_meta, results):
+            if connector_name in ORDERS_ONLY_FROM_BOTS:
+                continue  # already published under the balance lock
             if isinstance(result, Exception):
                 logger.error(f"Error updating balances for connector {connector_name} in account {account_name}: {result}")
                 self.accounts_state[account_name][connector_name] = []
@@ -542,10 +589,13 @@ class AccountsService:
             skip_balance_refresh: If True, skip fetching fresh balances (use when caller already refreshed)
         """
         # Fetch fresh balances from the exchange unless caller already did
-        if not skip_balance_refresh and hasattr(connector, '_update_balances'):
+        polled = connector_name in ORDERS_ONLY_FROM_BOTS
+        if not skip_balance_refresh and (polled or hasattr(connector, '_update_balances')):
             try:
                 await connector._update_balances()
             except Exception as e:
+                if polled:
+                    raise
                 logger.warning(f"Failed to refresh balances for {connector_name}, using cached data: {e}")
 
         balances = [{"token": key, "units": value} for key, value in connector.get_all_balances().items() if
@@ -553,9 +603,9 @@ class AccountsService:
 
         tokens_info = []
         missing_pairs = []  # trading pairs the oracle can't price
-        missing_indices = []  # indices into tokens_info that need patching
+        missing_indices = []  # indices of balances that need a price
 
-        for balance in balances:
+        for index, balance in enumerate(balances):
             token = balance["token"]
             if "USD" in token:
                 price = Decimal("1")
@@ -572,9 +622,12 @@ class AccountsService:
                     # Queue for fallback batch fetch from exchange
                     market = f"{base}-{quote}"
                     missing_pairs.append(market)
-                    missing_indices.append(len(tokens_info))
+                    missing_indices.append(index)
                     price = None  # resolved below
 
+            if polled:
+                balance["price"] = price
+                continue
             tokens_info.append(balance_entry(
                 token,
                 balance["units"],
@@ -588,25 +641,37 @@ class AccountsService:
             for pair_idx, info_idx in enumerate(missing_indices):
                 market = missing_pairs[pair_idx]
                 price = Decimal(str(fallback_prices.get(market, 0)))
+                if polled:
+                    balances[info_idx]["price"] = price
+                    continue
                 tokens_info[info_idx]["price"] = float(price)
                 tokens_info[info_idx]["value"] = float(price * Decimal(str(tokens_info[info_idx]["units"])))
+
+        if polled:
+            # Webull uses the quote to calculate how much of each holding it must reserve.
+            for balance in balances:
+                token = balance["token"]
+                tokens_info.append(balance_entry(
+                    token, balance["units"], balance["price"], available_units=connector.get_available_balance(token)
+                ))
 
         return tokens_info
 
     async def _safe_get_last_traded_prices(self, connector, connector_name, trading_pairs, timeout=10):
-        """Safely get last traded prices with timeout and error handling.
-        Fetches each pair individually via gather so one bad pair doesn't kill the rest."""
-        keeps_own_prices = connector_name in ORDERS_ONLY_FROM_BOTS
+        """Use one batch of fresh mid prices for polled connectors and individual last trades elsewhere."""
+        if connector_name in ORDERS_ONLY_FROM_BOTS:
+            quotes = await fresh_mid_prices(connector, trading_pairs, timeout)
+            now, monotonic_now = time.time(), time.monotonic()
+            prices = {}
+            for pair, (price, age) in quotes.items():
+                self._last_known_prices[(connector_name, pair)] = (price, now - age, monotonic_now - age)
+                prices[pair] = price
+            missing = [pair for pair in trading_pairs if pair not in prices]
+            prices.update(self._get_fallback_prices(connector_name, missing))
+            return prices
 
         async def _fetch_single(pair):
             price = await connector._get_last_traded_price(trading_pair=pair)
-            if keeps_own_prices:
-                # Zero, "not a number" and the like are no price. Raised, so that it counts as a failed lookup below.
-                if not (price and math.isfinite(price) and price > 0):
-                    raise ValueError(f"{connector_name} gave no usable price for {pair}: {price}")
-                # Kept here and not below: its age counts from its own answer, not from that of the slowest pair, and it
-                # is there for the fallback when another pair runs into the timeout.
-                self._last_known_prices[(connector_name, pair)] = (price, time.time(), time.monotonic())
             return pair, price
 
         try:
@@ -624,7 +689,7 @@ class AccountsService:
                 logger.warning(f"Failed to get price for a pair: {result}")
                 continue
             pair, price = result
-            if not keeps_own_prices and price and price > 0:
+            if price and price > 0:
                 self._last_known_prices[pair] = price
             last_traded[pair] = price
 

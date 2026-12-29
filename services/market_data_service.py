@@ -19,7 +19,7 @@ from hummingbot.connector.utils import combine_to_hb_trading_pair
 from hummingbot.data_feed.candles_feed.candles_factory import CandlesFactory, UnsupportedConnectorException
 from hummingbot.data_feed.candles_feed.data_types import CandlesConfig
 
-from services.polled_connectors import BEST_PRICES_ONLY
+from services.polled_connectors import BEST_PRICES_ONLY, ORDERS_ONLY_FROM_BOTS, fresh_mid_prices
 from services.ticker_sources import (
     UNSUPPORTED_TICKER_CONNECTORS,
     Ticker,
@@ -637,6 +637,10 @@ class MarketDataService:
 
             if not connector:
                 return {"error": f"No connector available for {connector_name}"}
+
+            if connector_name in ORDERS_ONLY_FROM_BOTS:
+                quotes = await fresh_mid_prices(connector, trading_pairs)
+                return {pair: float(price) for pair, (price, _) in quotes.items()}
 
             prices = await connector.get_last_traded_prices(trading_pairs)
             return {pair: float(price) for pair, price in prices.items()}
