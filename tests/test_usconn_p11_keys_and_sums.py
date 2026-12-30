@@ -448,8 +448,8 @@ async def test_slow_peer_cannot_republish_a_deleted_or_older_balance(api, schedu
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change_key", [False, True])
-async def test_a_refresh_during_the_writing_leaves_no_connector_out_but_a_changed_key_does(api, monkeypatch, change_key):
+@pytest.mark.parametrize("meanwhile", ["read", "failed read", "changed key", "deleted key"])
+async def test_a_refresh_during_the_writing_leaves_no_connector_out_but_a_changed_key_does(api, monkeypatch, meanwhile):
     api.active["kraken"], api.active["mexc"] = Exchange(6), Exchange(8)
     api.exchanges["fake-new"] = Exchange(19)
     await refresh(api)
@@ -467,15 +467,18 @@ async def test_a_refresh_during_the_writing_leaves_no_connector_out_but_a_change
     try:
         first, = {name for _, name in history.saved}
         other, = {"kraken", "mexc"} - {first}
-        if change_key:
+        if meanwhile == "changed key":
             await asyncio.wait_for(replace(api, other, "fake-new"), timeout=3)
+        elif meanwhile == "deleted key":
+            await api.service.delete_credentials(ACCOUNT, other)
         else:
+            api.active[other].failure = OSError("fake read failure") if meanwhile == "failed read" else None
             await refresh(api, [other])
     finally:
         pause.release.set()
         await writing
     assert (ACCOUNT, first) in history.saved
-    assert ((ACCOUNT, other) in history.saved) is not change_key
+    assert ((ACCOUNT, other) in history.saved) is ("read" in meanwhile)
 
 
 def holding(token, units, price):
