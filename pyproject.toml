@@ -48,7 +48,7 @@ package = false
 environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
 
 [tool.uv.sources]
-hummingbot = { path = "vendor/hummingbot-20261118+nonkyc.709838278-cp312-cp312-linux_x86_64.whl" }
+hummingbot = { path = "vendor/hummingbot-20261118+nonkyc.e4cad55a5-cp312-cp312-linux_x86_64.whl" }
 
 [tool.black]
 line-length = 130
