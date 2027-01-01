@@ -292,9 +292,8 @@ def _mirror_safe_decimal(value, field_name: str, default: Optional[str] = None) 
     (``None``/``""``) resolves to ``Decimal(default)`` when a default is supplied,
     else it raises. The default covers ONLY ``None``/``""`` — a PRESENT but
     non-parseable/non-finite value still raises even when a default is given
-    (CLA-M03: the engine's booking read is ``_safe_decimal(entry.get(k), ...,
-    default="0")`` at :2593, so a missing ``base``/``quote``/``fees`` sub-key is a
-    valid 0 while a garbage one quarantines). The six REQUIRED numeric fields pass
+    (CLA-M03). In ``_validate_loaded_state``, ``base``, ``quote`` and ``fees`` default
+    to zero. Amounts in ``native_fees`` have no default. The six REQUIRED numeric fields pass
     no default (their absence is already a missing-required-key rejection), so they
     keep the strict blank-raises behaviour.
 
@@ -633,19 +632,12 @@ def classify_ledger_envelope(
                 f"it at range_inventory_ladder.py:2556-2557 and quarantines the state (F7)."
             )
 
-    # 9. CLA-M03 — booked_fill_progress. An OPTIONAL v10 key: absent/None is a valid
-    #    absence (the engine's booking read treats it as {}). But a value that loads
-    #    clean yet is unbookable — a non-dict payload, a non-string key, an entry that
-    #    is not a dict, or a base/quote/fees that is non-finite / negative — would
-    #    raise EVERY booking cycle engine-side, silently killing booking while trading
-    #    continues, AND ride copy-forward to the next deploy. The engine now quarantines
-    #    it at load (range_inventory_ladder.py:2571-2602); mirror that so the API refuses
-    #    the deploy while refusing is still free. A MISSING base/quote/fees sub-key is
-    #    fine (the engine defaults it to 0 via ``_safe_decimal(..., default="0")`` at
-    #    :2593) — rejecting it would be a false abort on a ledger the engine loads.
+    # 9. CLA-M03 — booked_fill_progress is optional in _validate_loaded_state.
+    # All amounts must be finite. Only base and quote must be non-negative.
+    # Fees can be negative for rebates.
     progress = payload.get("booked_fill_progress")
     if progress is None:
-        pass  # absent/None -> valid (engine: :2572-2577).
+        pass  # Missing or null counts as empty.
     elif not isinstance(progress, dict):
         return _invalid(
             f"ledger's booked_fill_progress must be a JSON object (got "
@@ -666,8 +658,7 @@ def classify_ledger_envelope(
                     f"range_inventory_ladder.py:2586-2589 and quarantines the state (CLA-M03)."
                 )
             for money_key in ("base", "quote", "fees"):
-                # default="0" mirrors the engine's booking read (:2593): a MISSING sub-key
-                # is a valid 0, a PRESENT non-numeric/non-finite one raises.
+                # Missing, null or empty amounts here count as zero.
                 try:
                     parsed = _mirror_safe_decimal(
                         entry_val.get(money_key),
@@ -681,11 +672,24 @@ def classify_ledger_envelope(
                         f"range_inventory_ladder.py:2593 and quarantines the state on a "
                         f"non-finite value (CLA-M03)."
                     )
-                if parsed < Decimal("0"):
+                if money_key != "fees" and parsed < Decimal("0"):
                     return _invalid(
                         f"ledger's booked_fill_progress[{entry_key!r}].{money_key} must be "
-                        f"non-negative (got {parsed}); the engine rejects it at "
-                        f"range_inventory_ladder.py:2598-2601 (CLA-M03)."
+                        f"non-negative (got {parsed}) in _validate_loaded_state."
+                    )
+            native = entry_val.get("native_fees", {})
+            if not isinstance(native, dict):
+                return _invalid(
+                    f"ledger's booked_fill_progress[{entry_key!r}].native_fees must be a JSON object "
+                    f"(got {type(native).__name__}) in _validate_loaded_state."
+                )
+            for asset, amount in native.items():
+                try:
+                    _mirror_safe_decimal(amount, "native fee")
+                except ValueError as exc:
+                    return _invalid(
+                        f"ledger's booked_fill_progress[{entry_key!r}].native_fees[{asset!r}] is not a "
+                        f"valid decimal ({exc}) in _validate_loaded_state."
                     )
 
     # 10. API-3.3 — the other optional fields.

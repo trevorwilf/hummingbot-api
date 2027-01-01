@@ -721,8 +721,9 @@ class TestOptionalMonetaryFields:
 class TestBookedFillProgress:
     """CLA-M03 — booked_fill_progress. The engine validates it at
     range_inventory_ladder.py:2571-2602: absent/None valid; a non-dict payload, a
-    non-string key, a non-dict entry, or a base/quote/fees that is non-finite/
-    negative quarantines; a MISSING base/quote/fees defaults to 0 (valid). One
+    non-string key, a non-dict entry, non-finite base/quote/fees, or negative
+    base/quote triggers quarantine. Negative fees are valid rebates.
+    A MISSING base/quote/fees defaults to 0 (valid). One
     poison entry silently kills booking engine-side while trading continues, and
     rides copy-forward — so the API refuses the deploy first."""
 
@@ -782,13 +783,17 @@ class TestBookedFillProgress:
         assert not verdict.is_valid
         assert money_key in verdict.reason
 
-    @pytest.mark.parametrize("money_key", ["base", "quote", "fees"])
+    @pytest.mark.parametrize("money_key", ["base", "quote"])
     def test_negative_subkey_rejected(self, money_key):
         prog = {"exec-1": {"base": "1", "quote": "2", "fees": "0"}}
         prog["exec-1"][money_key] = "-0.01"
         verdict = classify(valid_ledger_payload(CANON_ID, booked_fill_progress=prog))
         assert not verdict.is_valid
         assert money_key in verdict.reason
+
+    def test_negative_fees_accepted(self):
+        prog = {"exec-1": {"base": "1", "quote": "2", "fees": "-0.01"}}
+        assert classify(valid_ledger_payload(CANON_ID, booked_fill_progress=prog)).is_valid
 
 
 # ===========================================================================

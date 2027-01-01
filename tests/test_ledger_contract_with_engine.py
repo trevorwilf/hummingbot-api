@@ -102,7 +102,9 @@ ACCEPTED = {
     "fills": [
         *with_values(["tracked_fill_executor_ids"], [REMOVED, None, "text"]),
         *with_values(["booked_fill_progress"], [
-            REMOVED, None, {}, {"executor-1": {}}, {"executor-1": {"base": "", "quote": None, "fees": 1}}])],
+            REMOVED, None, {}, {"executor-1": {}}, {"executor-1": {"base": "", "quote": None, "fees": 1}},
+            {"executor-1": {"fees": "-1"}}, {"executor-1": {"native_fees": {}}},
+            {"executor-1": {"native_fees": {"USDT": "-0.01", "XMR": "0.002", "BNB": 0}}}])],
     "reanchor events": with_values(["reanchor_events"], [
         REMOVED, None, [], [{}], [{"ts": -1, "overclaim_quote": "-5"}], [{"classification": None, "a new field": []}]]),
     "amounts": with_values(AMOUNTS, [REMOVED, None, "", "0", 1.5, "1e3"]),
@@ -127,7 +129,11 @@ REFUSED = {
     "fills": [
         *with_values(["booked_fill_progress"], [[], "text", 0, {"executor-1": None}, {"executor-1": []}]),
         *[("booked_fill_progress", {"executor-1": {name: value}})
-          for name in ("base", "quote", "fees") for value in ("text", NAN, "-1")]],
+          for name in ("base", "quote", "fees") for value in ("text", NAN)],
+        *[("booked_fill_progress", {"executor-1": {name: "-1"}}) for name in ("base", "quote")],
+        *[("booked_fill_progress", {"executor-1": {"native_fees": value}}) for value in (None, [], "text")],
+        *[("booked_fill_progress", {"executor-1": {"native_fees": {"USDT": "0.01", "XMR": value}}})
+          for value in ("", None, "text", NAN, INFINITY)]],
     "reanchor events": [
         *with_values(["reanchor_events"], [{}, "text", 0, [None], ["text"], [{}, []]]),
         *[("reanchor_events", [{name: value}]) for name in EVENT_NUMBERS for value in (None, "", "text", NAN, INFINITY)]],
@@ -196,6 +202,14 @@ def test_the_copy_accepts_a_whole_file(state):
     assert refusals(state)[1] is None
 
 
+def test_the_engine_and_the_copy_accept_a_whole_file_with_a_rebate():
+    # _progress keeps fees at zero and puts the rebate in native_fees.
+    state = running_build_ledger(booked_fill_progress={
+        "executor-1": {"base": "0.25", "quote": "37.5", "fees": "0", "native_fees": {"USDT": "-0.01", "XMR": "0.002"}},
+    })
+    assert accepted(state) == (True, True)
+
+
 def test_the_constants_of_the_state_file_are_those_of_the_engine():
     assert ledger_contract.SUPPORTED_LEDGER_SCHEMA_VERSIONS == RangeInventoryLadderController.SUPPORTED_STATE_SCHEMA_VERSIONS
     assert CURRENT_LEDGER_SCHEMA_VERSION == RangeInventoryLadderController.STATE_SCHEMA_VERSION
@@ -217,7 +231,8 @@ def test_the_engine_checks_no_field_that_the_copy_does_not_know():
 
     known = {
         *ledger_contract.REQUIRED_LEDGER_KEYS, *OWNED, *AMOUNTS, *TIMES, *TOKENS, *EVENT_NUMBERS,
-        "booked_fill_progress", "base", "quote", "fees", "reanchor_events", "pending_flow_record", "token", "purse_initialized",
+        "booked_fill_progress", "base", "quote", "fees", "native_fees",
+        "reanchor_events", "pending_flow_record", "token", "purse_initialized",
         "tracked_fill_executor_ids", "migrated_from_schema_version",  # the engine replaces these two, it does not refuse them
         "default",  # an argument of _safe_decimal
     }
